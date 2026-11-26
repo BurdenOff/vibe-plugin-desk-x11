@@ -1,0 +1,350 @@
+/**
+ * The persistent X connection: one control-server process per desk
+ * (`helper/desk_x11_helper.py`), started once and spoken to over stdin and
+ * stdout with one JSON object per line.
+ *
+ * Spike 1 (BOFF-16204) measured 194-372 ms per action when `import` and
+ * `xdotool` were started for every action. The helper keeps the X
+ * connection, the keyboard map and the AT-SPI registry open between actions,
+ * so a click costs about a millisecond.
+ *
+ * Requests run one at a time, in order. A request whose signal aborts is
+ * answered at once with an error; if the helper has not answered it within
+ * `abortGraceMs` either, the helper is presumed stuck and is killed, and the
+ * backend starts a fresh one on the next action.
+ */
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+/** Error codes the helper may answer with. Anything else reads as DESK_OFFLINE. */
+export type HelperErrorCode = "TARGET_NOT_FOUND" | "DESK_OFFLINE";
+
+/** A failed request, with the code the desk result should carry. */
+export class HelperError extends Error {
+  constructor(
+    readonly code: HelperErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "HelperError";
+  }
+}
+
+/** The helper could not start: no display, no python3-xlib, no XTEST. */
+export class X11UnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "X11UnavailableError";
+  }
+}
+
+export interface HelperInfo {
+  width: number;
+  height: number;
+  /** True when snapshots, refs and secret masking are available. */
+  atspi: boolean;
+  /** Why AT-SPI is unavailable, when it is. */
+  atspiError?: string;
+}
+
+export type HelperReply = Record<string, unknown>;
+
+export interface HelperOptions {
+  /** The command that starts the helper, e.g. ["/usr/bin/python3", "-I", "<script>"]. */
+  command: readonly string[];
+  /** Environment of the helper process (DISPLAY at least). */
+  env: Record<string, string>;
+  /** How long the helper may take to connect and say it is ready. */
+  startTimeoutMs?: number;
+  /** After an abort, how long to wait for the late answer before killing the helper. */
+  abortGraceMs?: number;
+}
+
+export const HELPER_LIMITS = {
+  startTimeoutMs: 15_000,
+  abortGraceMs: 2_000,
+  /** Longest stderr kept for an error message. */
+  maxStderr: 2_000,
+  /** Longest reply line accepted (a 4K screenshot is about 12 MB of base64). */
+  maxLineBytes: 64 * 1024 * 1024,
+} as const;
+
+/** Where the packaged helper script is, from `src/` and from `dist/`. */
+export function helperScriptPath(
+  from: string = dirname(fileURLToPath(import.meta.url)),
+): string {
+  const candidates = [
+    join(from, "..", "helper", "desk_x11_helper.py"),
+    join(from, "helper", "desk_x11_helper.py"),
+  ];
+  return candidates.find((p) => existsSync(p)) ?? candidates[0]!;
+}
+
+interface Pending {
+  resolve: (reply: HelperReply) => void;
+  reject: (err: Error) => void;
+  settled: boolean;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+export class X11Helper {
+  private child: ChildProcess | null = null;
+  private nextId = 1;
+  private readonly pending = new Map<number, Pending>();
+  private buffered: Buffer[] = [];
+  private bufferedBytes = 0;
+  private stderr = "";
+  private exited = false;
+  private infoValue: HelperInfo | null = null;
+  private onReady: ((line: Record<string, unknown>) => void) | null = null;
+
+  private constructor(private readonly options: HelperOptions) {}
+
+  /** Start the helper and wait until it holds an X connection. */
+  static async start(options: HelperOptions): Promise<X11Helper> {
+    const helper = new X11Helper(options);
+    await helper.launch();
+    return helper;
+  }
+
+  get info(): HelperInfo {
+    if (!this.infoValue) throw new Error("the helper has not started");
+    return this.infoValue;
+  }
+
+  /** False once the process exited or was stopped. */
+  get alive(): boolean {
+    return !this.exited;
+  }
+
+  private launch(): Promise<void> {
+    const [command, ...args] = this.options.command;
+    if (!command) {
+      return Promise.reject(new X11UnavailableError("no helper command"));
+    }
+    return new Promise<void>((resolve, reject) => {
+      let done = false;
+      const finish = (err?: Error) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        this.onReady = null;
+        if (err) {
+          this.kill();
+          reject(err);
+        } else {
+          resolve();
+        }
+      };
+      const timer = setTimeout(
+        () =>
+          finish(
+            new X11UnavailableError(
+              `the X11 desk helper did not start within ${this.options.startTimeoutMs ?? HELPER_LIMITS.startTimeoutMs}ms`,
+            ),
+          ),
+        this.options.startTimeoutMs ?? HELPER_LIMITS.startTimeoutMs,
+      );
+
+      this.onReady = (line) => {
+        if (typeof line["fatal"] === "string") {
+          finish(new X11UnavailableError(line["fatal"]));
+          return;
+        }
+        if (line["ready"] !== true) {
+          finish(
+            new X11UnavailableError("the X11 desk helper sent no ready line"),
+          );
+          return;
+        }
+        this.infoValue = {
+          width: Number(line["width"]),
+          height: Number(line["height"]),
+          atspi: line["atspi"] === true,
+          ...(typeof line["atspiError"] === "string"
+            ? { atspiError: line["atspiError"] }
+            : {}),
+        };
+        finish();
+      };
+
+      let child: ChildProcess;
+      try {
+        child = spawn(command, args, {
+          env: this.options.env,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+      } catch (err) {
+        finish(
+          new X11UnavailableError(
+            `cannot start the X11 desk helper: ${err instanceof Error ? err.message : String(err)}`,
+          ),
+        );
+        return;
+      }
+      this.child = child;
+      child.stdout?.on("data", (chunk: Buffer) => this.onData(chunk));
+      child.stderr?.on("data", (chunk: Buffer) => {
+        this.stderr = (this.stderr + chunk.toString("utf8")).slice(
+          -HELPER_LIMITS.maxStderr,
+        );
+      });
+      child.stdin?.on("error", () => {
+        /* reported through the exit handler */
+      });
+      child.on("error", (err) => {
+        this.exited = true;
+        finish(
+          new X11UnavailableError(
+            `cannot start the X11 desk helper (${command}): ${err.message}`,
+          ),
+        );
+        this.failAll("the X11 desk helper failed");
+      });
+      child.on("exit", (code, signal) => {
+        this.exited = true;
+        const reason = this.stderr.trim().split("\n").pop()?.slice(0, 300);
+        finish(
+          new X11UnavailableError(
+            `the X11 desk helper exited (${signal ?? `code ${code}`})${reason ? `: ${reason}` : ""}`,
+          ),
+        );
+        this.failAll(
+          "the X11 desk helper stopped; it restarts on the next action",
+        );
+      });
+    });
+  }
+
+  private onData(chunk: Buffer): void {
+    let start = 0;
+    let newline = chunk.indexOf(10);
+    while (newline !== -1) {
+      this.buffered.push(chunk.subarray(start, newline));
+      const line = Buffer.concat(this.buffered).toString("utf8");
+      this.buffered = [];
+      this.bufferedBytes = 0;
+      this.onLine(line);
+      start = newline + 1;
+      newline = chunk.indexOf(10, start);
+    }
+    if (start < chunk.length) {
+      this.buffered.push(chunk.subarray(start));
+      this.bufferedBytes += chunk.length - start;
+      if (this.bufferedBytes > HELPER_LIMITS.maxLineBytes) {
+        this.failAll("the X11 desk helper sent an oversized reply");
+        this.kill();
+      }
+    }
+  }
+
+  private onLine(line: string): void {
+    if (!line.trim()) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return; // not protocol output; ignored
+    }
+    if (!isRecord(parsed)) return;
+    if (this.onReady) {
+      this.onReady(parsed);
+      return;
+    }
+    const id = parsed["id"];
+    if (typeof id !== "number") return;
+    const entry = this.pending.get(id);
+    if (!entry) return;
+    this.pending.delete(id);
+    if (entry.settled) return;
+    entry.settled = true;
+    if (parsed["ok"] === true) {
+      const reply: HelperReply = { ...parsed };
+      delete reply["id"];
+      delete reply["ok"];
+      entry.resolve(reply);
+      return;
+    }
+    const code =
+      parsed["code"] === "TARGET_NOT_FOUND"
+        ? "TARGET_NOT_FOUND"
+        : "DESK_OFFLINE";
+    const message =
+      typeof parsed["message"] === "string"
+        ? parsed["message"]
+        : "the X11 desk helper refused the request";
+    entry.reject(new HelperError(code, message));
+  }
+
+  private failAll(message: string): void {
+    for (const [id, entry] of this.pending) {
+      this.pending.delete(id);
+      if (!entry.settled) {
+        entry.settled = true;
+        entry.reject(new HelperError("DESK_OFFLINE", message));
+      }
+    }
+  }
+
+  /** Send one request. Rejects with HelperError on a refusal or a dead helper. */
+  request(
+    op: string,
+    args: Record<string, unknown> = {},
+    signal?: AbortSignal,
+  ): Promise<HelperReply> {
+    const child = this.child;
+    if (this.exited || !child?.stdin) {
+      return Promise.reject(
+        new HelperError("DESK_OFFLINE", "the X11 desk helper is not running"),
+      );
+    }
+    if (signal?.aborted) {
+      return Promise.reject(
+        new HelperError("DESK_OFFLINE", "the action was aborted"),
+      );
+    }
+    const id = this.nextId++;
+    return new Promise<HelperReply>((resolve, reject) => {
+      const entry: Pending = { resolve, reject, settled: false };
+      this.pending.set(id, entry);
+      if (signal) {
+        const onAbort = () => {
+          if (entry.settled) return;
+          entry.settled = true;
+          reject(new HelperError("DESK_OFFLINE", "the action was aborted"));
+          // A helper that never answers is stuck (a hung AT-SPI call, say).
+          const timer = setTimeout(() => {
+            if (this.pending.has(id)) {
+              this.failAll("the X11 desk helper stopped answering");
+              this.kill();
+            }
+          }, this.options.abortGraceMs ?? HELPER_LIMITS.abortGraceMs);
+          timer.unref?.();
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      child.stdin?.write(`${JSON.stringify({ ...args, op, id })}\n`);
+    });
+  }
+
+  /** Stop the helper. Pending requests fail with DESK_OFFLINE. */
+  kill(): void {
+    this.exited = true;
+    this.failAll("the X11 desk helper was stopped");
+    const child = this.child;
+    if (child && child.exitCode === null && child.signalCode === null) {
+      child.stdin?.end();
+      child.kill("SIGTERM");
+      const timer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+        }
+      }, 1_000);
+      timer.unref?.();
+    }
+  }
+}
