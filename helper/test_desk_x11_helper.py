@@ -126,3 +126,122 @@ class ErrorsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeStates:
+    def __init__(self, names):
+        self.names = set(names)
+
+    def contains(self, name):
+        return name in self.names
+
+
+class FakeRect:
+    def __init__(self, x, y, w, h):
+        self.x, self.y, self.width, self.height = x, y, w, h
+
+
+class FakeComponent:
+    def __init__(self, rect):
+        self.rect = rect
+
+    def get_extents(self, _coords):
+        return self.rect
+
+
+class FakeNode:
+    def __init__(self, role="filler", name="", children=(), rect=None, showing=True):
+        self.role, self.name, self.children = role, name, list(children)
+        self.rect, self.showing = rect, showing
+
+    def get_state_set(self):
+        return FakeStates(["SHOWING"] if self.showing else [])
+
+    def get_role_name(self):
+        return self.role
+
+    def get_name(self):
+        return self.name
+
+    def get_child_count(self):
+        return len(self.children)
+
+    def get_child_at_index(self, i):
+        return self.children[i]
+
+    def get_component_iface(self):
+        return FakeComponent(self.rect) if self.rect else None
+
+
+class FakeAtspi:
+    class StateType:
+        SHOWING = "SHOWING"
+        DEFUNCT = "DEFUNCT"
+
+    class CoordType:
+        SCREEN = 0
+
+    def __init__(self, desktop):
+        self.desktop = desktop
+
+    def get_desktop(self, _i):
+        return self.desktop
+
+
+def fake_desktop(fillers, per_panel=1000):
+    """One app, one window: `fillers` plain nodes in panels of `per_panel`,
+    then a password field, so it is the last node the walk reaches."""
+    panels = [
+        FakeNode(children=[FakeNode() for _ in range(min(per_panel, fillers - i))])
+        for i in range(0, fillers, per_panel)
+    ]
+    secret = FakeNode("password text", "Password", rect=FakeRect(1, 2, 30, 10))
+    window = FakeNode("frame", "Login", children=panels + [secret])
+    return FakeNode(children=[FakeNode("application", "app", children=[window])])
+
+
+class RoleNameTest(unittest.TestCase):
+    def test_newer_button_role_name_maps_to_push_button(self):
+        self.assertEqual(h.role_name(FakeNode("button")), "push button")
+        self.assertEqual(h.role_name(FakeNode("push button")), "push button")
+        self.assertEqual(h.role_name(FakeNode("check box")), "check box")
+        self.assertEqual(h.role_name(FakeNode(None)), "")
+
+
+class SecretRectsTest(unittest.TestCase):
+    def setUp(self):
+        self.saved = h.Atspi
+
+    def tearDown(self):
+        h.Atspi = self.saved
+
+    def test_finds_secret_fields_in_a_full_walk(self):
+        h.Atspi = FakeAtspi(fake_desktop(10))
+        rects, truncated = h.secret_rects()
+        self.assertEqual(rects, [(1, 2, 30, 10)])
+        self.assertFalse(truncated)
+
+    def test_reports_a_walk_cut_short_by_the_node_cap(self):
+        h.Atspi = FakeAtspi(fake_desktop(h.MAX_MASK_NODES + 5))
+        rects, truncated = h.secret_rects()
+        self.assertEqual(rects, [])
+        self.assertTrue(truncated)
+
+    def test_the_mask_cap_is_far_above_the_snapshot_cap(self):
+        h.Atspi = FakeAtspi(fake_desktop(h.MAX_NODES + 5))
+        rects, truncated = h.secret_rects()
+        self.assertEqual(rects, [(1, 2, 30, 10)])
+        self.assertFalse(truncated)
+        self.assertTrue(h.walk_showing(lambda *_: True))
+
+    def test_reports_children_past_the_per_node_cap(self):
+        h.Atspi = FakeAtspi(fake_desktop(h.MAX_CHILDREN + 1, per_panel=h.MAX_CHILDREN + 1))
+        _rects, truncated = h.secret_rects()
+        self.assertTrue(truncated)
+
+    def test_hidden_and_stopped_walks(self):
+        hidden = FakeNode("password text", "Password", rect=FakeRect(1, 2, 3, 4), showing=False)
+        window = FakeNode("frame", "Login", children=[hidden])
+        h.Atspi = FakeAtspi(FakeNode(children=[FakeNode("application", "app", children=[window])]))
+        self.assertEqual(h.secret_rects(), ([], False))
+        self.assertTrue(h.walk_showing(lambda *_: False))

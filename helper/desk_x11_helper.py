@@ -57,6 +57,11 @@ except ImportError as exc:  # pragma: no cover - reported to the caller
 
 MAX_ELEMENTS = 500
 MAX_NODES = 5000
+# Masking walks a far bigger tree than a snapshot: a browser or IDE window can
+# hold tens of thousands of accessibles, and every secret field must be found.
+MAX_MASK_NODES = 100_000
+# Children read from one accessible (a huge list or table is cut here).
+MAX_CHILDREN = 2000
 MAX_NAME = 120
 MAX_VALUE = 200
 MAX_TEXT = 20_000
@@ -323,6 +328,16 @@ INTERACTIVE_ROLES = {
 }
 READABLE_ROLES = {"label", "heading", "paragraph", "static", "status bar", "alert", "notification"}
 WINDOW_ROLES = {"frame", "window", "dialog", "alert", "file chooser"}
+# AT-SPI renamed some roles between releases: at-spi2-core 2.56 (Debian 13,
+# the DESKTOP image) calls ATSPI_ROLE_PUSH_BUTTON "button", 2.52 (Ubuntu 24.04)
+# "push button". Snapshots always use the older names, so refs and roles do
+# not change with the desk's distribution.
+ROLE_ALIASES = {"button": "push button"}
+
+
+def role_name(acc: Any) -> str:
+    role = acc.get_role_name() or ""
+    return ROLE_ALIASES.get(role, role)
 
 
 def _states(acc: Any) -> Any:
@@ -360,12 +375,17 @@ def _is_secret(acc: Any, role: str, name: str) -> bool:
     return role in ("text", "entry") and bool(SECRET_NAME.search(name))
 
 
-def walk_showing(on_node: Callable[[Any, str, str, str, str], bool]) -> bool:
+def walk_showing(
+    on_node: Callable[[Any, str, str, str, str], bool],
+    max_nodes: int = MAX_NODES,
+) -> bool:
     """Visit showing accessibles depth first. `on_node` returns False to stop.
 
-    Returns True when the walk was cut short (node or element cap)."""
+    Returns True when the walk was cut short (node cap, or `on_node` stopped
+    it), so callers know some accessibles were never seen."""
     desktop = Atspi.get_desktop(0)
     visited = 0
+    truncated = False
     for a in range(desktop.get_child_count()):
         app = desktop.get_child_at_index(a)
         if app is None:
@@ -385,22 +405,48 @@ def walk_showing(on_node: Callable[[Any, str, str, str, str], bool]) -> bool:
             while stack:
                 node = stack.pop()
                 visited += 1
-                if visited > MAX_NODES:
+                if visited > max_nodes:
                     return True
                 try:
                     states = _states(node)
                     if not _has(states, "SHOWING") or _has(states, "DEFUNCT"):
                         continue
-                    role = node.get_role_name() or ""
+                    role = role_name(node)
                     name = clip(node.get_name(), MAX_NAME)
                     if not on_node(node, role, name, app_name, title):
                         return True
-                    count = min(node.get_child_count(), 2000)
+                    total = node.get_child_count()
+                    if total > MAX_CHILDREN:
+                        # The children past the cap are never visited.
+                        truncated = True
+                    count = min(total, MAX_CHILDREN)
                     children = [node.get_child_at_index(i) for i in range(count)]
                 except Exception:  # noqa: BLE001 - nodes vanish while we walk
                     continue
                 stack.extend(reversed([c for c in children if c is not None]))
-    return False
+    return truncated
+
+
+TRUNCATED_MASK_REASON = (
+    f"the accessibility tree has more than {MAX_MASK_NODES} nodes, "
+    "so some secret fields may not be masked"
+)
+
+
+def secret_rects() -> Tuple[List[Tuple[int, int, int, int]], bool]:
+    """Boxes of every showing secret field, plus True when the walk hit the
+    node cap and some fields may have been missed."""
+    rects: List[Tuple[int, int, int, int]] = []
+
+    def visit(node: Any, role: str, name: str, _app: str, _title: str) -> bool:
+        if _is_secret(node, role, name):
+            box = _extents(node)
+            if box:
+                rects.append(box)
+        return True
+
+    truncated = walk_showing(visit, MAX_MASK_NODES)
+    return rects, truncated
 
 
 # ---------------------------------------------------------------------------
@@ -633,19 +679,6 @@ class DeskServer:
             **({"atspiError": self.atspi_error} if self.atspi_error else {}),
         }
 
-    def _secret_rects(self) -> List[Tuple[int, int, int, int]]:
-        rects: List[Tuple[int, int, int, int]] = []
-
-        def visit(node: Any, role: str, name: str, _app: str, _title: str) -> bool:
-            if _is_secret(node, role, name):
-                box = _extents(node)
-                if box:
-                    rects.append(box)
-            return True
-
-        walk_showing(visit)
-        return rects
-
     def op_screenshot(self, _req: Dict[str, Any]) -> Dict[str, Any]:
         depth = self.screen.root_depth
         formats = {f.depth: f.bits_per_pixel for f in self.d.display.info.pixmap_formats}
@@ -662,9 +695,14 @@ class DeskServer:
         reply: Dict[str, Any] = {"width": self.width, "height": self.height}
         if Atspi is not None:
             try:
-                reply["masked"] = mask_rects(rgb, self.width, self.height, self._secret_rects())
+                rects, truncated = secret_rects()
+                reply["masked"] = mask_rects(rgb, self.width, self.height, rects)
             except Exception as exc:  # noqa: BLE001 - never return an unmasked frame silently
                 raise offline(f"secret fields could not be located: {str(exc)[:120]}") from None
+            if truncated:
+                # Fields past the cap were never checked: flag the frame so the
+                # gateway runs its own PII pass instead of trusting the mask.
+                reply["unmasked"] = TRUNCATED_MASK_REASON
         else:
             reply["unmasked"] = self.atspi_error or "AT-SPI is unavailable"
         reply["png"] = base64.b64encode(encode_png(self.width, self.height, bytes(rgb))).decode("ascii")

@@ -338,7 +338,7 @@ describe.skipIf(!DISPLAY)("X11 desk on a real display", () => {
     expect(element(snap, "password text", "Password").value).toBe("(hidden)");
     const shot = await act({ type: "screenshot" });
     expect(shot.ok).toBe(true);
-    expect(shot.text).not.toBe(UNMASKED_WARNING);
+    expect(shot.text ?? "").not.toContain(UNMASKED_WARNING);
     const image = decodePng(shot.screenshotPng!);
     expect([image.width, image.height]).toEqual([1280, 800]);
     const password = element(snap, "password text", "Password").bounds;

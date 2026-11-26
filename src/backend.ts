@@ -106,9 +106,20 @@ function targetArg(target: DeskTarget): Record<string, unknown> {
   }
 }
 
-/** The `screenshot` warning when secret fields could not be masked. */
-export const UNMASKED_WARNING =
-  "secret fields were not masked: the accessibility tree (AT-SPI) is unavailable";
+/**
+ * The start of the `screenshot` warning when secret fields could not all be
+ * masked (AT-SPI is unavailable, or the accessibility tree was too large to
+ * walk in full). The helper's reason follows it.
+ */
+export const UNMASKED_WARNING = "secret fields were not masked";
+
+/** Longest helper reason carried in the unmasked warning. */
+const MAX_UNMASKED_REASON = 200;
+
+function unmaskedWarning(reason: string): string {
+  const text = reason.trim().slice(0, MAX_UNMASKED_REASON);
+  return `${UNMASKED_WARNING}: ${text || "the accessibility tree (AT-SPI) is unavailable"}`;
+}
 
 export class X11DeskBackend implements DeskBackend {
   readonly kind = "x11";
@@ -268,7 +279,7 @@ export class X11DeskBackend implements DeskBackend {
           ok: true,
           screenshotPng: new Uint8Array(Buffer.from(png, "base64")),
           ...(typeof reply["unmasked"] === "string"
-            ? { text: UNMASKED_WARNING }
+            ? { text: unmaskedWarning(reply["unmasked"]) }
             : {}),
         };
       }

@@ -31,7 +31,7 @@ Copy and paste go through `key` (`Control+c`, `Control+v`), as they would for a 
 
 ### Secret masking
 
-The helper finds secret fields through AT-SPI and masks them before the image leaves the desk (Stewards tech spec §5.8). In a snapshot their value reads `(hidden)`. Without AT-SPI there are no snapshots or refs, and a screenshot is returned with the warning text `secret fields were not masked: ...`, so the gateway runs its own PII pass.
+The helper finds secret fields through AT-SPI and masks them before the image leaves the desk (Stewards tech spec §5.8). In a snapshot their value reads `(hidden)`. Without AT-SPI there are no snapshots or refs, and a screenshot is returned with the warning text `secret fields were not masked: ...`, so the gateway runs its own PII pass. The same warning comes back when the accessibility tree is too large to walk in full (more than 100,000 nodes): the fields that were found are still masked, but the frame is flagged because some may have been missed.
 
 ## How it works
 
@@ -41,7 +41,7 @@ Starting `import` and `xdotool` for every action costs 194 to 372 ms (spike 1, B
 - Input goes through the XTEST extension. Characters that are not on the keyboard are mapped onto a spare keycode for the keystroke and unmapped afterwards.
 - A helper that dies, or that stops answering after an action timed out, is replaced on the next action.
 - The helper and `shell` commands get only an allow-listed environment (`PATH`, `HOME`, locale, `XAUTHORITY`, the session and accessibility bus addresses) plus `DISPLAY`. Agent secrets never reach them.
-- File actions open the confined path with `O_NOFOLLOW`, so a symlink swapped in after the guard checked the path is refused.
+- File actions open the confined path with `O_NOFOLLOW`, so a symlink swapped in after the guard checked the path is refused, and with `O_NONBLOCK`, so a FIFO or other special file cannot block the open. Anything that is not a regular file is refused.
 
 ## Requirements
 
@@ -54,6 +54,8 @@ On Ubuntu or Debian:
 ```bash
 sudo apt-get install xvfb dbus at-spi2-core python3-xlib python3-gi gir1.2-atspi-2.0
 ```
+
+The Stewards DESKTOP image (`tool-sandbox-images` `profiles/desktop`, Debian 13) needs `python3 python3-xlib python3-gi gir1.2-atspi-2.0 at-spi2-core` added to its package list for this plugin; xdotool and ImageMagick are not used. Snapshots report AT-SPI 2.56's `button` role as `push button`, the name older releases use, so roles do not change with the distribution.
 
 The plugin refuses to start when there is no display: `DISPLAY` unset, a display that does not answer, or python3-xlib missing. The error says what is wrong, and no provider is registered.
 

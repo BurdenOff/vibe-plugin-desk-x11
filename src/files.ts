@@ -5,7 +5,10 @@
  * folder after resolving symlinks, and hands the result over in
  * `ConfinedPaths`. These functions only use those paths. The last path
  * component is opened with O_NOFOLLOW, so a symlink swapped in after the
- * guard checked the path is refused instead of followed.
+ * guard checked the path is refused instead of followed. Files are also
+ * opened with O_NONBLOCK, so a FIFO (or other special file) in the folder
+ * cannot block the open forever; anything that is not a regular file is
+ * refused before it is read or written.
  */
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
@@ -35,6 +38,9 @@ function errnoOf(err: unknown): string | undefined {
     : undefined;
 }
 
+const notRegular = (verb: string): DeskBackendResult =>
+  fail("TARGET_NOT_FOUND", `cannot ${verb}: not a regular file`);
+
 function fileFailure(err: unknown, verb: string): DeskBackendResult {
   switch (errnoOf(err)) {
     case "ENOENT":
@@ -46,6 +52,9 @@ function fileFailure(err: unknown, verb: string): DeskBackendResult {
       );
     case "EISDIR":
       return fail("TARGET_NOT_FOUND", `cannot ${verb}: the path is a folder`);
+    case "ENXIO":
+      // O_WRONLY|O_NONBLOCK on a FIFO with no reader.
+      return notRegular(verb);
     case "EACCES":
     case "EPERM":
       return fail("TARGET_NOT_FOUND", `cannot ${verb}: permission denied`);
@@ -66,17 +75,16 @@ export async function readConfinedFile(
     return fail("OUTSIDE_WORKSPACE_FOLDER", "no confined path was given");
   let handle;
   try {
-    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    handle = await open(
+      path,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
   } catch (err) {
     return fileFailure(err, "read the file");
   }
   try {
     const info = await handle.stat();
-    if (!info.isFile())
-      return fail(
-        "TARGET_NOT_FOUND",
-        "cannot read the file: not a regular file",
-      );
+    if (!info.isFile()) return notRegular("read the file");
     const size = Math.max(0, Math.min(maxBytes, info.size));
     const buffer = Buffer.alloc(size);
     let offset = 0;
@@ -116,13 +124,15 @@ export async function writeConfinedFile(
       constants.O_WRONLY |
         constants.O_CREAT |
         constants.O_TRUNC |
-        constants.O_NOFOLLOW,
+        constants.O_NOFOLLOW |
+        constants.O_NONBLOCK,
       0o600,
     );
   } catch (err) {
     return fileFailure(err, "write the file");
   }
   try {
+    if (!(await handle.stat()).isFile()) return notRegular("write the file");
     const data = Buffer.from(content, "utf8");
     await handle.writeFile(data);
     return { ok: true, text: `${data.length} bytes written` };

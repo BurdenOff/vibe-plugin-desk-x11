@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
+  closeSync,
+  constants,
   mkdirSync,
+  openSync,
   readFileSync,
   statSync,
   symlinkSync,
@@ -79,8 +83,25 @@ describe("X11DeskBackend screen actions", () => {
     const unmasked = setup("no-atspi");
     const raw = await unmasked.act({ type: "screenshot" });
     expect(raw.ok).toBe(true);
-    expect(raw.text).toBe(UNMASKED_WARNING);
+    expect(raw.text).toBe(`${UNMASKED_WARNING}: AT-SPI is unavailable`);
     await unmasked.backend.close();
+  });
+
+  test("screenshot warns when the mask walk was cut short", async () => {
+    const truncated = setup("truncated");
+    const shot = await truncated.act({ type: "screenshot" });
+    expect(shot.ok).toBe(true);
+    expect(shot.text).toBe(
+      `${UNMASKED_WARNING}: the accessibility tree has more than 100000 nodes, so some secret fields may not be masked`,
+    );
+    await truncated.backend.close();
+
+    const blank = setup("blank-unmasked");
+    const raw = await blank.act({ type: "screenshot" });
+    expect(raw.text).toBe(
+      `${UNMASKED_WARNING}: the accessibility tree (AT-SPI) is unavailable`,
+    );
+    await blank.backend.close();
   });
 
   test("snapshot passes the tree and its text through", async () => {
@@ -392,6 +413,45 @@ describe("X11DeskBackend files and shell", () => {
       (await act({ type: "read_file", path: "../etc/passwd", maxBytes: 10 }))
         .error?.code,
     ).toBe("OUTSIDE_WORKSPACE_FOLDER");
+    await backend.close();
+  });
+
+  test("a FIFO is refused at once instead of blocking the open", async () => {
+    const { backend, act, folder } = setup();
+    const fifo = join(folder, "pipe");
+    expect(spawnSync("mkfifo", [fifo]).status).toBe(0);
+    const started = Date.now();
+    const read = await act(
+      { type: "read_file", path: "pipe", maxBytes: 10 },
+      2_000,
+    );
+    expect(read.error).toEqual({
+      code: "TARGET_NOT_FOUND",
+      message: "cannot read the file: not a regular file",
+    });
+    // No reader: O_WRONLY|O_NONBLOCK fails with ENXIO.
+    const write = await act(
+      { type: "write_file", path: "pipe", content: "x" },
+      2_000,
+    );
+    expect(write.error).toEqual({
+      code: "TARGET_NOT_FOUND",
+      message: "cannot write the file: not a regular file",
+    });
+    // With a reader the open succeeds, and the type check refuses it.
+    const reader = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const held = await act(
+        { type: "write_file", path: "pipe", content: "x" },
+        2_000,
+      );
+      expect(held.error?.message).toBe(
+        "cannot write the file: not a regular file",
+      );
+    } finally {
+      closeSync(reader);
+    }
+    expect(Date.now() - started).toBeLessThan(2_000);
     await backend.close();
   });
 

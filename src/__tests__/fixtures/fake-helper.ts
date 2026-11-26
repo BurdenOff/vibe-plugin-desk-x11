@@ -8,6 +8,8 @@
  *   silent           never says it is ready
  *   exit             exits at once without a word
  *   not-ready        sends a first line that is neither ready nor fatal
+ *   truncated        like ready, but screenshots report a truncated mask walk
+ *   blank-unmasked   like ready, but screenshots report an empty unmasked reason
  *
  * Requests: `fail` answers TARGET_NOT_FOUND, `weird` answers an unknown
  * code, `hang` never answers, `die` exits, `noise` sends junk lines before
@@ -30,12 +32,19 @@ if (mode === "exit") {
 if (mode === "not-ready") {
   write({ hello: true });
 }
-if (mode === "ready" || mode === "no-atspi") {
+const UNMASKED: Record<string, string> = {
+  "no-atspi": "AT-SPI is unavailable",
+  truncated:
+    "the accessibility tree has more than 100000 nodes, so some secret fields may not be masked",
+  "blank-unmasked": "  ",
+};
+
+if (mode === "ready" || mode in UNMASKED) {
   write({
     ready: true,
     width: 1280,
     height: 800,
-    atspi: mode === "ready",
+    atspi: mode !== "no-atspi",
     ...(mode === "no-atspi"
       ? { atspiError: "AT-SPI bindings are not installed" }
       : {}),
@@ -85,9 +94,7 @@ process.stdin.on("data", (chunk: Buffer) => {
           id: req.id,
           ok: true,
           png: PNG,
-          ...(mode === "no-atspi"
-            ? { unmasked: "AT-SPI is unavailable" }
-            : { masked: 0 }),
+          ...(mode in UNMASKED ? { unmasked: UNMASKED[mode] } : { masked: 0 }),
         });
         break;
       case "snapshot":
