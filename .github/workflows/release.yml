@@ -1,5 +1,5 @@
 # vendored from algoshred/ci-workflows@8c122aab48d563baea1e6be0e42c71ddfa26a614 # v2026.1202.1
-# source: templates/plugin/release.yml. Do not edit: regenerate with scripts/vendor.ts in algoshred/ci-workflows.
+# source: templates/plugin/release.yml, adapted for npm trusted publishing (BOFF-17508; see below).
 # Release caller for a public vibe plugin (plan sections 8.3 and 10.7).
 #
 # Every push to main publishes the next free CalVer (YYYY.MDD.PATCH) of the
@@ -9,16 +9,25 @@
 #
 # node-lib-release.yml runs a frozen install, `boff sanity --force` (format
 # check, lint, bun check, build with `tsc --emitDeclarationOnly`, tests), stamps
-# the version, rebuilds, checks the tarball and publishes, with npm provenance
-# when the repository is public (npm refuses provenance from a private one). common-release-finalize.yml then waits until
+# the version, rebuilds, checks the tarball and publishes it from a GitHub-hosted
+# runner through npm trusted publishing. common-release-finalize.yml then waits until
 # npm actually serves the version, verifies the tarball digest, tags the
 # released commit and creates the GitHub Release.
 #
-# Public repositories cannot read the org secret NPM_TOKEN, so the publish token
-# is the repository secret NPMJS_VIBECONTROLS_TOKEN (NPM_TOKEN stays as a
-# fallback for repositories that were given one). The @vibecontrols plugins
-# publish with auth-mode token until each has an npm trusted publisher
-# (BOFF-17508); the publish job runs on a GitHub-hosted runner either way.
+# npm trusted publishing (BOFF-17508): the publish uses GitHub Actions OIDC
+# (auth-mode oidc, the reusable's default) and no npm write token, so this
+# workflow passes neither NPMJS_VIBECONTROLS_TOKEN nor NPM_TOKEN. npm trusts
+# the CALLING file, so @vibecontrols/vibe-plugin-desk-x11 must have a trusted publisher
+# for Algoshred/vibe-plugin-desk-x11 + release.yml, registered once with
+#   npm trust github @vibecontrols/vibe-plugin-desk-x11 --file release.yml --repo Algoshred/vibe-plugin-desk-x11 --allow-publish --yes
+# Renaming this file, or publishing from another workflow file, breaks the
+# publish until the registration is changed on npmjs.com, and a registration
+# expires unless a publish from this file succeeds within two days. npm adds
+# provenance by itself for a public repository and skips it for a private one,
+# so no provenance input is passed. package.json "repository" must stay at
+# git+https://github.com/Algoshred/vibe-plugin-desk-x11.git.
+# templates/plugin/release.yml in ci-workflows still sets auth-mode token:
+# when re-vendoring, keep the oidc changes in this file.
 #
 # Vendored with scripts/vendor.ts together with plugin/pr-check.yml.
 name: Release
@@ -60,22 +69,17 @@ jobs:
       # Every plugin publishes as @vibecontrols/<repository name>; the release
       # fails if package.json says otherwise.
       package-name: '@vibecontrols/${{ github.event.repository.name }}'
-      auth-mode: token
       version: ${{ inputs.version || '' }}
       verify-command: ./node_modules/.bin/boff sanity --force
-      # npm accepts --provenance only from a public source repository and
-      # rejects the publish (E422) from a private one, so a private plugin
-      # repository (for example vibe-plugin-desk-macos) publishes without it.
-      # Public repositories keep provenance. The plugin signature below is
-      # independent of provenance and stays on either way.
-      provenance: ${{ !github.event.repository.private }}
+      # No provenance input: under oidc npm attaches provenance itself for a
+      # public repository (and omits it for a private one). The plugin
+      # signature below is independent of provenance.
       # Plugin signing (BOFF-16561): a repository whose plugin the agent
       # requires to be signed (every desk plugin) sets the variable
       # VIBE_PLUGIN_SIGNING_KEY_ID and the secret VIBE_PLUGIN_SIGNING_KEY.
       # Without the variable the release is not signed, as before.
       signing-key-id: ${{ vars.VIBE_PLUGIN_SIGNING_KEY_ID || '' }}
     secrets:
-      NPM_TOKEN: ${{ secrets.NPMJS_VIBECONTROLS_TOKEN || secrets.NPM_TOKEN }}
       PLUGIN_SIGNING_KEY: ${{ secrets.VIBE_PLUGIN_SIGNING_KEY }}
 
   finalize:
