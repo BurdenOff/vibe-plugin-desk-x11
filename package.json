@@ -78,6 +78,7 @@
     "!dist/**/*.map",
     "helper/desk_x11_helper.py",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "vibe-plugin.sig.json"
   ]
 }
