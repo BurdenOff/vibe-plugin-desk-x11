@@ -1,4 +1,4 @@
-# vendored from algoshred/ci-workflows@0d0478a87a2e15eb77c969d29113bbacaeb0d211
+# vendored from algoshred/ci-workflows@8c122aab48d563baea1e6be0e42c71ddfa26a614 # v2026.1202.1
 # source: .github/workflows/plugin-pr-check.yml. Do not edit: regenerate with scripts/vendor.ts in algoshred/ci-workflows.
 # Reusable PR check for public vibe plugins (`vibe-plugin-*`, plan sections 8.3
 # and 10.7). Plugin repositories are PUBLIC and cannot call this private
@@ -23,10 +23,10 @@ on:
   workflow_call:
     inputs:
       runs-on:
-        description: Runner label.
+        description: 'Runner label override. Empty (the default) routes each job itself: vars.LINUX_RUNNER, or vars.LINUX_DIND_RUNNER for jobs that need Docker, falling back to ubuntu-latest.'
         required: false
         type: string
-        default: ubuntu-latest
+        default: ''
       timeout-minutes:
         description: Timeout of each job, in minutes.
         required: false
@@ -68,7 +68,7 @@ permissions:
 jobs:
   sanity:
     name: Sanity (format, lint, check, build, test)
-    runs-on: ${{ inputs.runs-on }}
+    runs-on: ${{ inputs.runs-on || 'ubuntu-latest' }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
       contents: read
@@ -201,7 +201,7 @@ jobs:
   audit:
     name: bun audit
     if: inputs.audit
-    runs-on: ${{ inputs.runs-on }}
+    runs-on: ${{ inputs.runs-on || 'ubuntu-latest' }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
       contents: read
@@ -217,6 +217,8 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
+          # No binary cache saves from pull requests: saves are billed egress (BOFF-17809).
+          no-cache: ${{ github.event_name == 'pull_request' }}
           bun-version-file: ${{ inputs.working-directory == '.' && '.bun-version' || format('{0}/.bun-version', inputs.working-directory) }}
 
       - name: bun audit --audit-level=high
@@ -224,6 +226,9 @@ jobs:
         env:
           BLOCKING: ${{ inputs.audit-blocking }}
         run: |
+          # The step shell runs with -e; without set +e a finding ends the step
+          # before the advisory/blocking decision below (BOFF-11131).
+          set +e
           set -uo pipefail
           # bun audit exits 1 both on findings and when the registry is
           # unreachable; retry once and tell the two apart from the output.
