@@ -4,6 +4,53 @@ The Linux desktop provider for BotManor Stewards desks. It drives an X11 display
 
 Install it next to the desk meta plugin. The meta routes actions here and enforces fencing, idempotency, workspace-folder confinement, timeouts, local consent and the kill switch. This plugin works the screen, the workspace files and the shell.
 
+## Install
+
+**What the machine needs.**
+
+- Linux with an X display (Xvfb, Xorg or XWayland) and a person's desktop session on it, or a Stewards cloud desk. The agent must run as the user who owns the display, with `DISPLAY` (and `XAUTHORITY` where the display needs it) set, or with `desk-x11.display` configured. Pure Wayland is not supported.
+- The runtime packages listed under [Requirements](#requirements): Python 3 with python3-xlib for input and screenshots, and AT-SPI with a session D-Bus for snapshots, refs and secret masking. xdotool, xclip and ImageMagick are not needed.
+- The VibeControls agent with the desk meta plugin, `@vibecontrols/vibe-plugin-desk`.
+
+**Install both plugins** as the user who owns the display:
+
+```bash
+vibe plugin install @vibecontrols/vibe-plugin-desk
+vibe plugin install @vibecontrols/vibe-plugin-desk-x11
+```
+
+Desk plugins are never trusted by default, so each install asks for confirmation (`--yes` confirms in a non-interactive run). The agent loads a desk plugin only when its `vibe-plugin.sig.json` verifies against a key in the agent's trust root; a changed or unsigned package is refused.
+
+**Turn remote control on.** It stays off after the install. The person at the machine turns it on with `vibe config --set desk.remote-control=on`, and can stop everything at any time with `vibe desk kill`.
+
+**Status.** The package is published and signed, but it is not offered yet: it is not in the agent's plugin catalog, and it is not in the desk meta's `DESK_PROVIDERS`, so neither the agent nor the meta installs it for anyone. Installed by hand as above, it registers as a desk provider and the meta routes actions to it like any other. The Stewards DESKTOP image installs it at build time from the version pinned in `DESK_X11_PLUGIN_VERSION`. Offering it on people's own machines is a separate change that:
+
+1. catalogues the package in the agent as `trusted: false`, not a default, Linux only, pinned to the signed release's `integrity`;
+2. adds it to the desk meta's `DESK_PROVIDERS` as opt-in.
+
+## Release and signing
+
+This plugin hands a person's own machine to a Steward, so every release is signed (BOFF-16561, BotManor spec 10 §8 T7).
+
+- Every push to `main` that changes more than documentation runs `.github/workflows/release.yml` (a manual dispatch or a pushed CalVer tag also releases). It stamps the next free CalVer version, runs `boff sanity --force`, builds, signs the package with the `VIBE_PLUGIN_SIGNING_KEY` secret under the key id in the `VIBE_PLUGIN_SIGNING_KEY_ID` variable (`vc-plugins-2026-11`), checks the packed tarball the way the agent does, and publishes it to npm under `latest` through npm trusted publishing (GitHub Actions OIDC, no npm token). The repository is private, so the release carries no npm provenance.
+- npm trusts the calling file: the trusted publisher of `@vibecontrols/vibe-plugin-desk-x11` is `Algoshred/vibe-plugin-desk-x11` with `release.yml`. Renaming the file, or publishing from another workflow, breaks the publish until the registration on npmjs.com is changed.
+- Never clear the `VIBE_PLUGIN_SIGNING_KEY_ID` variable to get a release through: an unsigned desk plugin does not load.
+- Unpublish and deprecate are not trusted-publishing operations. A maintainer runs them from their own npm session with 2FA (`npm-unpublish.yml` documents the commands). To withdraw a bad release, deprecate it (`npm deprecate @vibecontrols/vibe-plugin-desk-x11@<version> "<reason>"`); a catalog or image pin keeps desks on the release it names.
+
+The one-time bootstrap is done: the signing key is a repository secret, `2026.1202.1` was published by hand with the npm token, and `2026.1202.2` was the first release published through OIDC (BOFF-16563).
+
+**Check a published release** the way the agent does, with the agent's verifier and trust root (a clone of `Algoshred/vibecontrols-agent` next to this one):
+
+```bash
+mkdir -p ../desk-x11-check && cd ../desk-x11-check
+npm pack @vibecontrols/vibe-plugin-desk-x11@<version> && tar -xzf *.tgz
+bun -e 'import { verifyPluginPackage } from "../vibecontrols-agent/src/core/plugin-signature.ts";
+import { PLUGIN_SIGNING_KEYS } from "../vibecontrols-agent/src/config/plugin-trust-root.ts";
+console.log(verifyPluginPackage("package", "@vibecontrols/vibe-plugin-desk-x11", PLUGIN_SIGNING_KEYS));'
+```
+
+It prints `{ ok: true, keyId: "vc-plugins-2026-11", ... }` for a good release and `ok: false` with a reason, such as `FILE_CHANGED`, otherwise.
+
 ## Actions
 
 | Action         | What it does                                                                                                                            |
@@ -55,13 +102,13 @@ On Ubuntu or Debian:
 sudo apt-get install xvfb dbus at-spi2-core python3-xlib python3-gi gir1.2-atspi-2.0
 ```
 
-The Stewards DESKTOP image (`tool-sandbox-images` `profiles/desktop`, Debian 13) needs `python3 python3-xlib python3-gi gir1.2-atspi-2.0 at-spi2-core` added to its package list for this plugin; xdotool and ImageMagick are not used. Snapshots report AT-SPI 2.56's `button` role as `push button`, the name older releases use, so roles do not change with the distribution.
+The Stewards DESKTOP image (`tool-sandbox-images` `profiles/desktop`, Debian 13) carries these packages and brings up the session D-Bus and the accessibility bus for the desk user at start (tool-sandbox-images#50). This plugin does not use xdotool or ImageMagick; the image keeps them for its own start checks. Snapshots report AT-SPI 2.56's `button` role as `push button`, the name older releases use, so roles do not change with the distribution.
 
 The plugin refuses to start when there is no display: `DISPLAY` unset, a display that does not answer, or python3-xlib missing. The error says what is wrong, and no provider is registered.
 
 ## Configuration
 
-Set with `vibe config set <key> <value>`:
+Set with `vibe config --set <key>=<value>`, for example `vibe config --set desk-x11.display=:99`:
 
 | Key                | Default                                    | Meaning                       |
 | ------------------ | ------------------------------------------ | ----------------------------- |

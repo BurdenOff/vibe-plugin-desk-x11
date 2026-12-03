@@ -14,7 +14,7 @@
  * the connection, or python3-xlib missing) it refuses to start with a clear
  * error and registers nothing.
  *
- * Configuration (`vibe config set <key> <value>`):
+ * Configuration (`vibe config --set <key>=<value>`):
  *   desk-x11.display   X display name such as :99 (default: $DISPLAY)
  *   desk-x11.python    Python 3 interpreter for the helper
  *                      (default: /usr/bin/python3, else python3 on PATH)
