@@ -374,10 +374,16 @@ def _text_of(acc: Any) -> Optional[str]:
         return None
 
 
+# Roles whose value a snapshot reads; a secret-sounding name hides any of them.
+# Browsers expose <input type=number> as a spin button and ARIA comboboxes as
+# combo boxes, so a CVV or PIN field can have either role.
+VALUE_ROLES = ("text", "entry", "password text", "combo box", "spin button")
+
+
 def _is_secret(acc: Any, role: str, name: str) -> bool:
     if role == "password text":
         return True
-    return role in ("text", "entry") and bool(SECRET_NAME.search(name))
+    return role in VALUE_ROLES and bool(SECRET_NAME.search(name))
 
 
 def walk_showing(
@@ -745,7 +751,7 @@ class DeskServer:
                 "app": app,
                 "window": title,
             }
-            if role in ("text", "entry", "password text", "combo box", "spin button"):
+            if role in VALUE_ROLES:
                 if _is_secret(node, role, name):
                     if _text_of(node):
                         element["value"] = "(hidden)"

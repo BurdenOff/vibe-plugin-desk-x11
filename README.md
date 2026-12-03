@@ -86,7 +86,7 @@ Copy and paste go through `key` (`Control+c`, `Control+v`), as they would for a 
 
 ### Secret masking
 
-The helper finds secret fields through AT-SPI and masks them before the image leaves the desk (Stewards tech spec §5.8). In a snapshot their value reads `(hidden)`. Without AT-SPI there are no snapshots or refs, and a screenshot is returned with the warning text `secret fields were not masked: ...`, so the gateway runs its own PII pass. The same warning comes back when the accessibility tree is too large to walk in full (more than 100,000 nodes): the fields that were found are still masked, but the frame is flagged because some may have been missed.
+The helper finds secret fields through AT-SPI and masks them before the image leaves the desk (Stewards tech spec §5.8). A secret field is a password field, or a text field, entry, combo box or spin button whose accessible name sounds secret (password, token, API key, one-time code, card number, CVV, PIN and similar); browsers expose a numeric input as a spin button. In a snapshot their value reads `(hidden)`. Without AT-SPI there are no snapshots or refs, and a screenshot is returned with the warning text `secret fields were not masked: ...`, so the gateway runs its own PII pass. The same warning comes back when the accessibility tree is too large to walk in full (more than 100,000 nodes): the fields that were found are still masked, but the frame is flagged because some may have been missed.
 
 ## How it works
 

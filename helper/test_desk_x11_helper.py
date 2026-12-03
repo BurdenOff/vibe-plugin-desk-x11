@@ -239,6 +239,23 @@ class SecretRectsTest(unittest.TestCase):
         _rects, truncated = h.secret_rects()
         self.assertTrue(truncated)
 
+    def test_secret_named_spin_buttons_and_combo_boxes_are_masked(self):
+        cvv = FakeNode("spin button", "CVV", rect=FakeRect(5, 6, 20, 8))
+        otp = FakeNode("combo box", "One-time code", rect=FakeRect(7, 8, 20, 8))
+        plain = FakeNode("spin button", "Quantity", rect=FakeRect(9, 9, 20, 8))
+        window = FakeNode("frame", "Checkout", children=[cvv, otp, plain])
+        h.Atspi = FakeAtspi(FakeNode(children=[FakeNode("application", "app", children=[window])]))
+        rects, truncated = h.secret_rects()
+        self.assertEqual(sorted(rects), [(5, 6, 20, 8), (7, 8, 20, 8)])
+        self.assertFalse(truncated)
+
+    def test_is_secret_covers_every_value_role(self):
+        for role in ("text", "entry", "combo box", "spin button"):
+            self.assertTrue(h._is_secret(None, role, "PIN"), role)
+            self.assertFalse(h._is_secret(None, role, "Quantity"), role)
+        self.assertTrue(h._is_secret(None, "password text", "anything"))
+        self.assertFalse(h._is_secret(None, "label", "Password"))
+
     def test_hidden_and_stopped_walks(self):
         hidden = FakeNode("password text", "Password", rect=FakeRect(1, 2, 3, 4), showing=False)
         window = FakeNode("frame", "Login", children=[hidden])
