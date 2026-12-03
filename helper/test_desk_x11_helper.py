@@ -253,11 +253,16 @@ class FakeProp:
 
 
 class FakeWindow:
-    def __init__(self, wid, wm_class=None, parent=None, gone=False):
+    def __init__(self, wid, wm_class=None, parent=None, gone=False, children=(), wm_state=False):
         self.id = wid
         self.wm_class = wm_class
         self.parent = parent
         self.gone = gone
+        self.children = list(children)
+        self.wm_state = wm_state
+
+    def get_full_property(self, _atom, _type):
+        return FakeProp([1, 0]) if self.wm_state else None
 
     def get_wm_class(self):
         if self.gone:
@@ -270,6 +275,7 @@ class FakeWindow:
 
         tree = Tree()
         tree.parent = self.parent if self.parent is not None else 0
+        tree.children = self.children
         return tree
 
 
@@ -355,5 +361,69 @@ class ActiveAppTest(unittest.TestCase):
         server = fake_server(active=[40], windows=[gone])
         self.assertEqual(server.op_active_app({}), {"app": None})
 
+    def test_empty_wm_class_names_are_none(self):
+        blank = FakeWindow(41, ("", ""))
+        server = fake_server(active=[41], windows=[blank])
+        self.assertEqual(server.op_active_app({}), {"app": None})
+
     def test_the_operation_is_allow_listed(self):
         self.assertIn("active_app", h.DeskServer.OPS)
+
+
+def framed(server, client_classes, depth=1, extra=0):
+    """A window manager frame (no WM_CLASS) holding clients `depth` levels down."""
+    clients = [
+        FakeWindow(100 + i, wm_class, wm_state=True) for i, wm_class in enumerate(client_classes)
+    ]
+    inner = clients + [FakeWindow(200 + i) for i in range(extra)]
+    for level in range(depth - 1):
+        inner = [FakeWindow(300 + level, children=inner)]
+    frame = FakeWindow(50, None, parent=server.root, children=inner)
+    for w in clients:
+        w.parent = frame
+    return frame
+
+
+class FrameFocusTest(unittest.TestCase):
+    """The input focus on a reparenting window manager's frame (no _NET_ACTIVE_WINDOW)."""
+
+    def test_finds_the_client_inside_the_frame(self):
+        server = fake_server(active=None)
+        server.d.focus = framed(server, [("mousepad", "Mousepad")])
+        self.assertEqual(
+            server.op_active_app({}), {"app": {"name": "Mousepad", "instance": "mousepad"}}
+        )
+
+    def test_finds_a_client_a_few_levels_down(self):
+        server = fake_server(active=None)
+        server.d.focus = framed(server, [("gedit", "Gedit")], depth=3)
+        self.assertEqual(server.op_active_app({})["app"]["name"], "Gedit")
+
+    def test_a_client_deeper_than_the_limit_is_none(self):
+        server = fake_server(active=None)
+        server.d.focus = framed(server, [("gedit", "Gedit")], depth=h.MAX_FRAME_DEPTH + 1)
+        self.assertEqual(server.op_active_app({}), {"app": None})
+
+    def test_two_clients_in_one_frame_is_none(self):
+        server = fake_server(active=None)
+        server.d.focus = framed(server, [("a", "A"), ("b", "B")])
+        self.assertEqual(server.op_active_app({}), {"app": None})
+
+    def test_a_frame_without_a_client_is_none(self):
+        server = fake_server(active=None)
+        server.d.focus = framed(server, [], extra=3)
+        self.assertEqual(server.op_active_app({}), {"app": None})
+
+    def test_a_frame_larger_than_the_budget_is_none(self):
+        server = fake_server(active=None)
+        server.d.focus = framed(server, [("mousepad", "Mousepad")], extra=h.MAX_FRAME_WINDOWS)
+        # Breadth first: the client comes first, but the search must finish to
+        # know it is the only one, and the budget runs out before that.
+        self.assertEqual(server.op_active_app({}), {"app": None})
+
+    def test_a_client_that_went_away_is_none(self):
+        server = fake_server(active=None)
+        frame = framed(server, [("mousepad", "Mousepad")])
+        frame.children[0].gone = True
+        server.d.focus = frame
+        self.assertEqual(server.op_active_app({}), {"app": None})

@@ -71,6 +71,11 @@ MAX_SCROLL_STEPS = 100
 SELECTION_TIMEOUT_S = 2.0
 # Remapped keycodes need a moment before clients have read the new mapping.
 REMAP_SETTLE_S = 0.03
+# active_app: how far up from the focused window WM_CLASS is looked for, and
+# how much of a window manager frame is searched for the client inside it.
+MAX_ANCESTORS = 8
+MAX_FRAME_DEPTH = 3
+MAX_FRAME_WINDOWS = 64
 
 SECRET_NAME = re.compile(
     r"pass(word|phrase|code)|secret|token|api.?key|otp|one.?time|"
@@ -863,33 +868,78 @@ class DeskServer:
             return None  # X.NONE or X.PointerRoot: nothing has the focus
         return focus
 
+    def _client_in_frame(self, frame: Any) -> Any:
+        """The one client window inside a window manager frame, or None.
+
+        A reparenting window manager without _NET_ACTIVE_WINDOW can leave the
+        input focus on its frame, which has no WM_CLASS. The client is the
+        descendant that carries WM_STATE (what XmuClientWindow looks for).
+        The search is bounded, and finding none, more than one, or running
+        out of budget gives None, so the desk meta refuses the action.
+        """
+        wm_state = self.atom("WM_STATE")
+        queue: List[Tuple[Any, int]] = [(frame, 0)]
+        found: List[Any] = []
+        visited = 0
+        while queue:
+            if visited >= MAX_FRAME_WINDOWS:
+                return None
+            window, depth = queue.pop(0)
+            visited += 1
+            if window is not frame and window.get_full_property(wm_state, X.AnyPropertyType) is not None:
+                found.append(window)
+                continue
+            if depth < MAX_FRAME_DEPTH:
+                queue.extend((child, depth + 1) for child in window.query_tree().children)
+        return found[0] if len(found) == 1 else None
+
     def op_active_app(self, _req: Dict[str, Any]) -> Dict[str, Any]:
         """The app in front, by WM_CLASS, for the desk meta's app allow list.
 
         The focus can sit on a child of a client window, so the WM_CLASS is
-        looked up on the window and then on its ancestors. Only the class and
-        instance names are returned, never the title.
+        looked up on the window and then on its ancestors. When the focus sits
+        on a window manager frame instead, the client inside the frame is
+        used. Only the class and instance names are returned, never the title.
+
+        WM_CLASS is set by the client itself, so any X client on the display
+        can claim any app name. The allow list keeps a Steward to the apps the
+        person approved; it does not tell apart two programs that claim the
+        same WM_CLASS (README, "App allow list").
         """
-        window = self._active_window()
-        for _ in range(8):
+        start = self._active_window()
+        if start is None or start.id == self.root.id:
+            return {"app": None}
+        try:
+            wm_class = self._wm_class_up(start)
+            if wm_class is None:
+                client = self._client_in_frame(start)
+                wm_class = client.get_wm_class() if client is not None else None
+        except xerror.XError:
+            return {"app": None}  # a window went away
+        if not wm_class:
+            return {"app": None}
+        instance, klass = (list(wm_class) + ["", ""])[:2]
+        name = clip(klass or instance, MAX_NAME)
+        if not name:
+            return {"app": None}
+        return {
+            "app": {
+                "name": name,
+                **({"instance": clip(instance, MAX_NAME)} if instance and instance != klass else {}),
+            }
+        }
+
+    def _wm_class_up(self, window: Any) -> Any:
+        """WM_CLASS of `window` or its nearest ancestor that has one, else None."""
+        for _ in range(MAX_ANCESTORS):
             if window is None or window.id == self.root.id:
-                break
-            try:
-                wm_class = window.get_wm_class()
-                if wm_class:
-                    instance, klass = (list(wm_class) + ["", ""])[:2]
-                    name = clip(klass or instance, MAX_NAME)
-                    return {
-                        "app": {
-                            "name": name,
-                            **({"instance": clip(instance, MAX_NAME)} if instance and instance != klass else {}),
-                        }
-                    }
-                parent = window.query_tree().parent
-            except xerror.XError:
-                return {"app": None}  # the window went away
+                return None
+            wm_class = window.get_wm_class()
+            if wm_class:
+                return wm_class
+            parent = window.query_tree().parent
             window = None if isinstance(parent, int) else parent
-        return {"app": None}
+        return None
 
     # -- clipboard --------------------------------------------------------
 
