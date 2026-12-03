@@ -76,13 +76,17 @@ Refs from the last `snapshot` are the default target. Pixel points are the fallb
 
 On a person's own machine the desk meta lets a Steward act only in the apps the person approved. Before each screen action it asks this provider which app is in front, through `activeApp()`. The answer is the WM_CLASS of the focused top-level window: `name` is the class (for example `Mousepad`) and `bundleId` is the instance when it differs (for example `mousepad`). Either one, in lower case, matches an approved app name, the same names `focus_window` and `{ by: "window" }` accept. The window title is never reported. With no window in focus the answer is `null` and the meta refuses the action; when the helper cannot answer, the meta refuses it too.
 
+When the focus sits on a window manager's frame rather than on the app's own window (a reparenting window manager that does not set `_NET_ACTIVE_WINDOW`), the provider uses the one client window inside that frame, the one that carries `WM_STATE`. If the frame holds no client, more than one, or more windows or deeper nesting than the helper will search (64 windows, 3 levels), the answer is `null` and the action is refused.
+
+**Limit: WM_CLASS is not a verified identity.** Every X client sets its own WM_CLASS, and any program connected to the display can claim any name, for example `Mousepad`. The allow list therefore keeps a well-behaved Steward to the apps the person approved, and stops it from acting in an app by mistake. It does not tell apart two programs that claim the same WM_CLASS, and it cannot stop a program that is already running as the person from posing as an approved app. `_NET_WM_PID` does not help, because the client sets that property too. X11 has no isolation between clients of the same user: any of them can read the screen and send input to any window. Approve only apps on a machine whose other programs you trust, and use a cloud desk or a separate user session for anything you would not let every program on the machine see.
+
 ### Clipboard
 
 Copy and paste go through `key` (`Control+c`, `Control+v`), as they would for a person. In-process callers can also use `backend.readClipboard()` and `backend.writeClipboard(text)` (up to 64 KB); the desk keeps serving text it put on the clipboard until something else copies.
 
 ### Secret masking
 
-The helper finds secret fields through AT-SPI and masks them before the image leaves the desk (Stewards tech spec §5.8). In a snapshot their value reads `(hidden)`. Without AT-SPI there are no snapshots or refs, and a screenshot is returned with the warning text `secret fields were not masked: ...`, so the gateway runs its own PII pass. The same warning comes back when the accessibility tree is too large to walk in full (more than 100,000 nodes): the fields that were found are still masked, but the frame is flagged because some may have been missed.
+The helper finds secret fields through AT-SPI and masks them before the image leaves the desk (Stewards tech spec §5.8). A secret field is a password field, or a text field, entry, combo box or spin button whose accessible name sounds secret (password, token, API key, one-time code, card number, CVV, PIN and similar); browsers expose a numeric input as a spin button. In a snapshot their value reads `(hidden)`. Without AT-SPI there are no snapshots or refs, and a screenshot is returned with the warning text `secret fields were not masked: ...`, so the gateway runs its own PII pass. The same warning comes back when the accessibility tree is too large to walk in full (more than 100,000 nodes): the fields that were found are still masked, but the frame is flagged because some may have been missed.
 
 ## How it works
 
@@ -128,7 +132,7 @@ bun run test:x11          # the common desk API against a fresh Xvfb
 bun run test:x11 --docker # the same in an Ubuntu 24.04 container
 ```
 
-`bun run test:x11` starts Xvfb on a free display and a private session D-Bus, runs the helper's Python unit tests, then drives a GTK test window through the desk guard: snapshot refs, clicks, typing, keys, scrolling, the clipboard, masking, files, shell and the refusal to start without a display. Without `DESK_X11_TEST_DISPLAY`, as in `bun run sanity`, those tests are skipped. CI runs them in the `X11 desk tests (Xvfb)` job.
+`bun run test:x11` starts Xvfb on a free display and a private session D-Bus, runs the helper's Python unit tests, then drives a GTK test window through the desk guard: snapshot refs, clicks, typing, keys, scrolling, the clipboard, masking, files, shell and the refusal to start without a display. It then runs the desk meta's own-machine safety layer (`vibe-plugin-desk`, a dev dependency) on top of the real backend with two plain X windows, and checks that an action runs in the approved app, is refused in another app, and is refused when no app is in front. Without `DESK_X11_TEST_DISPLAY`, as in `bun run sanity`, those tests are skipped. CI runs them in the `X11 desk tests (Xvfb)` job.
 
 ## License
 

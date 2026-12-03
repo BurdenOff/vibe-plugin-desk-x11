@@ -9,7 +9,9 @@
 # the AT-SPI accessibility bus), then runs:
 #   1. the helper's Python unit tests (helper/test_desk_x11_helper.py);
 #   2. src/__tests__/x11.test.ts, the common desk API driven through the SDK
-#      desk guard against a real GTK window on that display.
+#      desk guard against a real GTK window on that display;
+#   3. src/__tests__/meta.x11.test.ts, the desk meta's app allow list
+#      (vibe-plugin-desk safety layer) on top of the real backend.
 # Extra arguments go to `bun test`.
 #
 # Packages (Ubuntu/Debian): xvfb dbus at-spi2-core python3-xlib python3-gi
@@ -83,4 +85,4 @@ python3 -m unittest discover -s helper -p 'test_*.py'
 export DESK_X11_TEST_DISPLAY="$DISPLAY"
 export NO_AT_BRIDGE=0
 export GTK_A11Y=atspi
-dbus-run-session -- bun test src/__tests__/x11.test.ts --timeout 60000 "$@"
+dbus-run-session -- bun test src/__tests__/x11.test.ts src/__tests__/meta.x11.test.ts --timeout 60000 "$@"
