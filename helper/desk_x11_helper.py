@@ -17,8 +17,8 @@ Protocol: one JSON object per line.
               {"id": <int>, "ok": false, "code": "TARGET_NOT_FOUND" | "DESK_OFFLINE", "message"}
 
 Operations: info, screenshot, snapshot, click, type, key, scroll,
-focus_window, clipboard_get, clipboard_set. Nothing else is accepted, and no
-operation starts a process or touches a file.
+focus_window, active_app, clipboard_get, clipboard_set. Nothing else is
+accepted, and no operation starts a process or touches a file.
 
 Dependencies: python3-xlib (X protocol, XTEST) and, for snapshots, refs and
 secret masking, the AT-SPI GObject bindings (python3-gi, gir1.2-atspi-2.0)
@@ -853,6 +853,44 @@ class DeskServer:
         self._focus(window)
         return {"title": clip(self._title(window), MAX_NAME)}
 
+    def _active_window(self) -> Any:
+        """The window in front: _NET_ACTIVE_WINDOW, else the input focus."""
+        prop = self.root.get_full_property(self.atom("_NET_ACTIVE_WINDOW"), Xatom.WINDOW)
+        if prop is not None and len(prop.value) and prop.value[0]:
+            return self.d.create_resource_object("window", int(prop.value[0]))
+        focus = self.d.get_input_focus().focus
+        if isinstance(focus, int) or focus.id == self.root.id:
+            return None  # X.NONE or X.PointerRoot: nothing has the focus
+        return focus
+
+    def op_active_app(self, _req: Dict[str, Any]) -> Dict[str, Any]:
+        """The app in front, by WM_CLASS, for the desk meta's app allow list.
+
+        The focus can sit on a child of a client window, so the WM_CLASS is
+        looked up on the window and then on its ancestors. Only the class and
+        instance names are returned, never the title.
+        """
+        window = self._active_window()
+        for _ in range(8):
+            if window is None or window.id == self.root.id:
+                break
+            try:
+                wm_class = window.get_wm_class()
+                if wm_class:
+                    instance, klass = (list(wm_class) + ["", ""])[:2]
+                    name = clip(klass or instance, MAX_NAME)
+                    return {
+                        "app": {
+                            "name": name,
+                            **({"instance": clip(instance, MAX_NAME)} if instance and instance != klass else {}),
+                        }
+                    }
+                parent = window.query_tree().parent
+            except xerror.XError:
+                return {"app": None}  # the window went away
+            window = None if isinstance(parent, int) else parent
+        return {"app": None}
+
     # -- clipboard --------------------------------------------------------
 
     def op_clipboard_set(self, req: Dict[str, Any]) -> Dict[str, Any]:
@@ -958,6 +996,7 @@ class DeskServer:
         "key": op_key,
         "scroll": op_scroll,
         "focus_window": op_focus_window,
+        "active_app": op_active_app,
         "clipboard_get": op_clipboard_get,
         "clipboard_set": op_clipboard_set,
     }

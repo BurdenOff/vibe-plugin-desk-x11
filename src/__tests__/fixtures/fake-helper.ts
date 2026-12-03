@@ -14,7 +14,8 @@
  * Requests: `fail` answers TARGET_NOT_FOUND, `weird` answers an unknown
  * code, `hang` never answers, `die` exits, `noise` sends junk lines before
  * answering; every other op echoes its request back. `screenshot` returns
- * a PNG signature, unmasked in no-atspi mode.
+ * a PNG signature, unmasked in no-atspi mode. `active_app` answers the JSON
+ * in FAKE_ACTIVE_APP (default: Mousepad, instance mousepad).
  */
 const mode = process.env.FAKE_MODE ?? "ready";
 
@@ -113,6 +114,16 @@ process.stdin.on("data", (chunk: Buffer) => {
         break;
       case "clipboard_get":
         write({ id: req.id, ok: true, text: clipboard });
+        break;
+      case "active_app":
+        write({
+          id: req.id,
+          ok: true,
+          app: JSON.parse(
+            process.env.FAKE_ACTIVE_APP ??
+              '{"name":"Mousepad","instance":"mousepad"}',
+          ) as unknown,
+        });
         break;
       case "focus_window":
         write({ id: req.id, ok: true, title: `${String(req["app"])} window` });

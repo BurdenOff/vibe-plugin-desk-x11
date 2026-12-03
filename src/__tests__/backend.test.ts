@@ -22,12 +22,16 @@ import { UNMASKED_WARNING, X11_ACTIONS, X11DeskBackend } from "../backend.js";
 import { HelperError } from "../helper.js";
 import { fakeStarter, tempDir } from "./helpers.js";
 
-function setup(mode = "ready", calls: string[][] = []) {
+function setup(
+  mode = "ready",
+  calls: string[][] = [],
+  extraEnv: Record<string, string> = {},
+) {
   const backend = new X11DeskBackend({
     display: ":99",
     python: "/opt/python3",
     env: { PATH: process.env.PATH, HOME: "/home/desk", SECRET_TOKEN: "s3cr3t" },
-    start: fakeStarter(mode, calls),
+    start: fakeStarter(mode, calls, extraEnv),
     abortGraceMs: 100,
   });
   const folder = tempDir();
@@ -345,6 +349,51 @@ describe("X11DeskBackend screen actions", () => {
       .catch((e: unknown) => e);
     expect((tooBig as HelperError).code).toBe("TARGET_NOT_FOUND");
     await backend.close();
+  });
+
+  test("activeApp reports the WM_CLASS of the app in front", async () => {
+    const { backend } = setup();
+    expect(await backend.activeApp(AbortSignal.timeout(5_000))).toEqual({
+      name: "Mousepad",
+      bundleId: "mousepad",
+    });
+    await backend.close();
+  });
+
+  test("activeApp leaves out an instance that is missing or empty", async () => {
+    for (const app of [{ name: "XTerm" }, { name: "XTerm", instance: "" }]) {
+      const { backend } = setup("ready", [], {
+        FAKE_ACTIVE_APP: JSON.stringify(app),
+      });
+      expect(await backend.activeApp(AbortSignal.timeout(5_000))).toEqual({
+        name: "XTerm",
+      });
+      await backend.close();
+    }
+  });
+
+  test("activeApp is null when nothing usable is in front", async () => {
+    for (const app of [null, "Mousepad", { name: "  " }, { name: 7 }, {}]) {
+      const { backend } = setup("ready", [], {
+        FAKE_ACTIVE_APP: JSON.stringify(app),
+      });
+      expect(await backend.activeApp(AbortSignal.timeout(5_000))).toBeNull();
+      await backend.close();
+    }
+  });
+
+  test("activeApp throws when the desk cannot answer", async () => {
+    const { backend } = setup();
+    await backend.close();
+    await expect(backend.activeApp(AbortSignal.timeout(5_000))).rejects.toThrow(
+      "stopped",
+    );
+    const aborted = new AbortController();
+    aborted.abort();
+    const live = setup();
+    await live.backend.connect();
+    await expect(live.backend.activeApp(aborted.signal)).rejects.toThrow();
+    await live.backend.close();
   });
 
   test("close stops the helper and refuses later actions", async () => {
