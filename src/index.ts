@@ -180,6 +180,7 @@ export default createPlugin;
 export {
   UNMASKED_WARNING,
   X11_ACTIONS,
+  type X11AppInfo,
   X11_LIMITS,
   X11DeskBackend,
 } from "./backend.js";

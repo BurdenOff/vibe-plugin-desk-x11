@@ -374,6 +374,14 @@ describe.skipIf(!DISPLAY)("X11 desk on a real display", () => {
     expect(missing.error?.code).toBe("TARGET_NOT_FOUND");
   });
 
+  test("activeApp reports the focused window's WM_CLASS", async () => {
+    await act({ type: "focus_window", app: "desk-x11-test" });
+    expect(await backend.activeApp(AbortSignal.timeout(5_000))).toEqual({
+      name: "DeskX11Test",
+      bundleId: "desk-x11-test",
+    });
+  });
+
   test("clipboard: the desk's copy pastes into an app, and an app's copy reads back", async () => {
     app.clear();
     await backend.writeClipboard("from the desk ✓");

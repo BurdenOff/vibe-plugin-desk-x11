@@ -72,6 +72,10 @@ It prints `{ ok: true, keyId: "vc-plugins-2026-11", ... }` for a good release an
 
 Refs from the last `snapshot` are the default target. Pixel points are the fallback: they break when a window moves or its layout shifts. A ref is checked again before each use; one that is no longer on screen returns `TARGET_NOT_FOUND`, so take a new snapshot. `{ by: "window", app, title? }` aims at the middle of a top-level window after focusing it.
 
+### App allow list
+
+On a person's own machine the desk meta lets a Steward act only in the apps the person approved. Before each screen action it asks this provider which app is in front, through `activeApp()`. The answer is the WM_CLASS of the focused top-level window: `name` is the class (for example `Mousepad`) and `bundleId` is the instance when it differs (for example `mousepad`). Either one, in lower case, matches an approved app name, the same names `focus_window` and `{ by: "window" }` accept. The window title is never reported. With no window in focus the answer is `null` and the meta refuses the action; when the helper cannot answer, the meta refuses it too.
+
 ### Clipboard
 
 Copy and paste go through `key` (`Control+c`, `Control+v`), as they would for a person. In-process callers can also use `backend.readClipboard()` and `backend.writeClipboard(text)` (up to 64 KB); the desk keeps serving text it put on the clipboard until something else copies.

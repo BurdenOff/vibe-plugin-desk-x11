@@ -24,6 +24,10 @@
  *   work through `key` (`Control+c`, `Control+v`), and `readClipboard` /
  *   `writeClipboard` give in-process callers direct access.
  *
+ * - `activeApp` reports the app in front by WM_CLASS, so the desk meta can
+ *   enforce a Steward's app allow list on a person's own machine
+ *   (BOFF-16567). Without it the meta refuses every screen action.
+ *
  * There is one screen, so every desk id served by one backend shares it.
  */
 import type {
@@ -70,6 +74,16 @@ export const X11_LIMITS = {
   /** Pixels per wheel step for `scroll`. */
   scrollStepPixels: 100,
 } as const;
+
+/**
+ * The app in front, in the shape the desk meta's `DeskSafetyHooks.activeApp`
+ * expects: `name` is the WM_CLASS class (for example "Mousepad"), `bundleId`
+ * the WM_CLASS instance when it differs (for example "mousepad").
+ */
+export interface X11AppInfo {
+  name: string;
+  bundleId?: string;
+}
 
 /** Starts the helper. Tests replace it. */
 export type HelperStarter = (options: HelperOptions) => Promise<X11Helper>;
@@ -186,6 +200,27 @@ export class X11DeskBackend implements DeskBackend {
         (err instanceof Error ? err.message : String(err)).slice(0, 200),
       );
     }
+  }
+
+  /**
+   * The app in front, for the desk meta's app allow list (BOFF-16567). Null
+   * when no window has the focus. Throws when the helper cannot answer, so
+   * the meta refuses the action instead of guessing.
+   */
+  async activeApp(signal: AbortSignal): Promise<X11AppInfo | null> {
+    const reply = await (
+      await this.ensureHelper()
+    ).request("active_app", {}, signal);
+    const app = reply["app"];
+    if (typeof app !== "object" || app === null) return null;
+    const { name, instance } = app as Record<string, unknown>;
+    if (typeof name !== "string" || name.trim() === "") return null;
+    return {
+      name,
+      ...(typeof instance === "string" && instance !== ""
+        ? { bundleId: instance }
+        : {}),
+    };
   }
 
   /** The text on the X clipboard ("" when it is empty). */

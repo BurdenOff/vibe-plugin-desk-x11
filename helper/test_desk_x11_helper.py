@@ -245,3 +245,115 @@ class SecretRectsTest(unittest.TestCase):
         h.Atspi = FakeAtspi(FakeNode(children=[FakeNode("application", "app", children=[window])]))
         self.assertEqual(h.secret_rects(), ([], False))
         self.assertTrue(h.walk_showing(lambda *_: False))
+
+
+class FakeProp:
+    def __init__(self, value):
+        self.value = value
+
+
+class FakeWindow:
+    def __init__(self, wid, wm_class=None, parent=None, gone=False):
+        self.id = wid
+        self.wm_class = wm_class
+        self.parent = parent
+        self.gone = gone
+
+    def get_wm_class(self):
+        if self.gone:
+            raise h.xerror.XError(None, b"\x00" * 32)
+        return self.wm_class
+
+    def query_tree(self):
+        class Tree:
+            pass
+
+        tree = Tree()
+        tree.parent = self.parent if self.parent is not None else 0
+        return tree
+
+
+class FakeRoot(FakeWindow):
+    def __init__(self, active=None):
+        super().__init__(1)
+        self.active = active
+
+    def get_full_property(self, _atom, _type):
+        return None if self.active is None else FakeProp(self.active)
+
+
+class FakeDisplay:
+    def __init__(self, windows, focus):
+        self.windows = windows
+        self.focus = focus
+
+    def create_resource_object(self, _kind, wid):
+        return self.windows[wid]
+
+    def get_input_focus(self):
+        class Reply:
+            pass
+
+        reply = Reply()
+        reply.focus = self.focus
+        return reply
+
+
+def fake_server(active=None, focus=0, windows=()):
+    server = h.DeskServer.__new__(h.DeskServer)
+    server.root = FakeRoot(active)
+    server.atom = lambda _name: 0
+    server.d = FakeDisplay({w.id: w for w in windows}, focus)
+    return server
+
+
+class ActiveAppTest(unittest.TestCase):
+    def test_reads_wm_class_of_the_net_active_window(self):
+        editor = FakeWindow(10, ("mousepad", "Mousepad"))
+        server = fake_server(active=[10], windows=[editor])
+        self.assertEqual(
+            server.op_active_app({}), {"app": {"name": "Mousepad", "instance": "mousepad"}}
+        )
+
+    def test_same_class_and_instance_gives_only_the_name(self):
+        term = FakeWindow(11, ("XTerm", "XTerm"))
+        server = fake_server(active=[11], windows=[term])
+        self.assertEqual(server.op_active_app({}), {"app": {"name": "XTerm"}})
+
+    def test_falls_back_to_the_input_focus_and_walks_up_to_the_client(self):
+        client = FakeWindow(20, ("desk-x11-test", "DeskX11Test"))
+        child = FakeWindow(21, None, parent=client)
+        server = fake_server(active=None, focus=child, windows=[client, child])
+        self.assertEqual(
+            server.op_active_app({}),
+            {"app": {"name": "DeskX11Test", "instance": "desk-x11-test"}},
+        )
+
+    def test_a_zero_active_window_uses_the_focus(self):
+        client = FakeWindow(22, ("gedit", "Gedit"))
+        server = fake_server(active=[0], focus=client, windows=[client])
+        self.assertEqual(server.op_active_app({})["app"]["name"], "Gedit")
+
+    def test_nothing_in_front(self):
+        for focus in (0, 1):  # X.NONE, X.PointerRoot
+            self.assertEqual(fake_server(active=None, focus=focus).op_active_app({}), {"app": None})
+        server = fake_server(active=None)
+        server.d.focus = server.root
+        self.assertEqual(server.op_active_app({}), {"app": None})
+
+    def test_a_window_without_wm_class_up_to_the_root_is_none(self):
+        orphan = FakeWindow(30, None)
+        server = fake_server(active=[30], windows=[orphan])
+        self.assertEqual(server.op_active_app({}), {"app": None})
+        chain = FakeWindow(31, None, parent=server.root)
+        server.d.windows[31] = chain
+        server.root.active = [31]
+        self.assertEqual(server.op_active_app({}), {"app": None})
+
+    def test_a_window_that_went_away_is_none(self):
+        gone = FakeWindow(40, gone=True)
+        server = fake_server(active=[40], windows=[gone])
+        self.assertEqual(server.op_active_app({}), {"app": None})
+
+    def test_the_operation_is_allow_listed(self):
+        self.assertIn("active_app", h.DeskServer.OPS)

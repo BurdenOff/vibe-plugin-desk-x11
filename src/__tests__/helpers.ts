@@ -21,13 +21,14 @@ export const FAKE_HELPER = [
 export function fakeStarter(
   mode = "ready",
   calls: string[][] = [],
+  extraEnv: Record<string, string> = {},
 ): HelperStarter {
   return (options) => {
     calls.push([...options.command]);
     return X11Helper.start({
       ...options,
       command: FAKE_HELPER,
-      env: { ...options.env, FAKE_MODE: mode },
+      env: { ...options.env, ...extraEnv, FAKE_MODE: mode },
     });
   };
 }
