@@ -880,8 +880,9 @@ class DeskServer:
         A reparenting window manager without _NET_ACTIVE_WINDOW can leave the
         input focus on its frame, which has no WM_CLASS. The client is the
         descendant that carries WM_STATE (what XmuClientWindow looks for).
-        The search is bounded, and finding none, more than one, or running
-        out of budget gives None, so the desk meta refuses the action.
+        The search is bounded, and finding none, more than one, or reaching
+        the depth or window limit before the whole frame was searched gives
+        None, so the desk meta refuses the action.
         """
         wm_state = self.atom("WM_STATE")
         queue: List[Tuple[Any, int]] = [(frame, 0)]
@@ -895,8 +896,10 @@ class DeskServer:
             if window is not frame and window.get_full_property(wm_state, X.AnyPropertyType) is not None:
                 found.append(window)
                 continue
-            if depth < MAX_FRAME_DEPTH:
-                queue.extend((child, depth + 1) for child in window.query_tree().children)
+            children = window.query_tree().children
+            if children and depth >= MAX_FRAME_DEPTH:
+                return None  # windows below the depth limit could hold another client
+            queue.extend((child, depth + 1) for child in children)
         return found[0] if len(found) == 1 else None
 
     def op_active_app(self, _req: Dict[str, Any]) -> Dict[str, Any]:

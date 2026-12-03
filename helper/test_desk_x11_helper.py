@@ -421,6 +421,17 @@ class FrameFocusTest(unittest.TestCase):
         server.d.focus = framed(server, [("gedit", "Gedit")], depth=h.MAX_FRAME_DEPTH + 1)
         self.assertEqual(server.op_active_app({}), {"app": None})
 
+    def test_a_second_client_below_the_depth_limit_is_none(self):
+        server = fake_server(active=None)
+        frame = framed(server, [("mousepad", "Mousepad")])
+        deep = FakeWindow(400, ("xterm", "XTerm"), wm_state=True)
+        # Wrapped so the second client sits one level below the depth limit.
+        for level in range(h.MAX_FRAME_DEPTH):
+            deep = FakeWindow(410 + level, children=[deep])
+        frame.children.append(deep)
+        server.d.focus = frame
+        self.assertEqual(server.op_active_app({}), {"app": None})
+
     def test_two_clients_in_one_frame_is_none(self):
         server = fake_server(active=None)
         server.d.focus = framed(server, [("a", "A"), ("b", "B")])
