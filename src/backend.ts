@@ -95,6 +95,8 @@ import {
   AppRefusal,
   applicationDirs,
   buildArgv,
+  scopedApplicationDirs,
+  scopedLaunchRefusal,
   type DesktopEntry,
   entryNames,
   findApp,
@@ -1001,9 +1003,13 @@ export class X11DeskBackend implements DeskBackend {
     }
     const entry = await findApp(
       action.app,
-      this.applicationDirs,
+      scope
+        ? scopedApplicationDirs(this.applicationDirs, this.env["HOME"])
+        : this.applicationDirs,
       this.env["PATH"] ?? "",
     );
+    const refusal = scope ? scopedLaunchRefusal(entry, this.env["HOME"]) : null;
+    if (refusal) return fail("LOCAL_CONSENT_OFF", refusal);
     const argv = buildArgv(entry, action.args ?? []);
     const timedOut = () =>
       fail("TIMEOUT", `${entry.id} showed no matching window in time`);

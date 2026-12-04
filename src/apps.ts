@@ -19,7 +19,7 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { access, open, readdir, stat } from "node:fs/promises";
-import { basename, delimiter, isAbsolute, join } from "node:path";
+import { basename, delimiter, isAbsolute, join, relative } from "node:path";
 
 export const APP_LIMITS = {
   /** Arguments of one `open_app` (contract v3 section 13). */
@@ -386,6 +386,55 @@ export function launchedProgram(exec: readonly string[]): string {
     if (i >= exec.length || /^[-%]/.test(exec[i]!)) return "env";
   }
   return basename(exec[i] ?? "");
+}
+
+/** Whether `path` is `dir` or inside it. */
+function inside(path: string, dir: string): boolean {
+  const rel = relative(dir, path);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+/**
+ * The application folders an app scope may start entries from: none inside
+ * the person's home folder. A Steward approved for an app that can save
+ * files could otherwise write `~/.local/share/applications/<app>.desktop`
+ * with any `Exec` line and start it with `open_app` (BOFF-18156 post-fix
+ * scan). Entries installed for the system, Flatpak and Snap stay.
+ */
+export function scopedApplicationDirs(
+  dirs: readonly string[],
+  home: string | undefined,
+): string[] {
+  return home && isAbsolute(home)
+    ? dirs.filter((dir) => !inside(dir, home))
+    : [...dirs];
+}
+
+/**
+ * Why a Steward under an app scope may not start `entry`, or null. An entry
+ * that starts a shell, an interpreter, a terminal or a launcher wrapper
+ * runs commands, which needs the person's separate shell approval; so does
+ * a program inside the home folder, which any app can write.
+ */
+export function scopedLaunchRefusal(
+  entry: DesktopEntry,
+  home: string | undefined,
+): string | null {
+  const program = launchedProgram(entry.exec);
+  if (INTERPRETERS.test(program)) {
+    return `${entry.id} starts ${program}, which runs commands; a Steward with an app allow list may not start it`;
+  }
+  const path = entry.exec.find((token) => basename(token) === program);
+  if (
+    path &&
+    isAbsolute(path) &&
+    home &&
+    isAbsolute(home) &&
+    inside(path, home)
+  ) {
+    return `${entry.id} starts a program in the home folder; a Steward with an app allow list may not start it`;
+  }
+  return null;
 }
 
 /** Check one argument: present, bounded, not an option, no NUL. */

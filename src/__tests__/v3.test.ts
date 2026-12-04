@@ -494,6 +494,23 @@ describe("open_app", () => {
     await backend.close();
   });
 
+  test("with an app scope, never starts an entry from the home folder or one that runs commands", async () => {
+    const dir = appsDir({
+      "shelly.desktop": entry("sh -c id"),
+      "envpy.desktop": entry("env A=1 python3"),
+      "mousepad.desktop": entry("true", "StartupWMClass=Mousepad\n"),
+    });
+    const { act, backend } = setup({ FAKE_NEW_WINDOW: "1" }, [dir]);
+    for (const app of ["shelly", "envpy"]) {
+      const r = await act({ type: "open_app", app }, 10_000, {
+        appScope: { apps: [app] },
+      });
+      expect(r.error).toMatchObject({ code: "LOCAL_CONSENT_OFF" });
+      expect(r.error?.message).toContain("runs commands");
+    }
+    await backend.close();
+  });
+
   test("an app that is already running must show a new window, else answers after the wait", async () => {
     const dir = appsDir({
       "mousepad.desktop": entry("true", "StartupWMClass=Mousepad\n"),

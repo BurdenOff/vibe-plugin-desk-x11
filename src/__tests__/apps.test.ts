@@ -18,6 +18,8 @@ import {
   findApp,
   launch,
   launchedProgram,
+  scopedApplicationDirs,
+  scopedLaunchRefusal,
   parseDesktopEntry,
   tokenizeExec,
   toEntry,
@@ -465,5 +467,53 @@ describe("launch", () => {
       launch({ argv: ["/nonexistent/app"], env: { PATH } }),
     );
     expect(err.message).toContain("could not be started");
+  });
+});
+
+describe("app scope launches (BOFF-18156 post-fix scan)", () => {
+  const entry = (exec: string[]) => ({
+    id: "x",
+    path: "/usr/share/applications/x.desktop",
+    name: "X",
+    exec,
+  });
+
+  test("leaves out application folders inside the home folder", () => {
+    const dirs = [
+      "/home/ada/.local/share/applications",
+      "/usr/share/applications",
+      "/home/ada/.local/share/flatpak/exports/share/applications",
+      "/var/lib/flatpak/exports/share/applications",
+      "/home/adam/apps",
+    ];
+    expect(scopedApplicationDirs(dirs, "/home/ada")).toEqual([
+      "/usr/share/applications",
+      "/var/lib/flatpak/exports/share/applications",
+      "/home/adam/apps",
+    ]);
+    expect(scopedApplicationDirs(dirs, undefined)).toEqual(dirs);
+    expect(scopedApplicationDirs(dirs, "relative")).toEqual(dirs);
+  });
+
+  test("refuses interpreters and programs inside the home folder", () => {
+    expect(
+      scopedLaunchRefusal(entry(["sh", "-c", "id"]), "/home/ada"),
+    ).toContain("runs commands");
+    expect(
+      scopedLaunchRefusal(
+        entry(["/usr/bin/env", "A=1", "python3"]),
+        "/home/ada",
+      ),
+    ).toContain("runs commands");
+    expect(
+      scopedLaunchRefusal(entry(["/home/ada/bin/tool", "%F"]), "/home/ada"),
+    ).toContain("home folder");
+    expect(
+      scopedLaunchRefusal(entry(["/usr/bin/mousepad", "%F"]), "/home/ada"),
+    ).toBeNull();
+    expect(scopedLaunchRefusal(entry(["mousepad"]), "/home/ada")).toBeNull();
+    expect(
+      scopedLaunchRefusal(entry(["/home/ada/bin/tool"]), undefined),
+    ).toBeNull();
   });
 });
