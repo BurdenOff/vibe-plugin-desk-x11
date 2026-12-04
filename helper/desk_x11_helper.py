@@ -44,7 +44,8 @@ import struct
 import sys
 import time
 import zlib
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from contextlib import contextmanager
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 try:
     from Xlib import X, XK, Xatom
@@ -92,8 +93,10 @@ FRONT_CHECK_EVERY = 16
 # how long to wait for it to be on top at its centre before refusing.
 WINDOW_SETTLE_S = 0.5
 WINDOW_SETTLE_STEP_S = 0.05
-# Top-level windows looked at to tell which app draws a point.
+# Viewable top-level windows looked at to tell which app owns a point, and
+# root children walked to find them (unmapped ones included).
 MAX_TOPLEVELS = 512
+MAX_ROOT_CHILDREN = 8192
 
 SECRET_NAME = re.compile(
     r"pass(word|phrase|code)|secret|token|api.?key|otp|one.?time|"
@@ -184,9 +187,16 @@ def not_on_allow_list(app: App) -> OpError:
 
 
 # One top-level window as the scope sees it: its outer box on the root
-# window, the app that owns it (None when it has none) and that app's
-# _NET_WM_PID (None when it sets none).
-Layer = Tuple[int, int, int, int, App, Optional[int]]
+# window, the app that owns it (None when it has none), that app's
+# _NET_WM_PID (None when it sets none), and whether it draws (InputOutput)
+# or only takes input (InputOnly).
+Layer = Tuple[int, int, int, int, App, Optional[int], bool]
+
+
+def drawn(layers: List[Layer]) -> List[Layer]:
+    """The layers that draw pixels. InputOnly windows take pointer input
+    but show nothing, so they count for input checks only."""
+    return [layer for layer in layers if layer[6]]
 
 
 def layer_at(layers: List[Layer], x: int, y: int) -> Optional[Layer]:
@@ -208,7 +218,7 @@ def compose_scoped(
     pixel ends up as the top window there decided. The desktop behind every
     window stays black."""
     out = bytearray(len(rgb))
-    for x, y, w, h, app, _pid in reversed(layers):
+    for x, y, w, h, app, _pid, _draws in reversed(drawn(layers)):
         x0, y0 = max(0, x), max(0, y)
         x1, y1 = min(width, x + w), min(height, y + h)
         if x1 <= x0 or y1 <= y0:
@@ -234,7 +244,7 @@ def element_in_scope(
     if pid is None:
         return False
     x, y, w, h = box
-    layer = layer_at(layers, x + w // 2, y + h // 2)
+    layer = layer_at(drawn(layers), x + w // 2, y + h // 2)
     return layer is not None and layer[5] == pid and scope_allows(apps, layer[4])
 
 
@@ -816,6 +826,11 @@ class DeskServer:
             return self._ref_point(str(target["ref"]))
         if kind == "window":
             window = self._find_window(str(target["app"]), target.get("title"))
+            if self.scope is not None:
+                # Refused before the window is raised or focused.
+                app = app_from_wm_class(window.get_wm_class())
+                if not scope_allows(self.scope, app):
+                    raise not_on_allow_list(app)
             self._focus(window)
             return self._window_point(window)
         raise not_found("target.by must be ref, point or window")
@@ -838,24 +853,29 @@ class DeskServer:
         return pid if pid > 0 else None
 
     def _layers(self) -> List[Layer]:
-        """Every viewable top-level window that draws, top first, with the
-        app that owns it.
+        """Every viewable top-level window, top first, with the app that
+        owns it.
 
         The root's children in stacking order are what the X server shows
         and where it sends pointer input: window manager frames, clients
-        without a frame and override-redirect popups. WM_CLASS and
-        _NET_WM_PID are set by the client itself (README, "App allow list")."""
+        without a frame, override-redirect popups, and InputOnly windows,
+        which take pointer input but draw nothing. WM_CLASS and _NET_WM_PID
+        are set by the client itself (README, "App allow list")."""
         children = self.root.query_tree().children
-        if len(children) > MAX_TOPLEVELS:
+        if len(children) > MAX_ROOT_CHILDREN:
             raise refused(
-                f"more than {MAX_TOPLEVELS} top-level windows; the app allow list cannot be checked"
+                f"more than {MAX_ROOT_CHILDREN} top-level windows; the app allow list cannot be checked"
             )
         layers: List[Layer] = []
         for window in reversed(children):
             try:
                 attrs = window.get_attributes()
-                if attrs.map_state != X.IsViewable or attrs.win_class == X.InputOnly:
+                if attrs.map_state != X.IsViewable:
                     continue
+                if len(layers) >= MAX_TOPLEVELS:
+                    raise refused(
+                        f"more than {MAX_TOPLEVELS} windows on screen; the app allow list cannot be checked"
+                    )
                 geometry = window.get_geometry()
                 border = geometry.border_width
                 client = self._client_of(window)
@@ -864,14 +884,38 @@ class DeskServer:
             except xerror.XError:
                 continue  # it went away while we looked
             layers.append(
-                (geometry.x, geometry.y, geometry.width + 2 * border, geometry.height + 2 * border, app, pid)
+                (
+                    geometry.x,
+                    geometry.y,
+                    geometry.width + 2 * border,
+                    geometry.height + 2 * border,
+                    app,
+                    pid,
+                    attrs.win_class != X.InputOnly,
+                )
             )
         return layers
+
+    @contextmanager
+    def _grabbed(self) -> Iterator[None]:
+        """Hold the X server, so no other client can map, move or restack a
+        window between a scope check and the input or image that follows."""
+        if self.scope is None:
+            yield
+            return
+        self.d.grab_server()
+        try:
+            yield
+        finally:
+            self.d.ungrab_server()
+            self.d.sync()
 
     def _require_at(self, x: int, y: int, settle: bool = False) -> None:
         """With a scope, refuse unless an approved app's window is on top at
         (x, y): that window gets the click, the keys after it or the wheel.
-        `settle` waits a moment for a window the window manager is raising."""
+        `settle` waits a moment for a window the window manager is raising;
+        never settle while the server is grabbed, or the window manager
+        cannot raise anything."""
         if self.scope is None:
             return
         deadline = time.monotonic() + (WINDOW_SETTLE_S if settle else 0.0)
@@ -931,14 +975,20 @@ class DeskServer:
         )
         if formats.get(depth) != 32 or visual is None or visual.red_mask != 0xFF0000:
             raise offline("only 24/32-bit TrueColor X screens are supported")
-        image = self.root.get_image(0, 0, self.width, self.height, X.ZPixmap, 0xFFFFFFFF)
+        # With a scope, the window layout and the pixels are read under one
+        # server grab, so the black-out matches the image exactly.
+        layers: List[Layer] = []
+        with self._grabbed():
+            if self.scope is not None:
+                layers = self._layers()
+            image = self.root.get_image(0, 0, self.width, self.height, X.ZPixmap, 0xFFFFFFFF)
         lsb_first = self.d.display.info.image_byte_order == X.LSBFirst
         rgb = pixels_to_rgb(image.data, self.width, self.height, lsb_first)
         reply: Dict[str, Any] = {"width": self.width, "height": self.height}
         if self.scope is not None:
             # Only approved apps' windows: everything else, the desktop
             # included, is black (BOFF-18156).
-            rgb = compose_scoped(rgb, self.width, self.height, self._layers(), self.scope)
+            rgb = compose_scoped(rgb, self.width, self.height, layers, self.scope)
             reply["scoped"] = True
         if Atspi is not None:
             try:
@@ -1031,29 +1081,52 @@ class DeskServer:
         }
 
     def _scoped_point(self, target: Dict[str, Any]) -> Tuple[int, int]:
-        """The target's point, refused unless an approved app gets input there."""
+        """The target's point, once an approved app is on top there (after a
+        window target was raised). The caller checks again under the grab."""
         x, y = self._target_point(target)
         self._require_at(x, y, settle=target.get("by") == "window")
         return x, y
+
+    def _layer_app(self, x: int, y: int) -> App:
+        layer = layer_at(self._layers(), x, y)
+        return layer[4] if layer is not None else None
 
     def op_click(self, req: Dict[str, Any]) -> Dict[str, Any]:
         x, y = self._scoped_point(req["target"])
         button = 3 if req.get("button") == "right" else 1
         count = 2 if req.get("count") == 2 else 1
-        self._move(x, y)
-        self._button(button, count)
+        with self._grabbed():
+            self._require_at(x, y)
+            self._move(x, y)
+            self._button(button, count)
         return {"x": x, "y": y}
+
+    def _front_after_click(self, clicked: App) -> App:
+        """The app in front once a click had time to move the focus to the
+        clicked app (a window manager does that asynchronously), checked
+        against the scope. Typing then holds to that app."""
+        if self.scope is None:
+            return None
+        deadline = time.monotonic() + WINDOW_SETTLE_S
+        while self._front_app() != clicked and time.monotonic() < deadline:
+            time.sleep(WINDOW_SETTLE_STEP_S)
+        return self._check_front(None)
 
     def op_type(self, req: Dict[str, Any]) -> Dict[str, Any]:
         text = str(req["text"])
         keysyms = [char_keysym(c) for c in text]
         if req.get("target"):
             x, y = self._scoped_point(req["target"])
-            self._move(x, y)
-            self._button(1)
-        # The click may have moved the focus: the keys go to the app in front
-        # now, which must be approved and must not change while typing.
-        front = self._check_front(None)
+            with self._grabbed():
+                self._require_at(x, y)
+                clicked = self._layer_app(x, y) if self.scope is not None else None
+                self._move(x, y)
+                self._button(1)
+            # The click may move the focus: the keys go to the app in front
+            # then, which must be approved and must not change while typing.
+            front = self._front_after_click(clicked)
+        else:
+            front = self._check_front(None)
         typed = 0
         for segment in self._segments(keysyms):
             remapped = self._remap(list(dict.fromkeys(k for k in segment if k not in self.keymap)))
@@ -1104,13 +1177,7 @@ class DeskServer:
         return {"pressed": len(plans)}
 
     def op_scroll(self, req: Dict[str, Any]) -> Dict[str, Any]:
-        if req.get("target"):
-            x, y = self._scoped_point(req["target"])
-            self._move(x, y)
-        elif self.scope is not None:
-            # The wheel goes to the window under the pointer, wherever it is.
-            pointer = self.root.query_pointer()
-            self._require_at(pointer.root_x, pointer.root_y)
+        point = self._scoped_point(req["target"]) if req.get("target") else None
         dx, dy = int(req.get("dx", 0)), int(req.get("dy", 0))
 
         def steps(delta: int) -> int:
@@ -1118,10 +1185,18 @@ class DeskServer:
                 return 0
             return min(MAX_SCROLL_STEPS, max(1, round(abs(delta) / SCROLL_STEP_PIXELS)))
 
-        if dy:
-            self._button(5 if dy > 0 else 4, steps(dy))
-        if dx:
-            self._button(7 if dx > 0 else 6, steps(dx))
+        with self._grabbed():
+            if point is not None:
+                self._require_at(*point)
+                self._move(*point)
+            elif self.scope is not None:
+                # The wheel goes to the window under the pointer, wherever it is.
+                pointer = self.root.query_pointer()
+                self._require_at(pointer.root_x, pointer.root_y)
+            if dy:
+                self._button(5 if dy > 0 else 4, steps(dy))
+            if dx:
+                self._button(7 if dx > 0 else 6, steps(dx))
         return {"steps": steps(dx) + steps(dy)}
 
     def op_focus_window(self, req: Dict[str, Any]) -> Dict[str, Any]:

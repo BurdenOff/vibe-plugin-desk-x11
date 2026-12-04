@@ -14,6 +14,7 @@ top; each answers {"event": "moved"} or {"event": "raised"}.
 """
 
 import json
+import os
 import sys
 
 import gi
@@ -76,20 +77,26 @@ def main():
     adjustment.connect("value-changed", lambda a: emit("scrolled", value=a.get_value()))
     box.pack_start(scroller, True, True, 0)
 
+    pending = [b""]
+
     def command(_source, _condition):
-        line = sys.stdin.readline()
-        if not line:
+        # Unbuffered: two lines in one chunk must both be handled now.
+        chunk = os.read(0, 4096)
+        if not chunk:
             return False
-        parts = line.split()
-        if parts[:1] == ["move"] and len(parts) == 3:
-            window.move(int(parts[1]), int(parts[2]))
-            GLib.timeout_add(200, lambda: emit("moved") and False)
-        elif parts == ["raise"]:
-            window.get_window().raise_()
-            GLib.timeout_add(200, lambda: emit("raised") and False)
+        pending[0] += chunk
+        *lines, pending[0] = pending[0].split(b"\n")
+        for line in lines:
+            parts = line.decode("utf-8", "replace").split()
+            if parts[:1] == ["move"] and len(parts) == 3:
+                window.move(int(parts[1]), int(parts[2]))
+                GLib.timeout_add(200, lambda: emit("moved") and False)
+            elif parts == ["raise"]:
+                window.get_window().raise_()
+                GLib.timeout_add(200, lambda: emit("raised") and False)
         return True
 
-    GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP, command)
+    GLib.io_add_watch(GLib.IOChannel.unix_new(0), GLib.IO_IN | GLib.IO_HUP, command)
     window.connect("destroy", Gtk.main_quit)
     window.show_all()
     name.grab_focus()

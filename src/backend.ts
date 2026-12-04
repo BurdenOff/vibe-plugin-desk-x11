@@ -129,9 +129,12 @@ type HelperScope = { apps: string[] };
  * the action, never run it unscoped.
  */
 export function readAppScope(context: object): HelperScope | undefined | null {
+  // The SDK's act() context does not declare `appScope` (the desk meta adds
+  // it), so it is read as unknown and checked field by field below.
   const scope = (context as { appScope?: unknown }).appScope;
   if (scope === undefined) return undefined;
   if (typeof scope !== "object" || scope === null) return null;
+  // Narrowed to a non-null object above; `apps` is still checked as unknown.
   const apps = (scope as { apps?: unknown }).apps;
   if (!Array.isArray(apps) || apps.length > MAX_SCOPE_APPS) return null;
   const names: string[] = [];

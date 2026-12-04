@@ -309,6 +309,16 @@ class FakeDisplay:
     def __init__(self, windows, focus):
         self.windows = windows
         self.focus = focus
+        self.grabs = 0
+
+    def grab_server(self):
+        self.grabs += 1
+
+    def ungrab_server(self):
+        self.grabs -= 1
+
+    def sync(self):
+        pass
 
     def create_resource_object(self, _kind, wid):
         return self.windows[wid]
@@ -506,8 +516,8 @@ class AppNamesTest(unittest.TestCase):
 
 # Top first: a terminal over the left half of an editor.
 LAYERS = [
-    (0, 0, 50, 100, XTERM, 200),
-    (0, 0, 100, 100, MOUSEPAD, 100),
+    (0, 0, 50, 100, XTERM, 200, True),
+    (0, 0, 100, 100, MOUSEPAD, 100, True),
 ]
 
 
@@ -530,6 +540,10 @@ class LayersTest(unittest.TestCase):
         # Unknown process, or nothing on top.
         self.assertFalse(h.element_in_scope(LAYERS, APPROVED, (60, 10, 20, 10), None))
         self.assertFalse(h.element_in_scope(LAYERS, APPROVED, (200, 10, 20, 10), 100))
+        # An InputOnly window over the element does not hide it.
+        glass = [(50, 0, 50, 100, XTERM, 200, False)] + LAYERS
+        self.assertTrue(h.element_in_scope(glass, APPROVED, (60, 10, 20, 10), 100))
+        self.assertEqual(h.layer_at(glass, 60, 10)[4], XTERM)
 
     def test_compose_shows_only_approved_windows(self):
         width, height = 4, 2
@@ -537,9 +551,11 @@ class LayersTest(unittest.TestCase):
         # Bottom: an approved window over the whole screen; top: a terminal
         # over column 1; an off-screen window is ignored.
         layers = [
-            (1, 0, 1, 2, XTERM, 2),
-            (50, 50, 5, 5, XTERM, 2),
-            (0, 0, 3, 2, MOUSEPAD, 1),
+            (1, 0, 1, 2, XTERM, 2, True),
+            (50, 50, 5, 5, XTERM, 2, True),
+            # An InputOnly window draws nothing, so it hides nothing.
+            (2, 0, 1, 2, XTERM, 2, False),
+            (0, 0, 3, 2, MOUSEPAD, 1, True),
         ]
         out = h.compose_scoped(rgb, width, height, layers, APPROVED)
 
@@ -555,7 +571,7 @@ class LayersTest(unittest.TestCase):
             self.assertEqual(px(out, 3, y), b"\x00\x00\x00")
 
     def test_compose_with_nothing_approved_is_black(self):
-        out = h.compose_scoped(b"\xff" * 12, 2, 2, [(0, 0, 2, 2, XTERM, 1)], APPROVED)
+        out = h.compose_scoped(b"\xff" * 12, 2, 2, [(0, 0, 2, 2, XTERM, 1, True)], APPROVED)
         self.assertEqual(bytes(out), b"\x00" * 12)
 
 
@@ -615,7 +631,11 @@ class ServerScopeTest(unittest.TestCase):
         server = scoped_server([self.editor, hidden, input_only, gone, self.term])
         self.assertEqual(
             server._layers(),
-            [(0, 0, 52, 102, {"name": "XTerm", "instance": "xterm"}, 200), (0, 0, 100, 100, MOUSEPAD, 100)],
+            [
+                (0, 0, 52, 102, {"name": "XTerm", "instance": "xterm"}, 200, True),
+                (0, 0, 10, 10, {"name": "Y", "instance": "y"}, None, False),
+                (0, 0, 100, 100, MOUSEPAD, 100, True),
+            ],
         )
 
     def test_a_frame_shows_the_client_inside_it(self):
@@ -624,15 +644,73 @@ class ServerScopeTest(unittest.TestCase):
         client.wm_state = True
         frame.children = [client]
         server = scoped_server([frame])
-        self.assertEqual(server._layers(), [(5, 5, 30, 30, MOUSEPAD, 7)])
+        self.assertEqual(server._layers(), [(5, 5, 30, 30, MOUSEPAD, 7, True)])
         empty = LayerWindow(22, None, (0, 0, 9, 9))
-        self.assertEqual(scoped_server([empty])._layers(), [(0, 0, 9, 9, None, None)])
+        self.assertEqual(scoped_server([empty])._layers(), [(0, 0, 9, 9, None, None, True)])
 
-    def test_too_many_top_level_windows_is_refused(self):
+    def test_too_many_windows_on_screen_is_refused(self):
         many = [LayerWindow(100 + i, ("a", "A"), (0, 0, 1, 1)) for i in range(h.MAX_TOPLEVELS + 1)]
         with self.assertRaises(h.OpError) as caught:
             scoped_server(many)._layers()
         self.assertEqual(caught.exception.code, "LOCAL_CONSENT_OFF")
+
+    def test_unmapped_windows_do_not_count_against_the_cap(self):
+        hidden = [
+            LayerWindow(1000 + i, ("a", "A"), (0, 0, 1, 1), viewable=False)
+            for i in range(h.MAX_TOPLEVELS + 10)
+        ]
+        self.assertEqual(len(scoped_server(hidden + [self.editor])._layers()), 1)
+        too_many = [LayerWindow(i, None, (0, 0, 1, 1), viewable=False) for i in range(h.MAX_ROOT_CHILDREN + 1)]
+        with self.assertRaises(h.OpError):
+            scoped_server(too_many)._layers()
+
+    def test_an_input_only_window_takes_the_click(self):
+        glass = LayerWindow(15, ("xterm", "XTerm"), (60, 0, 40, 100), input_only=True)
+        server = scoped_server([self.editor, glass])
+        with self.assertRaises(h.OpError) as caught:
+            server._require_at(80, 10)
+        self.assertEqual(caught.exception.message, "app 'XTerm (xterm)' is not on the allow list")
+
+    def test_a_window_target_outside_the_scope_is_not_focused(self):
+        server = scoped_server([self.term])
+        server._find_window = lambda _app, _title: self.term
+        server._focus = lambda _w: self.fail("must not focus")
+        with self.assertRaises(h.OpError) as caught:
+            server._target_point({"by": "window", "app": "xterm"})
+        self.assertEqual(caught.exception.code, "LOCAL_CONSENT_OFF")
+
+    def test_grabbed_holds_the_server_only_with_a_scope(self):
+        server = scoped_server([self.editor])
+        with server._grabbed():
+            self.assertEqual(server.d.grabs, 1)
+        self.assertEqual(server.d.grabs, 0)
+        server.scope = None
+        with server._grabbed():
+            self.assertEqual(server.d.grabs, 0)
+        server.scope = APPROVED
+        with self.assertRaises(RuntimeError):
+            with server._grabbed():
+                raise RuntimeError("boom")
+        self.assertEqual(server.d.grabs, 0)
+
+    def test_front_after_click_waits_for_the_clicked_app(self):
+        server = scoped_server([self.editor], front=self.editor)
+        server.scope = frozenset({"mousepad", "gedit"})
+        gedit = LayerWindow(31, ("gedit", "Gedit"), (0, 0, 1, 1))
+        server.d.windows[31] = gedit
+        seen = {"n": 0}
+        real = server._front_app
+
+        def slow_focus():
+            seen["n"] += 1
+            if seen["n"] == 3:
+                server.root.active = [31]
+            return real()
+
+        server._front_app = slow_focus
+        self.assertEqual(server._front_after_click({"name": "Gedit", "instance": "gedit"})["name"], "Gedit")
+        server.scope = None
+        self.assertIsNone(server._front_after_click(None))
 
     def test_require_at_follows_the_window_on_top(self):
         server = scoped_server([self.editor, self.term])
