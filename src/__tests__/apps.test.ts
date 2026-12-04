@@ -5,7 +5,13 @@
  */
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  realpathSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -18,6 +24,8 @@ import {
   findApp,
   launch,
   launchedProgram,
+  scopedApplicationDirs,
+  scopedLaunch,
   parseDesktopEntry,
   tokenizeExec,
   toEntry,
@@ -465,5 +473,80 @@ describe("launch", () => {
       launch({ argv: ["/nonexistent/app"], env: { PATH } }),
     );
     expect(err.message).toContain("could not be started");
+  });
+});
+
+describe("app scope launches (BOFF-18156 post-fix scan)", () => {
+  const home = tempDir("desk-x11-scope-home-");
+  const system = tempDir("desk-x11-scope-sys-");
+  const bin = join(system, "bin");
+  const homeBin = join(home, "bin");
+  mkdirSync(bin, { recursive: true });
+  mkdirSync(homeBin, { recursive: true });
+  for (const [dir, name] of [
+    [bin, "mousepad"],
+    [homeBin, "tool"],
+    [bin, "sh"],
+  ] as const) {
+    writeFileSync(join(dir, name), "#!/bin/true\n");
+    chmodSync(join(dir, name), 0o755);
+  }
+  // A system-looking name that links to a shell.
+  symlinkSync(join(bin, "sh"), join(bin, "notashell"));
+  const sysEntry = join(system, "x.desktop");
+  writeFileSync(sysEntry, "[Desktop Entry]\n");
+  const homeEntry = join(home, "x.desktop");
+  writeFileSync(homeEntry, "[Desktop Entry]\n");
+  const env = { HOME: home, PATH: `${homeBin}:${bin}` };
+  const entry = (exec: string[], path = sysEntry) => ({
+    id: "x",
+    path,
+    name: "X",
+    exec,
+  });
+
+  test("leaves out folders inside HOME or XDG_DATA_HOME, wherever it is", () => {
+    const dirs = [
+      `${home}/.local/share/applications`,
+      "/usr/share/applications",
+      "/data/ada/applications",
+      "/var/lib/flatpak/exports/share/applications",
+      `${home}..x/applications`,
+    ];
+    expect(
+      scopedApplicationDirs(dirs, { HOME: home, XDG_DATA_HOME: "/data/ada" }),
+    ).toEqual([
+      "/usr/share/applications",
+      "/var/lib/flatpak/exports/share/applications",
+      `${home}..x/applications`,
+    ]);
+    expect(scopedApplicationDirs(dirs, {})).toEqual(dirs);
+  });
+
+  test("resolves the program, and refuses commands, home programs and home entries", () => {
+    expect(scopedLaunch(entry(["mousepad", "%F"]), env)).toEqual({
+      ok: true,
+      program: realpathSync(join(bin, "mousepad")),
+    });
+    const refused = (exec: string[], path?: string) => {
+      const r = scopedLaunch(entry(exec, path), env);
+      return r.ok ? "ok" : r.message;
+    };
+    expect(refused(["sh", "-c", "id"])).toContain("runs commands");
+    expect(refused(["/usr/bin/env", "A=1", "python3"])).toContain(
+      "runs commands",
+    );
+    expect(refused(["notashell"])).toContain("runs commands");
+    // On the PATH, but in the home folder.
+    expect(refused(["tool"])).toContain("home folder");
+    expect(refused([join(homeBin, "tool")])).toContain("home folder");
+    expect(refused(["mousepad"], homeEntry)).toContain("home folder");
+    expect(refused(["%F"])).toContain("does not name its program");
+    expect(refused(["./mousepad"])).toContain("not on the PATH");
+    expect(refused(["nope"])).toContain("not on the PATH");
+    expect(refused([join(bin, "gone")])).toContain("not there");
+    expect(refused(["mousepad"], join(system, "missing.desktop"))).toContain(
+      "no readable desktop entry",
+    );
   });
 });

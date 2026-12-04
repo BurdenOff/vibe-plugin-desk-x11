@@ -17,9 +17,16 @@
  * registered apps for this purpose.
  */
 import { spawn } from "node:child_process";
-import { constants } from "node:fs";
+import { constants, realpathSync } from "node:fs";
 import { access, open, readdir, stat } from "node:fs/promises";
-import { basename, delimiter, isAbsolute, join } from "node:path";
+import {
+  basename,
+  delimiter,
+  isAbsolute,
+  join,
+  relative,
+  sep,
+} from "node:path";
 
 export const APP_LIMITS = {
   /** Arguments of one `open_app` (contract v3 section 13). */
@@ -386,6 +393,109 @@ export function launchedProgram(exec: readonly string[]): string {
     if (i >= exec.length || /^[-%]/.test(exec[i]!)) return "env";
   }
   return basename(exec[i] ?? "");
+}
+
+/** Whether `path` is `dir` or inside it. */
+function inside(path: string, dir: string): boolean {
+  const rel = relative(dir, path);
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+  );
+}
+
+/**
+ * The folders the person (or any app running as them) can write: the home
+ * folder and `XDG_DATA_HOME`, wherever it points. Real paths, so a symlink
+ * cannot hide one.
+ */
+function userRoots(env: Record<string, string | undefined>): string[] {
+  const roots: string[] = [];
+  for (const dir of [env["HOME"], env["XDG_DATA_HOME"]]) {
+    if (!dir || !isAbsolute(dir)) continue;
+    roots.push(dir);
+    try {
+      roots.push(realpathSync(dir));
+    } catch {
+      // Not there: the path itself is enough.
+    }
+  }
+  return roots;
+}
+
+const inUserRoot = (path: string, roots: readonly string[]) =>
+  roots.some((root) => inside(path, root));
+
+/**
+ * The application folders an app scope may start entries from: none inside
+ * the person's home folder or `XDG_DATA_HOME`. A Steward approved for an app
+ * that can save files could otherwise write
+ * `~/.local/share/applications/<app>.desktop` with any `Exec` line and
+ * start it with `open_app` (BOFF-18156 post-fix scan). Entries installed for
+ * the system, Flatpak and Snap stay.
+ */
+export function scopedApplicationDirs(
+  dirs: readonly string[],
+  env: Record<string, string | undefined>,
+): string[] {
+  const roots = userRoots(env);
+  return dirs.filter((dir) => !inUserRoot(dir, roots));
+}
+
+/**
+ * Under an app scope: the real path of the program `entry` starts, or why
+ * a Steward may not start it. An entry that starts a shell, an interpreter,
+ * a terminal or a launcher wrapper runs commands, which needs the person's
+ * separate shell approval; so does a desktop entry file or a program in a
+ * folder the person's apps can write. The program is resolved the way the
+ * launch would find it (`PATH`, symlinks), and the launch then uses this
+ * path, so nothing is searched again.
+ */
+export function scopedLaunch(
+  entry: DesktopEntry,
+  env: Record<string, string | undefined>,
+): { ok: true; program: string } | { ok: false; message: string } {
+  const refuse = (why: string) => ({
+    ok: false as const,
+    message: `${entry.id} ${why}; a Steward with an app allow list may not start it`,
+  });
+  const roots = userRoots(env);
+  let entryFile: string;
+  try {
+    entryFile = realpathSync(entry.path);
+  } catch {
+    return refuse("has no readable desktop entry");
+  }
+  if (inUserRoot(entryFile, roots)) {
+    return refuse("is a desktop entry in the home folder");
+  }
+  const token = entry.exec[0] ?? "";
+  if (token === "" || token.startsWith("%")) {
+    return refuse("does not name its program first");
+  }
+  const program = launchedProgram(entry.exec);
+  if (INTERPRETERS.test(program)) {
+    return refuse(`starts ${program}, which runs commands`);
+  }
+  const found = isAbsolute(token)
+    ? token
+    : token.includes("/")
+      ? null
+      : Bun.which(token, { PATH: env["PATH"] ?? "" });
+  if (!found) return refuse("names a program that is not on the PATH");
+  let real: string;
+  try {
+    real = realpathSync(found);
+  } catch {
+    return refuse("names a program that is not there");
+  }
+  if (inUserRoot(real, roots) || inUserRoot(found, roots)) {
+    return refuse("starts a program in the home folder");
+  }
+  if (INTERPRETERS.test(basename(real))) {
+    return refuse(`starts ${basename(real)}, which runs commands`);
+  }
+  return { ok: true, program: real };
 }
 
 /** Check one argument: present, bounded, not an option, no NUL. */

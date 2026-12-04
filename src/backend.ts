@@ -95,6 +95,8 @@ import {
   AppRefusal,
   applicationDirs,
   buildArgv,
+  scopedApplicationDirs,
+  scopedLaunch,
   type DesktopEntry,
   entryNames,
   findApp,
@@ -412,6 +414,8 @@ export class X11DeskBackend implements DeskBackend {
   private starting: Promise<X11Helper> | null = null;
   private closed = false;
   private readonly env: Record<string, string>;
+  // HOME, XDG_DATA_HOME and PATH, for the app scope's launch checks.
+  private readonly launchEnv: Record<string, string | undefined>;
   private helperStarts = 0;
   /** When a helper was last restarted by {@link onHelperExit}. */
   private lastRestart = 0;
@@ -423,6 +427,11 @@ export class X11DeskBackend implements DeskBackend {
   constructor(private readonly options: X11DeskOptions) {
     this.env = deskEnv(options.display, options.env ?? process.env);
     const sourceEnv = options.env ?? process.env;
+    this.launchEnv = {
+      HOME: this.env["HOME"],
+      XDG_DATA_HOME: sourceEnv["XDG_DATA_HOME"],
+      PATH: this.env["PATH"],
+    };
     this.applicationDirs =
       options.applicationDirs ??
       applicationDirs({
@@ -1001,10 +1010,18 @@ export class X11DeskBackend implements DeskBackend {
     }
     const entry = await findApp(
       action.app,
-      this.applicationDirs,
+      scope
+        ? scopedApplicationDirs(this.applicationDirs, this.launchEnv)
+        : this.applicationDirs,
       this.env["PATH"] ?? "",
     );
+    const checked = scope ? scopedLaunch(entry, this.launchEnv) : null;
+    if (checked && !checked.ok) {
+      return fail("LOCAL_CONSENT_OFF", checked.message);
+    }
     const argv = buildArgv(entry, action.args ?? []);
+    // Start exactly the program that was checked, not a new PATH search.
+    if (checked?.ok) argv[0] = checked.program;
     const timedOut = () =>
       fail("TIMEOUT", `${entry.id} showed no matching window in time`);
     const listMine = async (pid: number | undefined) => {
