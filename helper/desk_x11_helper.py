@@ -1584,16 +1584,20 @@ class DeskServer:
         )
         self.root.send_event(message, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
 
-    def _close(self, window: Any) -> None:
+    def _closable(self, window: Any, via_wm: bool) -> bool:
+        """Can `window` be closed politely?"""
+        if via_wm:
+            return True
+        protocols = window.get_full_property(self.atom("WM_PROTOCOLS"), Xatom.ATOM)
+        return protocols is not None and self.atom("WM_DELETE_WINDOW") in protocols.value
+
+    def _close(self, window: Any, via_wm: bool) -> None:
         """A polite close: _NET_CLOSE_WINDOW through the window manager, else
         WM_DELETE_WINDOW to the client. Never a forced kill."""
-        if self._supported("_NET_CLOSE_WINDOW"):
+        if via_wm:
             self._send_root_message(window, "_NET_CLOSE_WINDOW", [X.CurrentTime, 2])
             return
         delete = self.atom("WM_DELETE_WINDOW")
-        protocols = window.get_full_property(self.atom("WM_PROTOCOLS"), Xatom.ATOM)
-        if protocols is None or delete not in protocols.value:
-            raise unsupported("the window does not accept a polite close, and there is no forced close")
         message = xevent.ClientMessage(
             window=window,
             client_type=self.atom("WM_PROTOCOLS"),
@@ -1612,12 +1616,18 @@ class DeskServer:
                 + (f" titled {json.dumps(title)[:60]}" if title else ""),
                 0,
             )
-        # Every window is checked before any is closed.
+        # Every window is checked (scope, a polite way to close it) before any
+        # is closed, so the action never stops half way.
+        via_wm = self._supported("_NET_CLOSE_WINDOW")
         for window in windows:
             self._require_window_in_scope(window)
+            if not self._closable(window, via_wm):
+                raise unsupported(
+                    "a window of the app does not accept a polite close, and there is no forced close"
+                )
         for window in windows:
             try:
-                self._close(window)
+                self._close(window, via_wm)
             except xerror.XError:
                 continue  # it closed on its own
         self.d.sync()
@@ -2004,14 +2014,22 @@ class DeskServer:
                         continue
 
         def for_x_window(xwin: Any) -> Tuple[List[Tuple[Any, Optional[int]]], Optional[Any]]:
+            """The AT-SPI frame of an X window: same process and the same
+            title, else the one showing frame of that process whose name and
+            the title contain one another, else that process's only frame."""
             pid = self._pid_of(xwin)
+            if pid is None:
+                return [], xwin
             title = self._title(xwin)
-            roots = [
-                (window, wpid)
-                for _app, window, wpid in showing_windows()
-                if pid is not None and wpid == pid and (window.get_name() or "") == title
-            ]
-            return roots, xwin
+            frames = [(window, wpid) for _app, window, wpid in showing_windows() if wpid == pid]
+            names = [(f, (f[0].get_name() or "")) for f in frames]
+            exact = [f for f, name in names if name == title]
+            if exact:
+                return exact, xwin
+            near = [f for f, name in names if name and title and (name in title or title in name)]
+            if len(near) == 1:
+                return near, xwin
+            return (frames if len(frames) == 1 else []), xwin
 
         if isinstance(scope_arg, dict) and "target" in scope_arg:
             kind, found = self._resolve(scope_arg["target"])
@@ -2036,6 +2054,13 @@ class DeskServer:
                     if (self.scope is None or scope_allows(self.scope, app_from_wm_class(w.get_wm_class())))
                     and str(title).lower() in self._title(w).lower()
                 ]
+            if not windows:
+                raise not_found(
+                    "no window"
+                    + (f" of {json.dumps(str(app))[:60]}" if app is not None else "")
+                    + (f" titled {json.dumps(str(title))[:60]}" if title is not None else ""),
+                    0,
+                )
             for window in windows:
                 self._require_window_in_scope(window)
             roots: List[Tuple[Any, Optional[int]]] = []
@@ -2052,7 +2077,7 @@ class DeskServer:
         for value, top, label in ((max_nodes, MAX_NODES, "maxNodes"), (depth_limit, MAX_TREE_DEPTH, "depth")):
             if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= top:
                 raise not_found(f"{label} must be 1 to {top}")
-        self._attribute_names(req)
+        names = self._attribute_names(req)
         roots, xwin = self._tree_roots(req)
         scope = self.scope
         layers = self._layers() if scope is not None else []
@@ -2098,6 +2123,9 @@ class DeskServer:
                             value = _text_of(node)
                             if value:
                                 entry["value"] = clip(value, MAX_VALUE)
+                        if names is not None:
+                            # Only the asked-for AT-SPI attributes (contract v3 section 5.2).
+                            entry["attributes"] = self._acc_attributes(node, names)
                         nodes.append(entry)
                         refs[ref] = node
                     if depth >= depth_limit - 1:

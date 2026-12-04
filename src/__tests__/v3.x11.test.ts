@@ -335,6 +335,25 @@ describe.skipIf(!DISPLAY)("X11 desk contract v3 on a real display", () => {
       (small.snapshot as DeskTreeSnapshot).nodes.length,
     ).toBeLessThanOrEqual(3);
     expect((small.snapshot as DeskTreeSnapshot).truncated).toBe(true);
+    const withAttributes = await act({
+      type: "snapshot",
+      scope: { app: "DeskV3Test" },
+      attributes: ["toolkit"],
+      maxNodes: 5,
+    });
+    const first = (withAttributes.snapshot as DeskTreeSnapshot)
+      .nodes[0] as unknown as {
+      attributes?: Record<string, string>;
+    };
+    expect(first.attributes).toEqual({ toolkit: expect.any(String) });
+    const missing = await act({
+      type: "snapshot",
+      scope: { app: "NoSuchApp" },
+    });
+    expect(missing.error).toMatchObject({
+      code: "TARGET_NOT_FOUND",
+      detail: { matches: 0 },
+    });
     const shallow = await act({
       type: "snapshot",
       scope: { app: "DeskV3Test" },
@@ -532,8 +551,11 @@ describe.skipIf(!DISPLAY)("X11 desk contract v3 on a real display", () => {
       { type: "snapshot", scope: { title: "Desk V3" } },
       ["someotherapp"],
     );
-    expect(byTitle.ok).toBe(true);
-    expect((byTitle.snapshot as DeskTreeSnapshot).nodes).toHaveLength(0);
+    // Only approved apps' windows are searched by title: none matches here.
+    expect(byTitle.error).toMatchObject({
+      code: "TARGET_NOT_FOUND",
+      detail: { matches: 0 },
+    });
     const opened = await scoped({ type: "open_app", app: "DeskOpenTest" }, [
       "someotherapp",
     ]);

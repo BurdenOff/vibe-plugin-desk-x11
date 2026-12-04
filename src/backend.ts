@@ -323,11 +323,6 @@ export async function processName(pid: number): Promise<string | undefined> {
   }
 }
 
-/** Is `entry` one of the approved apps of a scope? By id, last id part or StartupWMClass. */
-function entryInScope(entry: DesktopEntry, scope: HelperScope): boolean {
-  return entryNames(entry).some((name) => scope.apps.includes(name));
-}
-
 /** Does a window belong to the app `entry` started (by pid or by WM_CLASS)? */
 function windowOfEntry(
   window: DeskWindow & { instance?: string },
@@ -798,10 +793,13 @@ export class X11DeskBackend implements DeskBackend {
         if (match === null || !isRecord(item) || !isInt(item["depth"]))
           continue;
         const parentRef = item["parentRef"];
+        const attributes = readGetValue(item["attributes"]);
         nodes.push({
           ...match,
           depth: item["depth"],
           ...(typeof parentRef === "string" ? { parentRef } : {}),
+          // Asked-for AT-SPI attributes (`snapshot` option `attributes`).
+          ...(isRecord(attributes) ? { attributes } : {}),
         });
       }
     }
@@ -835,37 +833,35 @@ export class X11DeskBackend implements DeskBackend {
         reason: "locked",
       });
     }
+    // With an app scope, the name asked for must itself be approved, checked
+    // before any lookup: the answer never tells which other apps are
+    // installed, and the app's windows are then the scope's own (WM_CLASS).
+    const asked = action.app
+      .replace(/\.desktop$/i, "")
+      .trim()
+      .toLowerCase();
+    if (scope && !scope.apps.includes(asked)) {
+      return fail(
+        "LOCAL_CONSENT_OFF",
+        `app '${action.app.slice(0, 200)}' is not on the allow list`,
+      );
+    }
     const entry = await findApp(
       action.app,
       this.applicationDirs,
       this.env["PATH"] ?? "",
     );
-    if (scope && !entryInScope(entry, scope)) {
-      return fail(
-        "LOCAL_CONSENT_OFF",
-        `app '${entry.id}' is not on the allow list`,
-      );
-    }
     const argv = buildArgv(entry, action.args ?? []);
-    if (signal.aborted) return fail("TIMEOUT", "the action was aborted");
-    const pid = await launch({
-      argv,
-      env: this.env,
-      ...(entry.cwd ? { cwd: entry.cwd } : {}),
-    });
-    const wanted = action.waitForTitle?.toLowerCase();
-    const deadline =
-      wanted === undefined
-        ? Date.now() + X11_LIMITS.openWaitMs
-        : Number.POSITIVE_INFINITY;
-    for (;;) {
+    const timedOut = () =>
+      fail("TIMEOUT", `${entry.id} showed no matching window in time`);
+    const listMine = async (pid: number | undefined) => {
       const reply = await helper.request(
         "list_windows",
         scope ? { scope } : {},
         signal,
       );
       const all = Array.isArray(reply["windows"]) ? reply["windows"] : [];
-      const mine = all.filter((item) => {
+      return all.filter((item) => {
         const w = readWindow(item);
         if (w === null) return false;
         const instance =
@@ -874,19 +870,54 @@ export class X11DeskBackend implements DeskBackend {
             : undefined;
         return windowOfEntry(instance ? { ...w, instance } : w, entry, pid);
       });
+    };
+    const key = (item: unknown) =>
+      isRecord(item) && typeof item["ref"] === "string" ? item["ref"] : "";
+    const titleOf = (item: unknown) => readWindow(item)?.title ?? "";
+    // The app's windows before the launch, by ref and title: an app that is
+    // already running must show a new window (or a changed title) to count.
+    const before = new Map(
+      (await listMine(undefined)).map((item) => [key(item), titleOf(item)]),
+    );
+    if (signal.aborted) return timedOut();
+    const launched = await launch({
+      argv,
+      env: this.env,
+      ...(entry.cwd ? { cwd: entry.cwd } : {}),
+    });
+    const wanted = action.waitForTitle?.toLowerCase();
+    const deadline = Date.now() + X11_LIMITS.openWaitMs;
+    for (;;) {
+      let mine: unknown[];
+      try {
+        mine = await listMine(launched.pid);
+      } catch (err) {
+        if (signal.aborted) return timedOut();
+        throw err;
+      }
+      const fresh = mine.filter(
+        (item) => before.get(key(item)) !== titleOf(item),
+      );
       const shown =
         wanted === undefined
-          ? mine.length > 0
-          : mine.some((item) => {
-              const w = readWindow(item);
-              return w !== null && w.title.toLowerCase().includes(wanted);
-            });
-      if (shown || Date.now() >= deadline) {
+          ? fresh.length > 0
+          : mine.some((item) => titleOf(item).toLowerCase().includes(wanted));
+      if (shown) return { ok: true, windows: await this.windows(mine) };
+      const code = launched.exitCode();
+      if (code !== null && code !== 0) {
+        return fail(
+          "TARGET_NOT_FOUND",
+          `${entry.id} exited with code ${code} and showed no window`,
+        );
+      }
+      // Without waitForTitle, an app that shows nothing new in time (a
+      // single-instance app that only raised its window, or one without a
+      // window) answers its current windows.
+      if (wanted === undefined && Date.now() >= deadline) {
         return { ok: true, windows: await this.windows(mine) };
       }
       await sleep(X11_LIMITS.openPollMs, signal);
-      if (signal.aborted)
-        return fail("TIMEOUT", `${entry.id} showed no matching window in time`);
+      if (signal.aborted) return timedOut();
     }
   }
 }

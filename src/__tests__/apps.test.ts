@@ -5,7 +5,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -17,6 +17,7 @@ import {
   entryNames,
   findApp,
   launch,
+  launchedProgram,
   parseDesktopEntry,
   tokenizeExec,
   toEntry,
@@ -237,6 +238,32 @@ describe("findApp", () => {
     );
   });
 
+  test("follows symlinked entries and folders (Flatpak and Snap exports)", async () => {
+    const real = dirWith({
+      "org.example.Viewer.desktop": entryText("viewer %U"),
+      "kde/konsole.desktop": entryText("konsole"),
+    });
+    const exports = tempDir("desk-x11-exports-");
+    symlinkSync(
+      join(real, "org.example.Viewer.desktop"),
+      join(exports, "org.example.Viewer.desktop"),
+    );
+    symlinkSync(join(real, "kde"), join(exports, "kde"));
+    symlinkSync(
+      join(real, "missing.desktop"),
+      join(exports, "dangling.desktop"),
+    );
+    expect((await findApp("org.example.Viewer", [exports], PATH)).exec).toEqual(
+      ["viewer", "%U"],
+    );
+    expect((await findApp("kde-konsole", [exports], PATH)).id).toBe(
+      "kde-konsole",
+    );
+    await expect(findApp("dangling", [exports], PATH)).rejects.toThrow(
+      "no registered app",
+    );
+  });
+
   test("the first folder wins, so a hidden user entry hides a system app", async () => {
     const user = dirWith({ "ed.desktop": entryText("ed", "Hidden=true\n") });
     const system = dirWith({ "ed.desktop": entryText("ed") });
@@ -372,6 +399,37 @@ describe("buildArgv", () => {
     ]);
   });
 
+  test("looks past a leading env and its settings (Snap entries)", () => {
+    expect(
+      launchedProgram([
+        "env",
+        "BAMF_DESKTOP_FILE_HINT=/x.desktop",
+        "/snap/bin/firefox",
+        "%u",
+      ]),
+    ).toBe("firefox");
+    expect(launchedProgram(["/usr/bin/env", "A=1"])).toBe("env");
+    expect(launchedProgram(["env", "-u", "X", "sh"])).toBe("env");
+    expect(launchedProgram(["env", "%F"])).toBe("env");
+    expect(launchedProgram(["ed"])).toBe("ed");
+    const snap = entry([
+      "env",
+      "BAMF_DESKTOP_FILE_HINT=/x.desktop",
+      "/snap/bin/firefox",
+      "%U",
+    ]);
+    expect(buildArgv(snap, ["https://example.com"])).toEqual([
+      "env",
+      "BAMF_DESKTOP_FILE_HINT=/x.desktop",
+      "/snap/bin/firefox",
+      "https://example.com",
+    ]);
+    expect(
+      refusal(() => buildArgv(entry(["env", "A=1", "bash", "%F"]), ["a"]))
+        .message,
+    ).toContain("never given arguments");
+  });
+
   test("refuses unknown field codes and an Exec line that is only field codes", () => {
     expect(refusal(() => buildArgv(entry(["ed", "x%z"]))).message).toContain(
       "cannot read",
@@ -384,14 +442,22 @@ describe("buildArgv", () => {
 
 describe("launch", () => {
   test("starts the program detached and resolves with its pid", async () => {
-    const pid = await launch({ argv: ["true"], env: { PATH } });
-    expect(typeof pid).toBe("number");
+    const launched = await launch({ argv: ["true"], env: { PATH } });
+    expect(typeof launched.pid).toBe("number");
+    const deadline = Date.now() + 5_000;
+    while (launched.exitCode() === null && Date.now() < deadline)
+      await Bun.sleep(20);
+    expect(launched.exitCode()).toBe(0);
+    const failing = await launch({ argv: ["false"], env: { PATH } });
+    while (failing.exitCode() === null && Date.now() < deadline)
+      await Bun.sleep(20);
+    expect(failing.exitCode()).toBe(1);
     const inFolder = await launch({
       argv: ["true"],
       env: { PATH, HOME: "/" },
       cwd: "/",
     });
-    expect(typeof inFolder).toBe("number");
+    expect(typeof inFolder.pid).toBe("number");
   });
 
   test("rejects when the program cannot be started", async () => {

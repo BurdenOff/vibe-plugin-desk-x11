@@ -18,7 +18,7 @@
  */
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
-import { access, open, readdir } from "node:fs/promises";
+import { access, open, readdir, stat } from "node:fs/promises";
 import { basename, delimiter, isAbsolute, join } from "node:path";
 
 export const APP_LIMITS = {
@@ -282,12 +282,25 @@ async function listEntries(
     names.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const entry of names) {
       if (count >= APP_LIMITS.maxEntries) return;
-      if (entry.isDirectory() && depth < APP_LIMITS.maxDepth) {
-        await walk(join(dir, entry.name), `${prefix}${entry.name}-`, depth + 1);
-      } else if (entry.isFile() && entry.name.endsWith(".desktop")) {
+      const path = join(dir, entry.name);
+      let isDir = entry.isDirectory();
+      let isFile = entry.isFile();
+      if (entry.isSymbolicLink()) {
+        // Flatpak and Snap export their entries as symlinks into the app.
+        try {
+          const target = await stat(path);
+          isDir = target.isDirectory();
+          isFile = target.isFile();
+        } catch {
+          continue; // a dangling link
+        }
+      }
+      if (isDir && depth < APP_LIMITS.maxDepth) {
+        await walk(path, `${prefix}${entry.name}-`, depth + 1);
+      } else if (isFile && entry.name.endsWith(".desktop")) {
         count++;
         const id = `${prefix}${entry.name.slice(0, -".desktop".length)}`;
-        if (!found.has(id)) found.set(id, join(dir, entry.name));
+        if (!found.has(id)) found.set(id, path);
       }
     }
   };
@@ -359,6 +372,22 @@ export async function findApp(
   );
 }
 
+/**
+ * The program an `Exec` line really starts: past a leading `env` and its
+ * `NAME=value` settings (Snap entries start with `env BAMF_DESKTOP_FILE_HINT=…`).
+ * An `env` option such as `-u` is returned as is, so it counts as `env`.
+ */
+export function launchedProgram(exec: readonly string[]): string {
+  let i = 0;
+  if (basename(exec[0] ?? "") === "env") {
+    i = 1;
+    while (i < exec.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(exec[i]!)) i++;
+    // No program after the settings, an env option, or a field code there.
+    if (i >= exec.length || /^[-%]/.test(exec[i]!)) return "env";
+  }
+  return basename(exec[i] ?? "");
+}
+
 /** Check one argument: present, bounded, not an option, no NUL. */
 function checkArg(arg: unknown): string {
   if (
@@ -398,7 +427,7 @@ export function buildArgv(
     );
   }
   const checked = args.map(checkArg);
-  const program = basename(entry.exec[0]!);
+  const program = launchedProgram(entry.exec);
   if (checked.length > 0 && INTERPRETERS.test(program)) {
     throw new AppRefusal(
       "TARGET_NOT_FOUND",
@@ -464,16 +493,18 @@ export interface LaunchOptions {
   cwd?: string;
 }
 
+export interface Launched {
+  pid: number | undefined;
+  /** The exit code once the process has exited (a launcher may exit 0 on purpose), else null. */
+  exitCode(): number | null;
+}
+
 /**
  * Start the app detached, without a shell, with the desk environment. The
- * app outlives the action and the agent. Resolves with its process id once
- * it started; rejects when it could not be started.
+ * app outlives the action and the agent. Resolves once it started; rejects
+ * when it could not be started.
  */
-export function launch({
-  argv,
-  env,
-  cwd,
-}: LaunchOptions): Promise<number | undefined> {
+export function launch({ argv, env, cwd }: LaunchOptions): Promise<Launched> {
   return new Promise((resolve, reject) => {
     const child = spawn(argv[0]!, argv.slice(1), {
       env,
@@ -490,9 +521,13 @@ export function launch({
         ),
       );
     });
+    let code: number | null = null;
+    child.once("exit", (exitCode, signalName) => {
+      code = exitCode ?? (signalName ? 128 : 0);
+    });
     child.once("spawn", () => {
       child.unref();
-      resolve(child.pid);
+      resolve({ pid: child.pid, exitCode: () => code });
     });
   });
 }

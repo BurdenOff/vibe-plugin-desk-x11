@@ -403,7 +403,7 @@ describe("open_app", () => {
         "StartupWMClass=Mousepad\n",
       ),
     });
-    const { act, backend } = setup({}, [dir]);
+    const { act, backend } = setup({ FAKE_NEW_WINDOW: "1" }, [dir]);
     const r = await act({
       type: "open_app",
       app: "org.xfce.mousepad",
@@ -479,7 +479,7 @@ describe("open_app", () => {
     const dir = appsDir({
       "mousepad.desktop": entry("true", "StartupWMClass=Mousepad\n"),
     });
-    const { act, backend } = setup({}, [dir]);
+    const { act, backend } = setup({ FAKE_NEW_WINDOW: "1" }, [dir]);
     const refused = await act({ type: "open_app", app: "mousepad" }, 10_000, {
       appScope: { apps: ["gedit"] },
     });
@@ -491,6 +491,45 @@ describe("open_app", () => {
       appScope: { apps: ["mousepad"] },
     });
     expect(allowed.ok).toBe(true);
+    await backend.close();
+  });
+
+  test("an app that is already running must show a new window, else answers after the wait", async () => {
+    const dir = appsDir({
+      "mousepad.desktop": entry("true", "StartupWMClass=Mousepad\n"),
+    });
+    const { backend } = setup({}, [dir]);
+    const started = Date.now();
+    const r = await backend.act(
+      { type: "open_app", app: "mousepad" },
+      { deskId: "d", signal: AbortSignal.timeout(15_000), paths: {} },
+    );
+    expect(r.ok).toBe(true);
+    expect(r.windows).toHaveLength(1);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(9_000);
+    await backend.close();
+  }, 20_000);
+
+  test("an app that exits with an error and shows no window is TARGET_NOT_FOUND", async () => {
+    const dir = appsDir({ "broken.desktop": entry("false") });
+    const { act, backend } = setup({}, [dir]);
+    const r = await act({ type: "open_app", app: "broken", waitForTitle: "x" });
+    expect(r.error?.code).toBe("TARGET_NOT_FOUND");
+    expect(r.error?.message).toContain("exited with code 1");
+    await backend.close();
+  });
+
+  test("with an app scope, an unapproved name is refused before any lookup", async () => {
+    const dir = appsDir({ "keepass.desktop": entry("true") });
+    const { act, backend } = setup({}, [dir]);
+    const installed = await act({ type: "open_app", app: "keepass" }, 10_000, {
+      appScope: { apps: ["gedit"] },
+    });
+    const missing = await act({ type: "open_app", app: "nothing" }, 10_000, {
+      appScope: { apps: ["gedit"] },
+    });
+    expect(installed.error?.code).toBe("LOCAL_CONSENT_OFF");
+    expect(missing.error?.code).toBe("LOCAL_CONSENT_OFF");
     await backend.close();
   });
 

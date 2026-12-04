@@ -21,7 +21,8 @@
  * Desk contract v3 (P2-05x): a request whose target is the ref `missing`
  * answers TARGET_NOT_FOUND with `detail.matches = 0`. `session` reports
  * FAKE_LOCKED ("1": locked). `list_windows` answers the JSON array in
- * FAKE_WINDOWS (default: one Mousepad window), `tree` up to `maxNodes` of
+ * FAKE_WINDOWS (default: one Mousepad window; none on the first call with
+ * FAKE_NEW_WINDOW=1), `tree` up to `maxNodes` of
  * three nodes, `get` "OK" (or FAKE_GET_VALUE as JSON), `highlight` one
  * match, `window_state` one window in the asked state, `close_app` closed 1,
  * and `locked` answers DESK_UNAVAILABLE.
@@ -64,6 +65,7 @@ if (mode === "ready" || mode in UNMASKED) {
 const PNG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString("base64");
 let clipboard = "";
 let buffer = "";
+let listCalls = 0;
 
 const BOUNDS = { x: 10, y: 20, w: 300, h: 200 };
 const DEFAULT_WINDOWS = [
@@ -161,12 +163,17 @@ process.stdin.on("data", (chunk: Buffer) => {
         });
         break;
       case "list_windows":
+        listCalls++;
         write({
           id: req.id,
           ok: true,
-          windows: JSON.parse(
-            process.env.FAKE_WINDOWS ?? JSON.stringify(DEFAULT_WINDOWS),
-          ) as unknown,
+          // FAKE_NEW_WINDOW=1: no window on the first call (the app is not running yet).
+          windows:
+            process.env.FAKE_NEW_WINDOW === "1" && listCalls === 1
+              ? []
+              : (JSON.parse(
+                  process.env.FAKE_WINDOWS ?? JSON.stringify(DEFAULT_WINDOWS),
+                ) as unknown),
           truncated: false,
           echo: req,
         });
