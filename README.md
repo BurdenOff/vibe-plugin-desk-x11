@@ -78,6 +78,16 @@ On a person's own machine the desk meta lets a Steward act only in the apps the 
 
 When the focus sits on a window manager's frame rather than on the app's own window (a reparenting window manager that does not set `_NET_ACTIVE_WINDOW`), the provider uses the one client window inside that frame, the one that carries `WM_STATE`. If the frame holds no client, more than one, or more windows or deeper nesting than the helper will search (64 windows, 3 levels), the answer is `null` and the action is refused.
 
+The app in front is not the whole story: a click goes to the window under the pointer, and a snapshot or screenshot can read every app on screen. So the meta also hands this provider the approved apps as the action's app scope (`enforcesAppScope`, BOFF-18156), and the helper holds the list itself, in the same request that does the work:
+
+- A point, ref or window target must land in an approved app's window: the top-level window on top at that point (a window manager frame stands for the client inside it). Otherwise the action is refused with `LOCAL_CONSENT_OFF` and `app '<name>' is not on the allow list` (`none` when no app's window is there), before the pointer moves. For a window target the helper waits up to half a second for the window manager to raise the window.
+- `type` checks the app in front after it clicked the target and again every 16 keystrokes, and `key` before each combination. If the app in front is not approved, or changes while typing, it stops.
+- An untargeted `scroll` is refused when the window under the pointer belongs to another app.
+- A snapshot keeps only the elements whose centre lies in an approved app's window that is on top there, and whose accessibility-tree process is the process that window names in `_NET_WM_PID`. Elements of other apps, and elements of an approved app that another window covers, are left out, together with their text and refs. An app that does not set `_NET_WM_PID` shows no elements.
+- A screenshot shows only approved apps' windows. Every pixel another app's window draws on top, and the desktop behind all windows, is black. Popups (menus, tooltips) count as the app their WM_CLASS names, and a popup without one is blacked out and cannot be clicked.
+
+Windows are treated as rectangles: a shaped (non-rectangular) window is judged by its bounding box. Cloud desks send no scope, so nothing above applies there.
+
 **Limit: WM_CLASS is not a verified identity.** Every X client sets its own WM_CLASS, and any program connected to the display can claim any name, for example `Mousepad`. The allow list therefore keeps a well-behaved Steward to the apps the person approved, and stops it from acting in an app by mistake. It does not tell apart two programs that claim the same WM_CLASS, and it cannot stop a program that is already running as the person from posing as an approved app. `_NET_WM_PID` does not help, because the client sets that property too. X11 has no isolation between clients of the same user: any of them can read the screen and send input to any window. Approve only apps on a machine whose other programs you trust, and use a cloud desk or a separate user session for anything you would not let every program on the machine see.
 
 ### Clipboard

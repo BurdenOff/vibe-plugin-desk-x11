@@ -4,6 +4,13 @@
 It prints one JSON line to stdout for every change the tests look for
 (`ready`, `greeted`, `activated`, `checked`, `scrolled`, `entry`), so a test
 can assert what a click, key press or scroll actually did.
+
+Usage: gtk_app.py [<instance> <class> <title> <x> <y>]
+
+Without arguments it is the `DeskX11Test` window at 40,40. The app scope
+tests (BOFF-18156) start two with their own WM_CLASS and place. Commands on
+stdin, one per line: `move <x> <y>` moves the window and `raise` puts it on
+top; each answers {"event": "moved"} or {"event": "raised"}.
 """
 
 import json
@@ -21,10 +28,14 @@ def emit(event, **fields):
 
 
 def main():
-    window = Gtk.Window(title="Desk X11 Test")
-    window.set_wmclass("desk-x11-test", "DeskX11Test")
+    if len(sys.argv) > 5:
+        instance, klass, title, x, y = sys.argv[1:6]
+    else:
+        instance, klass, title, x, y = "desk-x11-test", "DeskX11Test", "Desk X11 Test", "40", "40"
+    window = Gtk.Window(title=title)
+    window.set_wmclass(instance, klass)
     window.set_default_size(480, 360)
-    window.move(40, 40)
+    window.move(int(x), int(y))
 
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
     box.set_border_width(12)
@@ -65,6 +76,20 @@ def main():
     adjustment.connect("value-changed", lambda a: emit("scrolled", value=a.get_value()))
     box.pack_start(scroller, True, True, 0)
 
+    def command(_source, _condition):
+        line = sys.stdin.readline()
+        if not line:
+            return False
+        parts = line.split()
+        if parts[:1] == ["move"] and len(parts) == 3:
+            window.move(int(parts[1]), int(parts[2]))
+            GLib.timeout_add(200, lambda: emit("moved") and False)
+        elif parts == ["raise"]:
+            window.get_window().raise_()
+            GLib.timeout_add(200, lambda: emit("raised") and False)
+        return True
+
+    GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP, command)
     window.connect("destroy", Gtk.main_quit)
     window.show_all()
     name.grab_focus()

@@ -18,7 +18,12 @@ import {
   type DeskActResult,
 } from "@vibecontrols/plugin-sdk/desk";
 
-import { UNMASKED_WARNING, X11_ACTIONS, X11DeskBackend } from "../backend.js";
+import {
+  readAppScope,
+  UNMASKED_WARNING,
+  X11_ACTIONS,
+  X11DeskBackend,
+} from "../backend.js";
 import { HelperError } from "../helper.js";
 import { fakeStarter, tempDir } from "./helpers.js";
 
@@ -209,6 +214,124 @@ describe("X11DeskBackend screen actions", () => {
       { op: "focus_window", app: "gedit" },
     ]);
     await backend.close();
+  });
+
+  test("an app scope goes with every screen request (BOFF-18156)", async () => {
+    const { backend } = setup();
+    expect(backend.enforcesAppScope).toBe(true);
+    const ctx = {
+      deskId: "d",
+      signal: new AbortController().signal,
+      paths: {},
+      appScope: { apps: ["Mousepad", " gedit "] },
+    };
+    const sent: Array<Record<string, unknown>> = [];
+    const helper = await (
+      backend as unknown as {
+        ensureHelper(): Promise<{
+          request: (
+            op: string,
+            args: Record<string, unknown>,
+          ) => Promise<Record<string, unknown>>;
+        }>;
+      }
+    ).ensureHelper();
+    const original = helper.request.bind(helper);
+    helper.request = async (op, args) => {
+      sent.push({ op, ...args });
+      return original(op, args);
+    };
+    const scope = { apps: ["mousepad", "gedit"] };
+    await backend.act({ type: "screenshot" }, ctx);
+    await backend.act({ type: "snapshot" }, ctx);
+    await backend.act(
+      { type: "click", target: { by: "point", x: 1, y: 2 } },
+      ctx,
+    );
+    await backend.act({ type: "key", keys: ["a"] }, ctx);
+    expect(sent.map((r) => [r["op"], r["scope"]])).toEqual([
+      ["screenshot", scope],
+      ["snapshot", scope],
+      ["click", scope],
+      ["key", scope],
+    ]);
+    // Without a scope (a cloud desk) the requests carry none.
+    sent.length = 0;
+    await backend.act(
+      { type: "key", keys: ["a"] },
+      { deskId: ctx.deskId, signal: ctx.signal, paths: ctx.paths },
+    );
+    expect(sent[0]).not.toHaveProperty("scope");
+    await backend.close();
+  });
+
+  test("a malformed app scope refuses the action without asking the helper", async () => {
+    const calls: string[][] = [];
+    const { backend } = setup("ready", calls);
+    for (const appScope of [null, "x", { apps: "x" }, { apps: [1] }]) {
+      const result = await backend.act(
+        { type: "click", target: { by: "point", x: 1, y: 2 } },
+        {
+          deskId: "d",
+          signal: new AbortController().signal,
+          paths: {},
+          appScope,
+        } as Parameters<X11DeskBackend["act"]>[1],
+      );
+      expect(result.error?.code).toBe("LOCAL_CONSENT_OFF");
+    }
+    expect(calls.length).toBe(0);
+    await backend.close();
+  });
+
+  test("a helper refusal for an app outside the scope is LOCAL_CONSENT_OFF", async () => {
+    const { backend } = setup();
+    const helper = await (
+      backend as unknown as {
+        ensureHelper(): Promise<{ request: (op: string) => Promise<unknown> }>;
+      }
+    ).ensureHelper();
+    helper.request = () =>
+      Promise.reject(
+        new HelperError(
+          "LOCAL_CONSENT_OFF",
+          "app 'XTerm' is not on the allow list",
+        ),
+      );
+    expect(
+      await backend.act(
+        { type: "type", text: "x", target: { by: "point", x: 9, y: 9 } },
+        {
+          deskId: "d",
+          signal: new AbortController().signal,
+          paths: {},
+          appScope: { apps: ["mousepad"] },
+        } as Parameters<X11DeskBackend["act"]>[1],
+      ),
+    ).toEqual({
+      ok: false,
+      error: {
+        code: "LOCAL_CONSENT_OFF",
+        message: "app 'XTerm' is not on the allow list",
+      },
+    });
+    await backend.close();
+  });
+
+  test("readAppScope reads, normalises and bounds the scope", () => {
+    expect(readAppScope({})).toBeUndefined();
+    expect(readAppScope({ appScope: { apps: [" A ", "", "b"] } })).toEqual({
+      apps: ["a", "b"],
+    });
+    expect(readAppScope({ appScope: { apps: [] } })).toEqual({ apps: [] });
+    expect(readAppScope({ appScope: null })).toBeNull();
+    expect(readAppScope({ appScope: {} })).toBeNull();
+    expect(
+      readAppScope({
+        appScope: { apps: Array.from({ length: 65 }, () => "a") },
+      }),
+    ).toBeNull();
+    expect(readAppScope({ appScope: { apps: ["a".repeat(201)] } })).toBeNull();
   });
 
   test("helper refusals become desk errors", async () => {

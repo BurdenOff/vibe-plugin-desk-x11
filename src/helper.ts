@@ -18,8 +18,17 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-/** Error codes the helper may answer with. Anything else reads as DESK_OFFLINE. */
-export type HelperErrorCode = "TARGET_NOT_FOUND" | "DESK_OFFLINE";
+/**
+ * Error codes the helper may answer with. Anything else reads as
+ * DESK_OFFLINE. LOCAL_CONSENT_OFF is an app-scope refusal (BOFF-18156).
+ */
+export type HelperErrorCode =
+  "TARGET_NOT_FOUND" | "LOCAL_CONSENT_OFF" | "DESK_OFFLINE";
+
+const HELPER_ERROR_CODES: ReadonlySet<string> = new Set<HelperErrorCode>([
+  "TARGET_NOT_FOUND",
+  "LOCAL_CONSENT_OFF",
+]);
 
 /** A failed request, with the code the desk result should carry. */
 export class HelperError extends Error {
@@ -269,9 +278,10 @@ export class X11Helper {
       entry.resolve(reply);
       return;
     }
-    const code =
-      parsed["code"] === "TARGET_NOT_FOUND"
-        ? "TARGET_NOT_FOUND"
+    const raw = parsed["code"];
+    const code: HelperErrorCode =
+      typeof raw === "string" && HELPER_ERROR_CODES.has(raw)
+        ? (raw as HelperErrorCode) // checked against the set just above
         : "DESK_OFFLINE";
     const message =
       typeof parsed["message"] === "string"

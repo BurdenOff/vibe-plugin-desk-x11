@@ -455,3 +455,269 @@ class FrameFocusTest(unittest.TestCase):
         frame.children[0].gone = True
         server.d.focus = frame
         self.assertEqual(server.op_active_app({}), {"app": None})
+
+
+# ---------------------------------------------------------------------------
+# App scope (BOFF-18156)
+# ---------------------------------------------------------------------------
+
+MOUSEPAD = {"name": "Mousepad", "instance": "mousepad"}
+XTERM = {"name": "XTerm"}
+APPROVED = frozenset({"mousepad"})
+
+
+class ScopeParsingTest(unittest.TestCase):
+    def test_parses_and_lower_cases_the_apps(self):
+        self.assertEqual(h.parse_scope({"apps": [" Mousepad ", "", "gedit"]}), {"mousepad", "gedit"})
+        self.assertEqual(h.parse_scope({"apps": []}), frozenset())
+
+    def test_refuses_a_malformed_scope(self):
+        for bad in (None, [], "x", {}, {"apps": "x"}, {"apps": [1]}, {"apps": ["a" * 201]},
+                    {"apps": ["a"] * (h.MAX_SCOPE_APPS + 1)}):
+            with self.assertRaises(h.OpError) as caught:
+                h.parse_scope(bad)
+            self.assertEqual(caught.exception.code, "LOCAL_CONSENT_OFF")
+
+
+class AppNamesTest(unittest.TestCase):
+    def test_app_from_wm_class(self):
+        self.assertEqual(h.app_from_wm_class(("mousepad", "Mousepad")), MOUSEPAD)
+        self.assertEqual(h.app_from_wm_class(("XTerm", "XTerm")), XTERM)
+        self.assertEqual(h.app_from_wm_class(("only",)), {"name": "only", "instance": "only"})
+        self.assertIsNone(h.app_from_wm_class(None))
+        self.assertIsNone(h.app_from_wm_class(("", "")))
+
+    def test_describe_matches_the_desk_meta(self):
+        self.assertEqual(h.describe_app(MOUSEPAD), "Mousepad (mousepad)")
+        self.assertEqual(h.describe_app(XTERM), "XTerm")
+        self.assertEqual(h.describe_app(None), "none")
+
+    def test_scope_allows_by_name_or_instance(self):
+        self.assertTrue(h.scope_allows(APPROVED, MOUSEPAD))
+        self.assertTrue(h.scope_allows(frozenset({"mousepad"}), {"name": "Mousepad"}))
+        self.assertFalse(h.scope_allows(APPROVED, XTERM))
+        self.assertFalse(h.scope_allows(APPROVED, None))
+
+    def test_refusal_message_is_the_one_the_meta_audits(self):
+        err = h.not_on_allow_list(XTERM)
+        self.assertEqual((err.code, err.message), ("LOCAL_CONSENT_OFF", "app 'XTerm' is not on the allow list"))
+        self.assertEqual(h.not_on_allow_list(None).message, "app 'none' is not on the allow list")
+
+
+# Top first: a terminal over the left half of an editor.
+LAYERS = [
+    (0, 0, 50, 100, XTERM, 200),
+    (0, 0, 100, 100, MOUSEPAD, 100),
+]
+
+
+class LayersTest(unittest.TestCase):
+    def test_layer_at_picks_the_top_window(self):
+        self.assertEqual(h.layer_at(LAYERS, 10, 10)[4], XTERM)
+        self.assertEqual(h.layer_at(LAYERS, 60, 10)[4], MOUSEPAD)
+        self.assertIsNone(h.layer_at(LAYERS, 100, 10))
+        self.assertIsNone(h.layer_at(LAYERS, -1, 10))
+
+    def test_element_in_scope_needs_the_top_window_and_the_same_process(self):
+        self.assertTrue(h.element_in_scope(LAYERS, APPROVED, (60, 10, 20, 10), 100))
+        # Covered by the terminal: left out, although Mousepad draws it.
+        self.assertFalse(h.element_in_scope(LAYERS, APPROVED, (10, 10, 20, 10), 100))
+        # The terminal's own element, behind nothing.
+        self.assertFalse(h.element_in_scope(LAYERS, frozenset({"xterm", "mousepad"}), (10, 10, 20, 10), 100))
+        self.assertTrue(h.element_in_scope(LAYERS, frozenset({"xterm"}), (10, 10, 20, 10), 200))
+        # A terminal element hidden behind the editor is not the editor's.
+        self.assertFalse(h.element_in_scope(LAYERS, APPROVED, (60, 10, 20, 10), 200))
+        # Unknown process, or nothing on top.
+        self.assertFalse(h.element_in_scope(LAYERS, APPROVED, (60, 10, 20, 10), None))
+        self.assertFalse(h.element_in_scope(LAYERS, APPROVED, (200, 10, 20, 10), 100))
+
+    def test_compose_shows_only_approved_windows(self):
+        width, height = 4, 2
+        rgb = bytes(range(1, 1 + width * height * 3))
+        # Bottom: an approved window over the whole screen; top: a terminal
+        # over column 1; an off-screen window is ignored.
+        layers = [
+            (1, 0, 1, 2, XTERM, 2),
+            (50, 50, 5, 5, XTERM, 2),
+            (0, 0, 3, 2, MOUSEPAD, 1),
+        ]
+        out = h.compose_scoped(rgb, width, height, layers, APPROVED)
+
+        def px(buf, x, y):
+            i = (y * width + x) * 3
+            return bytes(buf[i : i + 3])
+
+        for y in range(height):
+            self.assertEqual(px(out, 0, y), px(rgb, 0, y))
+            self.assertEqual(px(out, 1, y), b"\x00\x00\x00")
+            self.assertEqual(px(out, 2, y), px(rgb, 2, y))
+            # The desktop behind every window.
+            self.assertEqual(px(out, 3, y), b"\x00\x00\x00")
+
+    def test_compose_with_nothing_approved_is_black(self):
+        out = h.compose_scoped(b"\xff" * 12, 2, 2, [(0, 0, 2, 2, XTERM, 1)], APPROVED)
+        self.assertEqual(bytes(out), b"\x00" * 12)
+
+
+class FakeGeometry:
+    def __init__(self, x, y, w, h, border=0):
+        self.x, self.y, self.width, self.height, self.border_width = x, y, w, h, border
+
+
+class FakeAttrs:
+    def __init__(self, viewable=True, input_only=False):
+        self.map_state = h.X.IsViewable if viewable else h.X.IsUnmapped
+        self.win_class = h.X.InputOnly if input_only else h.X.InputOutput
+
+
+class LayerWindow(FakeWindow):
+    """A top-level window with a box, a WM_CLASS and a _NET_WM_PID."""
+
+    def __init__(self, wid, wm_class, box, pid=None, viewable=True, input_only=False, border=0):
+        super().__init__(wid, wm_class)
+        self.box, self.pid, self.border = box, pid, border
+        self.viewable, self.input_only = viewable, input_only
+
+    def get_attributes(self):
+        if self.gone:
+            raise h.xerror.XError(None, b"\x00" * 32)
+        return FakeAttrs(self.viewable, self.input_only)
+
+    def get_geometry(self):
+        return FakeGeometry(*self.box, border=self.border)
+
+    def get_full_property(self, atom, _type):
+        if atom == "_NET_WM_PID":
+            return FakeProp([self.pid]) if self.pid is not None else None
+        return super().get_full_property(atom, _type)
+
+
+def scoped_server(stack, front=None, apps=APPROVED):
+    """A server whose root holds `stack` (bottom first) and `front` in front."""
+    windows = list(stack) + ([front] if front is not None and front not in stack else [])
+    server = fake_server(active=[front.id] if front is not None else None, windows=windows)
+    server.root.children = list(stack)
+    server.atom = lambda name: name
+    server.scope = apps
+    return server
+
+
+class ServerScopeTest(unittest.TestCase):
+    def setUp(self):
+        self.editor = LayerWindow(10, ("mousepad", "Mousepad"), (0, 0, 100, 100), pid=100)
+        self.term = LayerWindow(11, ("xterm", "XTerm"), (0, 0, 50, 100), pid=200, border=1)
+
+    def test_layers_are_top_first_with_their_apps(self):
+        hidden = LayerWindow(12, ("x", "X"), (0, 0, 10, 10), viewable=False)
+        input_only = LayerWindow(13, ("y", "Y"), (0, 0, 10, 10), input_only=True)
+        gone = LayerWindow(14, ("z", "Z"), (0, 0, 10, 10))
+        gone.gone = True
+        server = scoped_server([self.editor, hidden, input_only, gone, self.term])
+        self.assertEqual(
+            server._layers(),
+            [(0, 0, 52, 102, {"name": "XTerm", "instance": "xterm"}, 200), (0, 0, 100, 100, MOUSEPAD, 100)],
+        )
+
+    def test_a_frame_shows_the_client_inside_it(self):
+        frame = LayerWindow(20, None, (5, 5, 30, 30))
+        client = LayerWindow(21, ("mousepad", "Mousepad"), (0, 0, 28, 28), pid=7)
+        client.wm_state = True
+        frame.children = [client]
+        server = scoped_server([frame])
+        self.assertEqual(server._layers(), [(5, 5, 30, 30, MOUSEPAD, 7)])
+        empty = LayerWindow(22, None, (0, 0, 9, 9))
+        self.assertEqual(scoped_server([empty])._layers(), [(0, 0, 9, 9, None, None)])
+
+    def test_too_many_top_level_windows_is_refused(self):
+        many = [LayerWindow(100 + i, ("a", "A"), (0, 0, 1, 1)) for i in range(h.MAX_TOPLEVELS + 1)]
+        with self.assertRaises(h.OpError) as caught:
+            scoped_server(many)._layers()
+        self.assertEqual(caught.exception.code, "LOCAL_CONSENT_OFF")
+
+    def test_require_at_follows_the_window_on_top(self):
+        server = scoped_server([self.editor, self.term])
+        server._require_at(80, 10)
+        with self.assertRaises(h.OpError) as caught:
+            server._require_at(10, 10)
+        self.assertEqual(caught.exception.message, "app 'XTerm (xterm)' is not on the allow list")
+        with self.assertRaises(h.OpError) as caught:
+            server._require_at(500, 500)
+        self.assertEqual(caught.exception.message, "app 'none' is not on the allow list")
+
+    def test_require_at_waits_for_a_window_being_raised(self):
+        server = scoped_server([self.editor, self.term])
+        calls = {"n": 0}
+        real = server._layers
+
+        def raised_later():
+            calls["n"] += 1
+            if calls["n"] > 2:
+                server.root.children = [self.term, self.editor]
+            return real()
+
+        server._layers = raised_later
+        server._require_at(10, 10, settle=True)
+        self.assertGreater(calls["n"], 2)
+
+    def test_require_at_without_a_scope_does_nothing(self):
+        server = scoped_server([self.term], apps=None)
+        server._require_at(10, 10)
+
+    def test_check_front_refuses_an_unapproved_or_changed_app(self):
+        server = scoped_server([self.editor], front=self.editor)
+        self.assertEqual(server._check_front(None), MOUSEPAD)
+        self.assertEqual(server._check_front(MOUSEPAD), MOUSEPAD)
+        other = LayerWindow(30, ("gedit", "Gedit"), (0, 0, 1, 1))
+        server.d.windows[30] = other
+        server.root.active = [30]
+        server.scope = frozenset({"mousepad", "gedit"})
+        with self.assertRaises(h.OpError) as caught:
+            server._check_front(MOUSEPAD)
+        self.assertIn("changed from 'Mousepad (mousepad)' to 'Gedit (gedit)'", caught.exception.message)
+        server.scope = APPROVED
+        with self.assertRaises(h.OpError) as caught:
+            server._check_front(None)
+        self.assertEqual(caught.exception.message, "app 'Gedit (gedit)' is not on the allow list")
+        server.scope = None
+        self.assertIsNone(server._check_front(None))
+
+    def test_focus_window_refuses_an_unapproved_window(self):
+        server = scoped_server([self.term])
+        server._find_window = lambda _app, _title: self.term
+        server._focus = lambda _w: self.fail("must not focus")
+        with self.assertRaises(h.OpError) as caught:
+            server.op_focus_window({"app": "xterm"})
+        self.assertEqual(caught.exception.code, "LOCAL_CONSENT_OFF")
+
+    def test_handle_sets_the_scope_for_one_request_only(self):
+        server = scoped_server([self.term], apps=None)
+        seen = []
+        server.OPS = {"probe": lambda srv, _req: seen.append(srv.scope) or {}}
+        server.handle({"op": "probe", "scope": {"apps": ["Mousepad"]}})
+        server.handle({"op": "probe"})
+        self.assertEqual(seen, [frozenset({"mousepad"}), None])
+        self.assertIsNone(server.scope)
+        with self.assertRaises(h.OpError) as caught:
+            server.handle({"op": "probe", "scope": {"apps": 3}})
+        self.assertEqual(caught.exception.code, "LOCAL_CONSENT_OFF")
+
+
+class WalkPidTest(unittest.TestCase):
+    def setUp(self):
+        self.saved = h.Atspi
+
+    def tearDown(self):
+        h.Atspi = self.saved
+
+    def test_walk_passes_the_application_process_id(self):
+        class App(FakeNode):
+            def get_process_id(self):
+                return 4242
+
+        window = FakeNode("frame", "Doc", children=[FakeNode("label", "Hi", rect=FakeRect(1, 1, 5, 5))])
+        broken = FakeNode("application", "broken", children=[FakeNode("frame", "B")])
+        h.Atspi = FakeAtspi(FakeNode(children=[App("application", "app", children=[window]), broken]))
+        pids = []
+        h.walk_showing(lambda _n, _r, _name, app, _t, pid: pids.append((app, pid)) or True)
+        self.assertIn(("app", 4242), pids)
+        self.assertIn(("broken", None), pids)
