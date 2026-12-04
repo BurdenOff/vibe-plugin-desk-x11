@@ -540,6 +540,49 @@ MODIFIER_KEYSYM_NAMES = {
 }
 
 
+# System shortcuts (BOFF-18641): combinations the window manager or the
+# desktop handles before the app in front sees them. With an app scope (a
+# Steward on a person's own machine) a `key` action holding one is refused,
+# because one press could open or switch to an app outside the allow list.
+# The desk meta refuses the same list first (vibe-plugin-desk shortcuts.ts);
+# this is the provider's own check.
+# Keysym values from X11/keysymdef.h (Xlib.XK loads only when the helper
+# starts, so the table cannot use it at import time).
+_SUPER_SYMS = frozenset((0xFFEB, 0xFFEC, 0xFFED, 0xFFEE, 0xFFE7, 0xFFE8))  # Super, Hyper, Meta L/R
+_CTRL_SYMS = frozenset((0xFFE3, 0xFFE4))  # Control_L, Control_R
+_ALT_SYMS = frozenset((0xFFE9, 0xFFEA))  # Alt_L, Alt_R
+_SHIFT_SYMS = frozenset((0xFFE1, 0xFFE2))  # Shift_L, Shift_R
+_MODIFIER_SYMS = _SUPER_SYMS | _CTRL_SYMS | _ALT_SYMS | _SHIFT_SYMS
+_ESCAPE_SYM = 0xFF1B
+_SWITCH_SYMS = frozenset((0xFF09, 0xFE20, _ESCAPE_SYM, 0x60))  # Tab, ISO_Left_Tab, Escape, grave
+_LAUNCHER_FKEY_SYMS = frozenset((0xFFBE, 0xFFBF, 0xFFC0))  # F1, F2, F3
+_PRINT_SYMS = frozenset((0xFF61, 0xFF15))  # Print, Sys_Req
+# XF86 keysyms: launcher, browser, mail, media and power keys.
+_XF86_FIRST, _XF86_LAST = 0x1008FF00, 0x1008FFFF
+
+
+def system_shortcut(modifiers: List[int], main: int) -> Optional[str]:
+    """If the desktop handles this combination, a short reason; else None."""
+    keys = list(modifiers) + [main]
+    if _XF86_FIRST <= main <= _XF86_LAST:
+        return "a launcher or system key"
+    if main in _PRINT_SYMS:
+        return "the screenshot key"
+    if any(k in _SUPER_SYMS for k in keys):
+        return "a Super key shortcut"
+    ctrl = any(k in _CTRL_SYMS for k in keys)
+    alt = any(k in _ALT_SYMS for k in keys)
+    if ctrl and alt and main not in _MODIFIER_SYMS:
+        return "a Ctrl+Alt shortcut"
+    if alt and not ctrl and main in _SWITCH_SYMS:
+        return "the window switcher"
+    if ctrl and main == _ESCAPE_SYM:
+        return "the start menu or task manager shortcut"
+    if alt and not ctrl and main in _LAUNCHER_FKEY_SYMS:
+        return "a launcher shortcut"
+    return None
+
+
 def split_combo(combo: str) -> List[str]:
     """`Control+Shift+a` -> [Control, Shift, a]; a literal `+` key is kept."""
     if combo == "+":
@@ -1660,6 +1703,12 @@ class DeskServer:
                 if m not in self.keymap:
                     raise not_found("a modifier key in the combination is not on this keyboard")
             plans.append((modifiers, main))
+            if self.scope is not None:
+                reason = system_shortcut(modifiers, main)
+                if reason:
+                    raise refused(
+                        f"key combination {json.dumps(str(raw))[:66]} is {reason} that the system handles, not the app in front"
+                    )
         front: App = None
         for modifiers, main in plans:
             front = self._check_front(front)
