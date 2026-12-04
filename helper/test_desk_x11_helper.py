@@ -117,6 +117,77 @@ class KeysTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "TARGET_NOT_FOUND")
 
 
+class SystemShortcutTest(unittest.TestCase):
+    """BOFF-18641: combinations the desktop handles are named."""
+
+    def combo(self, text):
+        names = h.split_combo(text)
+        return [h.name_keysym(n) for n in names[:-1]], h.name_keysym(names[-1])
+
+    def test_refuses_desktop_shortcuts(self):
+        for text in [
+            "Super",
+            "Super+t",
+            "Meta+e",
+            "Win+r",
+            "cmd+space",
+            "Hyper_L+a",
+            "Control+Alt+t",
+            "Control+Alt+Delete",
+            "Control+Alt+F2",
+            "Alt+Control+Left",
+            "Alt+Tab",
+            "Alt+Escape",
+            "Alt+grave",
+            "Control+Escape",
+            "Control+Shift+Escape",
+            "Control+Escape+a",
+            "Alt+Tab+x",
+            "Alt+F1",
+            "Alt+F2",
+            "Alt+F3",
+            "Print",
+            "Alt+Print",
+        ]:
+            with self.subTest(text=text):
+                self.assertIsNotNone(h.system_shortcut(*self.combo(text)))
+
+    def test_refuses_keysyms_the_names_cannot_reach(self):
+        # The helper does not load the XF86 or XKB keysym groups, so these
+        # names are already unknown keys; the keysym check holds anyway.
+        alt = h.name_keysym("Alt")
+        self.assertIsNotNone(h.system_shortcut([alt], 0xFE20))  # ISO_Left_Tab
+        self.assertIsNotNone(h.system_shortcut([], 0x1008FF2D))  # XF86ScreenSaver
+        self.assertIsNotNone(h.system_shortcut([], 0x1008FF2E))  # XF86WWW
+        with self.assertRaises(h.OpError):
+            h.name_keysym("XF86Terminal")
+
+    def test_super_keycodes_reads_mod3_and_mod4(self):
+        modmap = [[50, 62], [66], [37, 105], [64, 108], [77], [], [133, 134, 135], [92]]
+        self.assertEqual(h.super_keycodes(modmap), frozenset({133, 134, 135}))
+        modmap[5] = [0, 191]
+        self.assertEqual(h.super_keycodes(modmap), frozenset({133, 134, 135, 191}))
+        self.assertEqual(h.super_keycodes([[50]]), frozenset())
+
+    def test_allows_app_local_keys(self):
+        for text in [
+            "Enter",
+            "a",
+            "Control+c",
+            "Control+Shift+t",
+            "Control+Tab",
+            "Alt+F4",
+            "Alt+f",
+            "Shift+Tab",
+            "Escape",
+            "F5",
+            "Control+Alt",
+            "ContextMenu",
+        ]:
+            with self.subTest(text=text):
+                self.assertIsNone(h.system_shortcut(*self.combo(text)))
+
+
 class ErrorsTest(unittest.TestCase):
     def test_error_helpers(self):
         self.assertEqual(h.not_found("x").code, "TARGET_NOT_FOUND")

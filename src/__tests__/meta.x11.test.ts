@@ -482,6 +482,33 @@ describe.skipIf(!DISPLAY)(
       expect(other.events.filter((e) => e.event === "entry")).toEqual([]);
     });
 
+    test("a system shortcut is refused before any key is pressed (BOFF-18641)", async () => {
+      // The meta refuses it first once it knows the list; the helper refuses
+      // it on its own as well, so either answer carries the same reason. A
+      // refused action presses nothing, not even the keys before the chord.
+      const typed = () =>
+        allowed.events.filter((e) => e.event === "entry").length;
+      const before = typed();
+      for (const keys of [["Super+t"], ["a", "Control+Alt+t"], ["Alt+Tab"]]) {
+        const result = await act({ type: "key", keys });
+        expect(result).toMatchObject({
+          ok: false,
+          error: { code: "LOCAL_CONSENT_OFF" },
+        });
+        expect(
+          (result as { error: { message: string } }).error.message,
+        ).toContain("that the system handles, not the app in front");
+      }
+      await Bun.sleep(200);
+      expect(typed()).toBe(before);
+      // App-local keys still go to the approved app.
+      expect(await act({ type: "key", keys: ["Control+a"] })).toMatchObject({
+        ok: true,
+      });
+      await Bun.sleep(200);
+      expect(other.events.filter((e) => e.event === "entry")).toEqual([]);
+    });
+
     test("a snapshot holds only the approved app's elements", async () => {
       const snap = await snapshot();
       expect(snap.elements.length).toBeGreaterThan(0);
