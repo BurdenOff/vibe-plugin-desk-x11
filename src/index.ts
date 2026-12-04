@@ -182,8 +182,10 @@ export {
   X11_ACTIONS,
   type X11AppInfo,
   X11_LIMITS,
+  X11_TARGET_KINDS,
   X11DeskBackend,
 } from "./backend.js";
+export { APP_LIMITS, AppRefusal } from "./apps.js";
 export {
   deskEnv,
   NoDisplayError,

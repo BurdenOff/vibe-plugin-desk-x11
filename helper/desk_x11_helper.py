@@ -24,8 +24,14 @@ elements, and a screenshot shows only approved apps' windows. A refusal is
 LOCAL_CONSENT_OFF with "app '<name>' is not on the allow list".
 
 Operations: info, screenshot, snapshot, click, type, key, scroll,
-focus_window, active_app, clipboard_get, clipboard_set. Nothing else is
-accepted, and no operation starts a process or touches a file.
+focus_window, active_app, clipboard_get, clipboard_set, and for desk contract
+v3 (P2-05x): session, list_windows, close_app, window_state, get, highlight
+and tree (a `snapshot` with options). Nothing else is accepted, and no
+operation starts a process or touches a file: `open_app` is run by the
+backend, which starts only a registered desktop entry (src/apps.ts).
+
+Contract v3 operations refuse with DESK_UNAVAILABLE while the screen is
+locked. A failed target lookup carries "detail": {"matches": 0}.
 
 Dependencies: python3-xlib (X protocol, XTEST) and, for snapshots, refs and
 secret masking, the AT-SPI GObject bindings (python3-gi, gir1.2-atspi-2.0)
@@ -98,6 +104,41 @@ WINDOW_SETTLE_STEP_S = 0.05
 MAX_TOPLEVELS = 512
 MAX_ROOT_CHILDREN = 8192
 
+# Desk contract v3 (P2-05x).
+MAX_WINDOWS = 200
+MAX_WINDOW_TITLE = 200
+DEFAULT_TREE_NODES = 2000
+MAX_TREE_DEPTH = 64
+MAX_ATTRIBUTES = 32
+MAX_ATTRIBUTE_NAME = 100
+MAX_GET_TEXT = MAX_TEXT
+HIGHLIGHT_DEFAULT_MS = 1000
+HIGHLIGHT_MAX_MS = 3000
+HIGHLIGHT_BORDER = 3
+HIGHLIGHT_COLOUR = "orange red"
+# window_state waits this long for the window manager to apply a state.
+STATE_SETTLE_S = 1.0
+GET_WHATS = ("text", "value", "name", "state", "bounds", "attributes")
+WINDOW_STATES = ("normal", "minimized", "maximized")
+# Screen lockers that draw a window over the whole screen, by WM_CLASS.
+LOCKER_CLASSES = frozenset(
+    {
+        "xscreensaver",
+        "light-locker",
+        "i3lock",
+        "xsecurelock",
+        "slock",
+        "xlock",
+        "xtrlock",
+        "gnome-screensaver",
+        "mate-screensaver",
+        "cinnamon-screensaver",
+        "xfce4-screensaver",
+    }
+)
+# A ref for a top-level window (`w<window id>`), next to the AT-SPI refs.
+WINDOW_REF = re.compile(r"w([1-9][0-9]{0,9})")
+
 SECRET_NAME = re.compile(
     r"pass(word|phrase|code)|secret|token|api.?key|otp|one.?time|"
     r"card.?(number|no)|cvv|cvc|security.?code|pin\b",
@@ -108,14 +149,25 @@ SECRET_NAME = re.compile(
 class OpError(Exception):
     """A request that failed for a reason the caller can act on."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, detail: Optional[Dict[str, Any]] = None) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.detail = detail
 
 
-def not_found(message: str) -> OpError:
-    return OpError("TARGET_NOT_FOUND", message)
+def not_found(message: str, matches: Optional[int] = None) -> OpError:
+    """TARGET_NOT_FOUND. `matches` (contract v3 section 4) is how many
+    elements or windows the target resolved to when that is why it failed."""
+    return OpError("TARGET_NOT_FOUND", message, None if matches is None else {"matches": matches})
+
+
+def unavailable(message: str, reason: str) -> OpError:
+    return OpError("DESK_UNAVAILABLE", message, {"reason": reason})
+
+
+def unsupported(message: str) -> OpError:
+    return OpError("UNSUPPORTED_ON_DESK", message)
 
 
 def offline(message: str) -> OpError:
@@ -643,6 +695,16 @@ class DeskServer:
         self.win = self.root.create_window(0, 0, 1, 1, 0, X.CopyFromParent)
         self.clipboard_text: Optional[str] = None
         self.selection_reply: Optional[Any] = None
+        # The highlight outline (contract v3): its windows and when it goes.
+        self.outline: List[Any] = []
+        self.outline_until = 0.0
+        self.own_windows: set = {self.win.id}
+        # Windows window_state minimized on a desk without a window manager
+        # (unmapped), so they can still be found to restore them.
+        self.hidden: Dict[int, Any] = {}
+        # Size and place before window_state maximized them, without a
+        # window manager (which would remember them itself).
+        self.restore: Dict[int, Tuple[int, int, int, int]] = {}
         self._load_keymap()
 
     # -- keyboard ---------------------------------------------------------
@@ -722,29 +784,31 @@ class DeskServer:
 
     def _in_screen(self, x: int, y: int) -> Tuple[int, int]:
         if not (0 <= x < self.width and 0 <= y < self.height):
-            raise not_found(f"point {x},{y} is outside the {self.width}x{self.height} screen")
+            raise not_found(f"point {x},{y} is outside the {self.width}x{self.height} screen", 0)
         return x, y
 
     def _ref_point(self, ref: str) -> Tuple[int, int]:
+        if WINDOW_REF.fullmatch(ref):
+            return self._window_point(self._window_of_ref(ref))
         acc = self.refs.get(ref)
         if acc is None:
-            raise not_found(f"ref {ref} is unknown; take a snapshot first")
+            raise not_found(f"ref {ref} is unknown; take a snapshot first", 0)
         try:
             states = _states(acc)
             if _has(states, "DEFUNCT") or not _has(states, "SHOWING"):
-                raise not_found(f"ref {ref} is no longer on screen; take a new snapshot")
+                raise not_found(f"ref {ref} is no longer on screen; take a new snapshot", 0)
             box = _extents(acc)
         except OpError:
             raise
         except Exception:  # noqa: BLE001 - the element went away
-            raise not_found(f"ref {ref} is no longer on screen; take a new snapshot") from None
+            raise not_found(f"ref {ref} is no longer on screen; take a new snapshot", 0) from None
         if box is None:
             raise not_found(f"ref {ref} has no position on screen")
         x, y, w, h = box
         cx = min(max(x + w // 2, 0), self.width - 1)
         cy = min(max(y + h // 2, 0), self.height - 1)
         if x + w <= 0 or y + h <= 0 or x >= self.width or y >= self.height:
-            raise not_found(f"ref {ref} is outside the screen")
+            raise not_found(f"ref {ref} is outside the screen", 0)
         return cx, cy
 
     def _client_windows(self) -> List[Any]:
@@ -767,6 +831,14 @@ class DeskServer:
                     visit(child, depth + 1)
 
         visit(self.root, 0)
+        for window in list(self.hidden.values()):
+            try:
+                if window.get_attributes().map_state == X.IsViewable:
+                    del self.hidden[window.id]  # mapped again by someone
+                elif window.id not in {f.id for f in found}:
+                    found.append(window)
+            except xerror.XError:
+                self.hidden.pop(window.id, None)  # it went away
         return found
 
     def _title(self, window: Any) -> str:
@@ -791,7 +863,8 @@ class DeskServer:
                 continue
         raise not_found(
             f"no window of {json.dumps(app)[:60]}"
-            + (f" titled {json.dumps(title)[:60]}" if title else "")
+            + (f" titled {json.dumps(title)[:60]}" if title else ""),
+            0,
         )
 
     def _window_point(self, window: Any) -> Tuple[int, int]:
@@ -868,6 +941,8 @@ class DeskServer:
             )
         layers: List[Layer] = []
         for window in reversed(children):
+            if window.id in self.own_windows:
+                continue  # the highlight outline: it draws nothing a scope must see
             try:
                 attrs = window.get_attributes()
                 if attrs.map_state != X.IsViewable:
@@ -1287,6 +1362,794 @@ class DeskServer:
             window = None if isinstance(parent, int) else parent
         return None
 
+    # -- desk contract v3 (P2-05x) -----------------------------------------
+
+    def _supported(self, name: str) -> bool:
+        """Does the window manager list `name` in _NET_SUPPORTED?"""
+        supported = self.root.get_full_property(self.atom("_NET_SUPPORTED"), Xatom.ATOM)
+        return supported is not None and self.atom(name) in supported.value
+
+    def _wm_running(self) -> bool:
+        """Is an EWMH window manager running (_NET_SUPPORTING_WM_CHECK)?"""
+        check = self.root.get_full_property(self.atom("_NET_SUPPORTING_WM_CHECK"), Xatom.WINDOW)
+        return check is not None and len(check.value) > 0 and int(check.value[0]) != 0
+
+    def _locked(self) -> Optional[str]:
+        """Why the screen counts as locked, or None.
+
+        xscreensaver says LOCK in _SCREENSAVER_STATUS on the root window, and
+        the other lockers put a window of their own over the whole screen on
+        top of everything. A blanked screen without a locker is not locked:
+        input wakes it. Windows that do not cover the whole screen (a
+        notification above the locker) are looked past."""
+        status = self.root.get_full_property(self.atom("_SCREENSAVER_STATUS"), X.AnyPropertyType)
+        if status is not None and len(status.value) and int(status.value[0]) == self.atom("LOCK"):
+            return "xscreensaver"
+        looked = 0
+        for window in reversed(self.root.query_tree().children):
+            if window.id in self.own_windows:
+                continue
+            try:
+                if window.get_attributes().map_state != X.IsViewable:
+                    continue
+                looked += 1
+                if looked > MAX_TOPLEVELS:
+                    return None  # bounded: a locker sits near the top anyway
+                geometry = window.get_geometry()
+                client = self._client_of(window)
+                wm_class = client.get_wm_class() if client is not None else None
+            except xerror.XError:
+                continue
+            covers = (
+                geometry.x <= 0
+                and geometry.y <= 0
+                and geometry.x + geometry.width >= self.width
+                and geometry.y + geometry.height >= self.height
+            )
+            if not covers:
+                continue  # a popup or notification above the locker
+            names = [c.lower() for c in (wm_class or ()) if c]
+            locker = next((n for n in names if n in LOCKER_CLASSES), None)
+            # The top-most window that covers the whole screen decides.
+            return locker
+        return None
+
+    def _require_unlocked(self) -> None:
+        locker = self._locked()
+        if locker is not None:
+            raise unavailable(f"the screen is locked ({clip(locker, 60)})", "locked")
+
+    def _scale(self) -> float:
+        """Xft.dpi / 96 from RESOURCE_MANAGER, else 1."""
+        prop = self.root.get_full_property(self.atom("RESOURCE_MANAGER"), Xatom.STRING)
+        if prop is None:
+            return 1.0
+        raw = prop.value if isinstance(prop.value, bytes) else bytes(prop.value)
+        match = re.search(rb"^Xft\.dpi:\s*([0-9]+(?:\.[0-9]+)?)\s*$", raw, re.MULTILINE)
+        if match is None:
+            return 1.0
+        dpi = float(match.group(1))
+        return round(dpi / 96.0, 3) if 24.0 <= dpi <= 960.0 else 1.0
+
+    def op_session(self, _req: Dict[str, Any]) -> Dict[str, Any]:
+        locker = self._locked()
+        return {
+            "display": os.environ.get("DISPLAY", ""),
+            "width": self.width,
+            "height": self.height,
+            "scale": self._scale(),
+            "locked": locker is not None,
+            **({"lockedBy": clip(locker, 60)} if locker else {}),
+            "atspi": self.atspi_error is None,
+        }
+
+    # Windows ---------------------------------------------------------------
+
+    def _window_of_ref(self, ref: str) -> Any:
+        """The client window a `w<id>` ref names, if it is still a client."""
+        match = WINDOW_REF.fullmatch(ref)
+        wid = int(match.group(1)) if match else -1
+        for window in self._client_windows():
+            if window.id == wid:
+                return window
+        raise not_found(f"ref {ref} is no longer a window on this desk", 0)
+
+    def _matching_windows(self, app: str, title: Optional[str]) -> List[Any]:
+        """Client windows whose WM_CLASS names `app` and whose title holds
+        `title` (both case-insensitive), as `focus_window` matches them."""
+        wanted = app.lower()
+        found: List[Any] = []
+        for window in self._client_windows():
+            try:
+                wm_class = window.get_wm_class() or ()
+                if wanted not in (c.lower() for c in wm_class):
+                    continue
+                if title is not None and title.lower() not in self._title(window).lower():
+                    continue
+            except xerror.XError:
+                continue
+            found.append(window)
+        return found
+
+    def _front_client_id(self) -> Optional[int]:
+        """The id of the client window in front, or None."""
+        start = self._active_window()
+        if start is None:
+            return None
+        try:
+            window = start
+            for _ in range(MAX_ANCESTORS):
+                if window is None or window.id == self.root.id:
+                    break
+                if window.get_wm_class():
+                    return window.id
+                parent = window.query_tree().parent
+                window = None if isinstance(parent, int) else parent
+            client = self._client_in_frame(start)
+        except xerror.XError:
+            return None
+        return client.id if client is not None else None
+
+    def _net_states(self, window: Any) -> set:
+        prop = window.get_full_property(self.atom("_NET_WM_STATE"), Xatom.ATOM)
+        return set(prop.value) if prop is not None else set()
+
+    def _window_state(self, window: Any) -> str:
+        states = self._net_states(window)
+        wm_state = window.get_full_property(self.atom("WM_STATE"), X.AnyPropertyType)
+        iconic = wm_state is not None and len(wm_state.value) and int(wm_state.value[0]) == 3
+        if iconic or self.atom("_NET_WM_STATE_HIDDEN") in states:
+            return "minimized"
+        if window.get_attributes().map_state != X.IsViewable and not self._wm_running():
+            return "minimized"  # unmapped by window_state on a desk without a window manager
+        maximized = {self.atom("_NET_WM_STATE_MAXIMIZED_VERT"), self.atom("_NET_WM_STATE_MAXIMIZED_HORZ")}
+        if maximized <= states:
+            return "maximized"
+        return "normal"
+
+    def _window_bounds(self, window: Any) -> Dict[str, int]:
+        """The window's box on the root window, window manager frame included
+        when the window manager says how big it is (_NET_FRAME_EXTENTS)."""
+        geometry = window.get_geometry()
+        origin = window.translate_coords(self.root, 0, 0)
+        x, y, w, h = -origin.x, -origin.y, geometry.width, geometry.height
+        extents = window.get_full_property(self.atom("_NET_FRAME_EXTENTS"), Xatom.CARDINAL)
+        if extents is not None and len(extents.value) == 4:
+            left, right, top, bottom = (int(v) for v in extents.value)
+            x, y, w, h = x - left, y - top, w + left + right, h + top + bottom
+        return {"x": x, "y": y, "w": w, "h": h}
+
+    def _window_info(self, window: Any, front: Optional[int]) -> Optional[Dict[str, Any]]:
+        """One window as list_windows reports it, or None without WM_CLASS."""
+        app = app_from_wm_class(window.get_wm_class())
+        if app is None:
+            return None
+        info: Dict[str, Any] = {
+            "ref": f"w{window.id}",
+            "app": app["name"],
+            "title": clip(self._title(window), MAX_WINDOW_TITLE),
+            "bounds": self._window_bounds(window),
+            "state": self._window_state(window),
+            "focused": front is not None and window.id == front,
+        }
+        if app.get("instance"):
+            info["instance"] = app["instance"]
+        pid = self._pid_of(window)
+        if pid is not None:
+            info["pid"] = pid
+        return info
+
+    def _require_app_in_scope(self, app: str) -> None:
+        """With a scope, refuse an `app` argument outside it before any window
+        is looked up, so the answer never tells whether another app has a
+        window with a given title."""
+        if self.scope is not None and app.strip().lower() not in self.scope:
+            raise refused(f"app '{clip(app, MAX_NAME)}' is not on the allow list")
+
+    def _require_window_in_scope(self, window: Any) -> None:
+        if self.scope is None:
+            return
+        app = app_from_wm_class(window.get_wm_class())
+        if not scope_allows(self.scope, app):
+            raise not_on_allow_list(app)
+
+    def op_list_windows(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        wanted = req.get("app")
+        if wanted is not None and (not isinstance(wanted, str) or not wanted or len(wanted) > MAX_SCOPE_APP):
+            raise not_found("app must be a WM_CLASS name of 1 to 200 characters")
+        front = self._front_client_id()
+        windows: List[Dict[str, Any]] = []
+        truncated = False
+        for window in self._client_windows():
+            try:
+                wm_class = window.get_wm_class() or ()
+                if wanted is not None and wanted.lower() not in (c.lower() for c in wm_class):
+                    continue
+                info = self._window_info(window, front)
+            except xerror.XError:
+                continue  # it went away while we looked
+            if info is None:
+                continue
+            if self.scope is not None and not scope_allows(self.scope, app_from_wm_class(wm_class)):
+                continue  # windows of other apps are not shown (BOFF-18156)
+            if len(windows) >= MAX_WINDOWS:
+                truncated = True
+                break
+            windows.append(info)
+        return {"windows": windows, "truncated": truncated}
+
+    def _send_root_message(self, window: Any, kind: str, data: List[int]) -> None:
+        message = xevent.ClientMessage(
+            window=window, client_type=self.atom(kind), data=(32, (data + [0] * 5)[:5])
+        )
+        self.root.send_event(message, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+
+    def _closable(self, window: Any, via_wm: bool) -> bool:
+        """Can `window` be closed politely?"""
+        if via_wm:
+            return True
+        protocols = window.get_full_property(self.atom("WM_PROTOCOLS"), Xatom.ATOM)
+        return protocols is not None and self.atom("WM_DELETE_WINDOW") in protocols.value
+
+    def _close(self, window: Any, via_wm: bool) -> None:
+        """A polite close: _NET_CLOSE_WINDOW through the window manager, else
+        WM_DELETE_WINDOW to the client. Never a forced kill."""
+        if via_wm:
+            self._send_root_message(window, "_NET_CLOSE_WINDOW", [X.CurrentTime, 2])
+            return
+        delete = self.atom("WM_DELETE_WINDOW")
+        message = xevent.ClientMessage(
+            window=window,
+            client_type=self.atom("WM_PROTOCOLS"),
+            data=(32, [delete, X.CurrentTime, 0, 0, 0]),
+        )
+        window.send_event(message, event_mask=0)
+
+    def op_close_app(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        app = str(req["app"])
+        title = req.get("title")
+        self._require_app_in_scope(app)
+        windows = self._matching_windows(app, None if title is None else str(title))
+        if not windows:
+            raise not_found(
+                f"no window of {json.dumps(app)[:60]}"
+                + (f" titled {json.dumps(title)[:60]}" if title else ""),
+                0,
+            )
+        # Every window is checked (scope, a polite way to close it) before any
+        # is closed, so the action never stops half way.
+        via_wm = self._supported("_NET_CLOSE_WINDOW")
+        for window in windows:
+            self._require_window_in_scope(window)
+            if not self._closable(window, via_wm):
+                raise unsupported(
+                    "a window of the app does not accept a polite close, and there is no forced close"
+                )
+        for window in windows:
+            try:
+                self._close(window, via_wm)
+            except xerror.XError:
+                continue  # it closed on its own
+        self.d.sync()
+        return {"closed": len(windows)}
+
+    def _set_state(self, window: Any, state: str) -> None:
+        wm = self._wm_running()
+        current = self._window_state(window)
+        maximized = [self.atom("_NET_WM_STATE_MAXIMIZED_VERT"), self.atom("_NET_WM_STATE_MAXIMIZED_HORZ")]
+        if state == "minimized":
+            if wm:
+                # ICCCM 4.1.4: ask the window manager to iconify it.
+                self._send_root_message(window, "WM_CHANGE_STATE", [3])
+            else:
+                self.hidden[window.id] = window
+                window.unmap()
+            return
+        if current == "minimized":
+            # Mapping an iconic window asks for the normal state (ICCCM 4.1.4).
+            self.hidden.pop(window.id, None)
+            window.map()
+        if not wm:
+            # Nobody else keeps _NET_WM_STATE, so the desk keeps it itself.
+            states = self._net_states(window)
+            if state == "maximized" and not set(maximized) <= states:
+                bounds = self._window_bounds(window)
+                self.restore[window.id] = (bounds["x"], bounds["y"], bounds["w"], bounds["h"])
+                window.configure(x=0, y=0, width=self.width, height=self.height)
+                states |= set(maximized)
+            elif state == "normal" and set(maximized) <= states:
+                saved = self.restore.pop(window.id, None)
+                if saved is not None:
+                    window.configure(x=saved[0], y=saved[1], width=saved[2], height=saved[3])
+                states -= set(maximized)
+            window.change_property(self.atom("_NET_WM_STATE"), Xatom.ATOM, 32, sorted(states))
+            return
+        if self._supported("_NET_WM_STATE"):
+            action = 1 if state == "maximized" else 0  # _NET_WM_STATE_ADD / _REMOVE
+            self._send_root_message(window, "_NET_WM_STATE", [action, maximized[0], maximized[1], 2])
+        elif state == "maximized":
+            raise unsupported("the window manager cannot maximize windows (_NET_WM_STATE)")
+
+    def op_window_state(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        state = req["state"]
+        if state not in WINDOW_STATES:
+            raise not_found("state must be normal, minimized or maximized")
+        title = req.get("title")
+        self._require_app_in_scope(str(req["app"]))
+        window = self._find_window(str(req["app"]), None if title is None else str(title))
+        self._require_window_in_scope(window)
+        self._set_state(window, state)
+        self.d.sync()
+        deadline = time.monotonic() + STATE_SETTLE_S
+        while self._window_state(window) != state and time.monotonic() < deadline:
+            time.sleep(WINDOW_SETTLE_STEP_S)
+        info = self._window_info(window, self._front_client_id())
+        return {"windows": [info] if info is not None else []}
+
+    # Elements: get and highlight ----------------------------------------------
+
+    def _client_at(self, x: int, y: int) -> Any:
+        """The client window of the top-most viewable window at (x, y)."""
+        self._in_screen(x, y)
+        for window in reversed(self.root.query_tree().children):
+            if window.id in self.own_windows:
+                continue
+            try:
+                attrs = window.get_attributes()
+                if attrs.map_state != X.IsViewable or attrs.win_class == X.InputOnly:
+                    continue
+                g = window.get_geometry()
+                if not (g.x <= x < g.x + g.width + 2 * g.border_width and g.y <= y < g.y + g.height + 2 * g.border_width):
+                    continue
+                client = self._client_of(window)
+            except xerror.XError:
+                continue
+            if client is None:
+                raise not_found(f"no app window at {x},{y}", 0)
+            return client
+        raise not_found(f"no window at {x},{y}", 0)
+
+    def _resolve(self, target: Dict[str, Any]) -> Tuple[str, Any]:
+        """("acc", accessible) or ("window", client window) for a target,
+        without acting on it (no focus, no raise), checked against the scope."""
+        kind = target.get("by")
+        if kind == "ref":
+            ref = str(target["ref"])
+            if WINDOW_REF.fullmatch(ref):
+                window = self._window_of_ref(ref)
+                self._require_window_in_scope(window)
+                return "window", window
+            acc = self.refs.get(ref)
+            if acc is None:
+                raise not_found(f"ref {ref} is unknown; take a snapshot first", 0)
+            try:
+                states = _states(acc)
+                if _has(states, "DEFUNCT"):
+                    raise not_found(f"ref {ref} is gone; take a new snapshot", 0)
+            except OpError:
+                raise
+            except Exception:  # noqa: BLE001 - the element went away
+                raise not_found(f"ref {ref} is gone; take a new snapshot", 0) from None
+            if self.scope is not None:
+                self._require_acc_in_scope(acc)
+            return "acc", acc
+        if kind == "window":
+            title = target.get("title")
+            self._require_app_in_scope(str(target["app"]))
+            window = self._find_window(str(target["app"]), None if title is None else str(title))
+            self._require_window_in_scope(window)
+            return "window", window
+        if kind == "point":
+            window = self._client_at(int(target["x"]), int(target["y"]))
+            self._require_window_in_scope(window)
+            return "window", window
+        raise unsupported("this desk resolves ref, point and window targets only")
+
+    def _require_acc_in_scope(self, acc: Any) -> None:
+        """An element may be read or outlined only when its process owns a
+        window of an approved app (BOFF-18156)."""
+        assert self.scope is not None
+        try:
+            pid = _process_id(acc.get_application())
+        except Exception:  # noqa: BLE001 - no application: not provably approved
+            pid = None
+        if pid is not None:
+            for layer in self._layers():
+                if layer[5] == pid and scope_allows(self.scope, layer[4]):
+                    return
+        raise refused(f"app '{describe_app(None)}' is not on the allow list")
+
+    def _acc_match(self, ref: str, acc: Any) -> Dict[str, Any]:
+        states = _states(acc)
+        box = _extents(acc)
+        if box is None:
+            raise not_found(f"ref {ref} has no position on screen")
+        match: Dict[str, Any] = {
+            "ref": ref,
+            "role": role_name(acc),
+            "enabled": _has(states, "ENABLED") and _has(states, "SENSITIVE"),
+            "visible": _has(states, "SHOWING"),
+            "bounds": {"x": box[0], "y": box[1], "w": box[2], "h": box[3]},
+        }
+        name = clip(acc.get_name(), MAX_NAME)
+        if name:
+            match["name"] = name
+        return match
+
+    def _window_match(self, window: Any) -> Dict[str, Any]:
+        match: Dict[str, Any] = {
+            "ref": f"w{window.id}",
+            "role": "frame",
+            "enabled": True,
+            "visible": window.get_attributes().map_state == X.IsViewable,
+            "bounds": self._window_bounds(window),
+        }
+        title = clip(self._title(window), MAX_NAME)
+        if title:
+            match["name"] = title
+        wm_class = window.get_wm_class()
+        if wm_class and wm_class[-1]:
+            match["className"] = clip(wm_class[-1], MAX_NAME)
+        return match
+
+    def _ref_for(self, acc: Any, target: Dict[str, Any]) -> str:
+        if target.get("by") == "ref":
+            return str(target["ref"])
+        for ref, known in self.refs.items():
+            if known == acc:
+                return ref
+        return ""
+
+    def _acc_state(self, acc: Any) -> Dict[str, str]:
+        states = _states(acc)
+        out = {
+            "enabled": "true" if _has(states, "ENABLED") and _has(states, "SENSITIVE") else "false",
+            "visible": "true" if _has(states, "SHOWING") else "false",
+            "focused": "true" if _has(states, "FOCUSED") else "false",
+        }
+        if _has(states, "CHECKABLE") or role_name(acc) in ("check box", "radio button", "toggle button"):
+            out["checked"] = "true" if _has(states, "CHECKED") else "false"
+        if _has(states, "EXPANDABLE"):
+            out["expanded"] = "true" if _has(states, "EXPANDED") else "false"
+        if _has(states, "SELECTABLE"):
+            out["selected"] = "true" if _has(states, "SELECTED") else "false"
+        if _has(states, "EDITABLE"):
+            out["editable"] = "true"
+        return out
+
+    def _acc_attributes(self, acc: Any, names: Optional[List[str]]) -> Dict[str, str]:
+        try:
+            raw = acc.get_attributes() or {}
+        except Exception:  # noqa: BLE001 - an element without attributes
+            raw = {}
+        out: Dict[str, str] = {}
+        for key in sorted(raw):
+            if names is not None and key not in names:
+                continue
+            if len(out) >= MAX_ATTRIBUTES:
+                break
+            out[clip(str(key), MAX_ATTRIBUTE_NAME)] = clip(str(raw[key]), MAX_VALUE)
+        return out
+
+    def _get_acc(self, acc: Any, what: str, names: Optional[List[str]]) -> Any:
+        role = role_name(acc)
+        name = clip(acc.get_name(), MAX_VALUE)
+        secret = _is_secret(acc, role, name)
+        if what == "name":
+            return name
+        if what == "bounds":
+            box = _extents(acc)
+            if box is None:
+                raise not_found("the element has no position on screen")
+            return {"x": box[0], "y": box[1], "w": box[2], "h": box[3]}
+        if what == "state":
+            return self._acc_state(acc)
+        if what == "attributes":
+            return self._acc_attributes(acc, names)
+        if secret:
+            return None  # never a secret field's value (contract v3 section 5.1)
+        if what == "value":
+            if role in VALUE_ROLES:
+                return clip(_text_of(acc), MAX_VALUE)
+            try:
+                iface = acc.get_value_iface()
+                if iface is not None:
+                    return float(Atspi.Value.get_current_value(iface))
+            except Exception:  # noqa: BLE001 - no value
+                pass
+            return None
+        # what == "text"
+        try:
+            iface = acc.get_text_iface()
+            if iface is not None:
+                count = Atspi.Text.get_character_count(iface)
+                return Atspi.Text.get_text(iface, 0, min(count, MAX_GET_TEXT))
+        except Exception:  # noqa: BLE001 - fall back to the name
+            pass
+        return name
+
+    def _get_window(self, window: Any, what: str, names: Optional[List[str]]) -> Any:
+        if what in ("name", "text"):
+            return clip(self._title(window), MAX_WINDOW_TITLE)
+        if what == "value":
+            return None
+        if what == "state":
+            return self._window_state(window)
+        if what == "bounds":
+            return self._window_bounds(window)
+        app = app_from_wm_class(window.get_wm_class())
+        attrs: Dict[str, str] = {"app": app["name"] if app else "", "title": clip(self._title(window), MAX_VALUE)}
+        if app and app.get("instance"):
+            attrs["instance"] = app["instance"]
+        pid = self._pid_of(window)
+        if pid is not None:
+            attrs["pid"] = str(pid)
+        return {k: v for k, v in attrs.items() if names is None or k in names}
+
+    @staticmethod
+    def _attribute_names(req: Dict[str, Any]) -> Optional[List[str]]:
+        names = req.get("attributes")
+        if names is None:
+            return None
+        if (
+            not isinstance(names, list)
+            or len(names) > MAX_ATTRIBUTES
+            or not all(isinstance(n, str) and 0 < len(n) <= MAX_ATTRIBUTE_NAME for n in names)
+        ):
+            raise not_found(f"attributes must be at most {MAX_ATTRIBUTES} names")
+        return names
+
+    def op_get(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        what = req["what"]
+        if what not in GET_WHATS:
+            raise not_found("what must be text, value, name, state, bounds or attributes")
+        names = self._attribute_names(req)
+        kind, found = self._resolve(req["target"])
+        if kind == "acc":
+            if Atspi is None:
+                raise offline(f"elements need AT-SPI: {self.atspi_error}")
+            try:
+                return {"value": self._get_acc(found, what, names)}
+            except OpError:
+                raise
+            except Exception:  # noqa: BLE001 - the element went away
+                raise not_found("the element is gone; take a new snapshot", 0) from None
+        return {"value": self._get_window(found, what, names)}
+
+    def _clear_outline(self) -> None:
+        for window in self.outline:
+            self.own_windows.discard(window.id)
+            try:
+                window.destroy()
+            except xerror.XError:
+                pass
+        self.outline = []
+        self.outline_until = 0.0
+        self.d.flush()
+
+    def expire_outline(self) -> Optional[float]:
+        """Remove the outline once its time is up. Returns the seconds left,
+        or None when there is no outline."""
+        if not self.outline:
+            return None
+        left = self.outline_until - time.monotonic()
+        if left <= 0:
+            self._clear_outline()
+            return None
+        return left
+
+    def _draw_outline(self, box: Dict[str, int], duration_ms: int) -> None:
+        """Four click-through, override-redirect strips around `box`."""
+        self._clear_outline()
+        b = HIGHLIGHT_BORDER
+        x, y, w, h = box["x"], box["y"], max(1, box["w"]), max(1, box["h"])
+        strips = [
+            (x - b, y - b, w + 2 * b, b),
+            (x - b, y + h, w + 2 * b, b),
+            (x - b, y, b, h),
+            (x + w, y, b, h),
+        ]
+        try:
+            pixel = self.screen.default_colormap.alloc_named_color(HIGHLIGHT_COLOUR).pixel
+        except Exception:  # noqa: BLE001 - a colour map without that name
+            pixel = self.screen.black_pixel
+        for sx, sy, sw, sh in strips:
+            window = self.root.create_window(
+                sx, sy, sw, sh, 0, self.screen.root_depth,
+                X.InputOutput, X.CopyFromParent,
+                background_pixel=pixel, override_redirect=1,
+            )
+            self.own_windows.add(window.id)
+            self.outline.append(window)
+            try:
+                from Xlib.ext import shape
+
+                # An empty input region: clicks go through to the app below.
+                window.shape_rectangles(shape.SO.Set, shape.SK.Input, X.Unsorted, 0, 0, [])
+            except Exception:  # noqa: BLE001 - no SHAPE: the strips sit outside the box anyway
+                pass
+            window.map()
+        self.outline_until = time.monotonic() + duration_ms / 1000.0
+        self.d.sync()
+
+    def op_highlight(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        duration = req.get("durationMs", HIGHLIGHT_DEFAULT_MS)
+        if not isinstance(duration, int) or isinstance(duration, bool) or not 1 <= duration <= HIGHLIGHT_MAX_MS:
+            raise not_found(f"durationMs must be 1 to {HIGHLIGHT_MAX_MS}")
+        target = req["target"]
+        kind, found = self._resolve(target)
+        if kind == "acc":
+            try:
+                match = self._acc_match(self._ref_for(found, target), found)
+            except OpError:
+                raise
+            except Exception:  # noqa: BLE001 - the element went away
+                raise not_found("the element is gone; take a new snapshot", 0) from None
+        else:
+            match = self._window_match(found)
+        self._draw_outline(match["bounds"], duration)
+        return {"matches": [match]}
+
+    # Tree snapshot (snapshot with options) ---------------------------------------
+
+    def _tree_roots(self, req: Dict[str, Any]) -> Tuple[List[Tuple[Any, Optional[int]]], Optional[Any]]:
+        """The accessibles a tree snapshot starts from, each with its process
+        id, and the X window when the scope names exactly one."""
+        # The snapshot's own scope travels as "within": "scope" is the app scope.
+        scope_arg = req.get("within")
+        desktop = Atspi.get_desktop(0)
+
+        def showing_windows() -> Iterator[Tuple[Any, Any, Optional[int]]]:
+            for a in range(desktop.get_child_count()):
+                app = desktop.get_child_at_index(a)
+                if app is None:
+                    continue
+                pid = _process_id(app)
+                for w in range(app.get_child_count()):
+                    window = app.get_child_at_index(w)
+                    try:
+                        if window is not None and _has(_states(window), "SHOWING"):
+                            yield app, window, pid
+                    except Exception:  # noqa: BLE001 - a window closing mid-walk
+                        continue
+
+        def for_x_window(xwin: Any) -> Tuple[List[Tuple[Any, Optional[int]]], Optional[Any]]:
+            """The AT-SPI frame of an X window: same process and the same
+            title, else the one showing frame of that process whose name and
+            the title contain one another, else that process's only frame."""
+            pid = self._pid_of(xwin)
+            if pid is None:
+                return [], xwin
+            title = self._title(xwin)
+            frames = [(window, wpid) for _app, window, wpid in showing_windows() if wpid == pid]
+            names = [(f, (f[0].get_name() or "")) for f in frames]
+            exact = [f for f, name in names if name == title]
+            if exact:
+                return exact, xwin
+            near = [f for f, name in names if name and title and (name in title or title in name)]
+            if len(near) == 1:
+                return near, xwin
+            return (frames if len(frames) == 1 else []), xwin
+
+        if isinstance(scope_arg, dict) and "target" in scope_arg:
+            kind, found = self._resolve(scope_arg["target"])
+            if kind == "acc":
+                try:
+                    pid = _process_id(found.get_application())
+                except Exception:  # noqa: BLE001
+                    pid = None
+                return [(found, pid)], None
+            return for_x_window(found)
+        app = scope_arg.get("app") if isinstance(scope_arg, dict) else None
+        title = scope_arg.get("title") if isinstance(scope_arg, dict) else None
+        if app is not None or title is not None:
+            if app is not None:
+                self._require_app_in_scope(str(app))
+                windows = self._matching_windows(str(app), None if title is None else str(title))
+            else:
+                # Only approved apps' windows are searched by title.
+                windows = [
+                    w
+                    for w in self._client_windows()
+                    if (self.scope is None or scope_allows(self.scope, app_from_wm_class(w.get_wm_class())))
+                    and str(title).lower() in self._title(w).lower()
+                ]
+            if not windows:
+                raise not_found(
+                    "no window"
+                    + (f" of {json.dumps(str(app))[:60]}" if app is not None else "")
+                    + (f" titled {json.dumps(str(title))[:60]}" if title is not None else ""),
+                    0,
+                )
+            for window in windows:
+                self._require_window_in_scope(window)
+            roots: List[Tuple[Any, Optional[int]]] = []
+            for window in windows:
+                roots.extend(for_x_window(window)[0])
+            return roots, windows[0] if len(windows) == 1 else None
+        return [(window, pid) for _app, window, pid in showing_windows()], None
+
+    def op_tree(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        if Atspi is None:
+            raise offline(f"snapshots need AT-SPI: {self.atspi_error}")
+        max_nodes = req.get("maxNodes", DEFAULT_TREE_NODES)
+        depth_limit = req.get("depth", MAX_TREE_DEPTH)
+        for value, top, label in ((max_nodes, MAX_NODES, "maxNodes"), (depth_limit, MAX_TREE_DEPTH, "depth")):
+            if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= top:
+                raise not_found(f"{label} must be 1 to {top}")
+        names = self._attribute_names(req)
+        roots, xwin = self._tree_roots(req)
+        scope = self.scope
+        layers = self._layers() if scope is not None else []
+        refs: Dict[str, Any] = {}
+        nodes: List[Dict[str, Any]] = []
+        truncated = False
+        visited = 0
+        for root, pid in roots:
+            # (node, depth, nearest included ancestor's ref)
+            stack: List[Tuple[Any, int, Optional[str]]] = [(root, 0, None)]
+            while stack:
+                node, depth, parent_ref = stack.pop()
+                visited += 1
+                if visited > MAX_MASK_NODES:
+                    truncated = True
+                    break
+                try:
+                    states = _states(node)
+                    if not _has(states, "SHOWING") or _has(states, "DEFUNCT"):
+                        continue
+                    box = _extents(node)
+                    ref = parent_ref
+                    if box is not None and (scope is None or element_in_scope(layers, scope, box, pid)):
+                        if len(nodes) >= max_nodes:
+                            truncated = True
+                            break
+                        ref = f"e{len(nodes) + 1}"
+                        role = role_name(node)
+                        name = clip(node.get_name(), MAX_NAME)
+                        entry: Dict[str, Any] = {
+                            "ref": ref,
+                            "role": role,
+                            "enabled": _has(states, "ENABLED") and _has(states, "SENSITIVE"),
+                            "visible": True,
+                            "bounds": {"x": box[0], "y": box[1], "w": box[2], "h": box[3]},
+                            "depth": depth,
+                        }
+                        if name:
+                            entry["name"] = name
+                        if parent_ref is not None:
+                            entry["parentRef"] = parent_ref
+                        if role in VALUE_ROLES and not _is_secret(node, role, name):
+                            value = _text_of(node)
+                            if value:
+                                entry["value"] = clip(value, MAX_VALUE)
+                        if names is not None:
+                            # Only the asked-for AT-SPI attributes (contract v3 section 5.2).
+                            entry["attributes"] = self._acc_attributes(node, names)
+                        nodes.append(entry)
+                        refs[ref] = node
+                    if depth >= depth_limit - 1:
+                        continue
+                    total = node.get_child_count()
+                    if total > MAX_CHILDREN:
+                        truncated = True
+                    children = [node.get_child_at_index(i) for i in range(min(total, MAX_CHILDREN))]
+                except Exception:  # noqa: BLE001 - nodes vanish while we walk
+                    continue
+                stack.extend((c, depth + 1, ref) for c in reversed(children) if c is not None)
+            if truncated:
+                break
+        self.refs = refs
+        reply: Dict[str, Any] = {"nodes": nodes, "truncated": truncated}
+        if xwin is not None:
+            try:
+                info = self._window_info(xwin, self._front_client_id())
+            except xerror.XError:
+                info = None
+            if info is not None:
+                reply["window"] = info
+        return reply
+
     # -- clipboard --------------------------------------------------------
 
     def op_clipboard_set(self, req: Dict[str, Any]) -> Dict[str, Any]:
@@ -1395,14 +2258,28 @@ class DeskServer:
         "active_app": op_active_app,
         "clipboard_get": op_clipboard_get,
         "clipboard_set": op_clipboard_set,
+        "session": op_session,
+        "list_windows": op_list_windows,
+        "close_app": op_close_app,
+        "window_state": op_window_state,
+        "get": op_get,
+        "highlight": op_highlight,
+        "tree": op_tree,
     }
 
+    # Contract v3 operations: refused while the screen is locked (section 9).
+    # The version 2 operations keep their behaviour.
+    V3_OPS = frozenset({"list_windows", "close_app", "window_state", "get", "highlight", "tree"})
+
     def handle(self, req: Dict[str, Any]) -> Dict[str, Any]:
-        op = self.OPS.get(str(req.get("op")))
+        name = str(req.get("op"))
+        op = self.OPS.get(name)
         if op is None:
             raise offline(f"unknown operation {json.dumps(req.get('op'))[:40]}")
         self.scope = parse_scope(req["scope"]) if "scope" in req else None
         try:
+            if name in self.V3_OPS:
+                self._require_unlocked()
             return op(self, req)
         except (KeyError, TypeError, ValueError) as exc:
             raise not_found(f"malformed request: {str(exc)[:120]}") from None
@@ -1442,7 +2319,8 @@ def main() -> None:
     buffer = b""
     while True:
         server.pump()
-        for key, _ in sel.select():
+        # Wake up to take a highlight outline down when its time is up.
+        for key, _ in sel.select(server.expire_outline()):
             if key.data == "x":
                 continue  # handled by pump() on the next turn
             chunk = os.read(0, 1 << 16)
@@ -1465,7 +2343,15 @@ def main() -> None:
                     reply = server.handle(req)
                     write_line({"id": rid, "ok": True, **reply})
                 except OpError as exc:
-                    write_line({"id": rid, "ok": False, "code": exc.code, "message": exc.message})
+                    write_line(
+                        {
+                            "id": rid,
+                            "ok": False,
+                            "code": exc.code,
+                            "message": exc.message,
+                            **({"detail": exc.detail} if exc.detail else {}),
+                        }
+                    )
                 except (xerror.ConnectionClosedError, BrokenPipeError, ConnectionError) as exc:
                     write_line({"id": rid, "ok": False, "code": "DESK_OFFLINE", "message": "the X connection closed"})
                     fatal(f"the X connection closed: {str(exc)[:120]}")

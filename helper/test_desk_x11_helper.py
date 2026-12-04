@@ -123,6 +123,39 @@ class ErrorsTest(unittest.TestCase):
         self.assertEqual(h.offline("y").code, "DESK_OFFLINE")
         self.assertEqual(h.offline("y").message, "y")
 
+    def test_contract_v3_errors(self):
+        self.assertIsNone(h.not_found("x").detail)
+        self.assertEqual(h.not_found("x", 0).detail, {"matches": 0})
+        locked = h.unavailable("the screen is locked", "locked")
+        self.assertEqual((locked.code, locked.detail), ("DESK_UNAVAILABLE", {"reason": "locked"}))
+        self.assertEqual(h.unsupported("no").code, "UNSUPPORTED_ON_DESK")
+
+
+class ContractV3Test(unittest.TestCase):
+    def test_window_refs(self):
+        self.assertTrue(h.WINDOW_REF.fullmatch("w4194305"))
+        for bad in ("w", "w0", "w01", "e1", "w12345678901", "w1x"):
+            self.assertIsNone(h.WINDOW_REF.fullmatch(bad), bad)
+
+    def test_the_v3_operations_are_allow_listed_and_lock_gated(self):
+        for op in ("session", "list_windows", "close_app", "window_state", "get", "highlight", "tree"):
+            self.assertIn(op, h.DeskServer.OPS)
+        self.assertEqual(
+            h.DeskServer.V3_OPS,
+            frozenset({"list_windows", "close_app", "window_state", "get", "highlight", "tree"}),
+        )
+        # No version 2 operation is lock gated: their behaviour is unchanged.
+        for op in ("screenshot", "snapshot", "click", "type", "key", "scroll", "focus_window"):
+            self.assertNotIn(op, h.DeskServer.V3_OPS)
+
+    def test_limits_follow_the_contract(self):
+        self.assertEqual(h.MAX_WINDOWS, 200)
+        self.assertEqual(h.HIGHLIGHT_MAX_MS, 3000)
+        self.assertEqual(h.MAX_TREE_DEPTH, 64)
+        self.assertEqual(h.MAX_NODES, 5000)
+        self.assertEqual(h.MAX_ATTRIBUTES, 32)
+        self.assertIn("xfce4-screensaver", h.LOCKER_CLASSES)
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -334,6 +367,8 @@ class FakeDisplay:
 
 def fake_server(active=None, focus=0, windows=()):
     server = h.DeskServer.__new__(h.DeskServer)
+    server.own_windows = set()
+    server.hidden = {}
     server.root = FakeRoot(active)
     server.atom = lambda _name: 0
     server.d = FakeDisplay({w.id: w for w in windows}, focus)
