@@ -17,6 +17,14 @@
  * answering; every other op echoes its request back. `screenshot` returns
  * a PNG signature, unmasked in no-atspi mode. `active_app` answers the JSON
  * in FAKE_ACTIVE_APP (default: Mousepad, instance mousepad).
+ *
+ * Desk contract v3 (P2-05x): a request whose target is the ref `missing`
+ * answers TARGET_NOT_FOUND with `detail.matches = 0`. `session` reports
+ * FAKE_LOCKED ("1": locked). `list_windows` answers the JSON array in
+ * FAKE_WINDOWS (default: one Mousepad window), `tree` up to `maxNodes` of
+ * three nodes, `get` "OK" (or FAKE_GET_VALUE as JSON), `highlight` one
+ * match, `window_state` one window in the asked state, `close_app` closed 1,
+ * and `locked` answers DESK_UNAVAILABLE.
  */
 const mode = process.env.FAKE_MODE ?? "ready";
 
@@ -57,6 +65,58 @@ const PNG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString("base64");
 let clipboard = "";
 let buffer = "";
 
+const BOUNDS = { x: 10, y: 20, w: 300, h: 200 };
+const DEFAULT_WINDOWS = [
+  {
+    ref: "w4194305",
+    app: "Mousepad",
+    instance: "mousepad",
+    title: "Untitled 1 - Mousepad",
+    pid: process.pid,
+    bounds: BOUNDS,
+    state: "normal",
+    focused: true,
+  },
+];
+const TREE = [
+  {
+    ref: "e1",
+    role: "frame",
+    name: "Untitled 1",
+    enabled: true,
+    visible: true,
+    bounds: BOUNDS,
+    depth: 0,
+  },
+  {
+    ref: "e2",
+    role: "text",
+    value: "hello",
+    enabled: true,
+    visible: true,
+    bounds: BOUNDS,
+    depth: 1,
+    parentRef: "e1",
+  },
+  {
+    ref: "e3",
+    role: "push button",
+    name: "OK",
+    enabled: true,
+    visible: true,
+    bounds: BOUNDS,
+    depth: 1,
+    parentRef: "e1",
+  },
+];
+
+const targetRef = (req: Record<string, unknown>): unknown => {
+  const target = req["target"];
+  return typeof target === "object" && target !== null
+    ? (target as Record<string, unknown>)["ref"]
+    : undefined;
+};
+
 process.stdin.on("data", (chunk: Buffer) => {
   buffer += chunk.toString("utf8");
   let newline = buffer.indexOf("\n");
@@ -68,7 +128,96 @@ process.stdin.on("data", (chunk: Buffer) => {
       id: number;
       op: string;
     };
+    if (targetRef(req) === "missing") {
+      write({
+        id: req.id,
+        ok: false,
+        code: "TARGET_NOT_FOUND",
+        message: "ref missing is unknown; take a snapshot first",
+        detail: { matches: 0 },
+      });
+      continue;
+    }
     switch (req.op) {
+      case "session":
+        write({
+          id: req.id,
+          ok: true,
+          display: ":99",
+          width: 1280,
+          height: 800,
+          scale: 1.5,
+          locked: process.env.FAKE_LOCKED === "1",
+          atspi: mode !== "no-atspi",
+        });
+        break;
+      case "locked":
+        write({
+          id: req.id,
+          ok: false,
+          code: "DESK_UNAVAILABLE",
+          message: "the screen is locked (xscreensaver)",
+          detail: { reason: "locked", big: "x".repeat(100) },
+        });
+        break;
+      case "list_windows":
+        write({
+          id: req.id,
+          ok: true,
+          windows: JSON.parse(
+            process.env.FAKE_WINDOWS ?? JSON.stringify(DEFAULT_WINDOWS),
+          ) as unknown,
+          truncated: false,
+          echo: req,
+        });
+        break;
+      case "tree": {
+        const max =
+          typeof req["maxNodes"] === "number" ? req["maxNodes"] : 2000;
+        write({
+          id: req.id,
+          ok: true,
+          nodes: [...TREE, { ref: "bad" }].slice(0, max),
+          truncated: max < TREE.length,
+          window: DEFAULT_WINDOWS[0],
+          echo: req,
+        });
+        break;
+      }
+      case "get":
+        write({
+          id: req.id,
+          ok: true,
+          value: JSON.parse(process.env.FAKE_GET_VALUE ?? '"OK"') as unknown,
+        });
+        break;
+      case "highlight":
+        write({
+          id: req.id,
+          ok: true,
+          matches: [
+            {
+              ref: String(targetRef(req) ?? "w4194305"),
+              role: "push button",
+              name: "OK",
+              enabled: true,
+              visible: true,
+              bounds: BOUNDS,
+            },
+            { ref: 7 },
+          ],
+        });
+        break;
+      case "window_state":
+        write({
+          id: req.id,
+          ok: true,
+          windows: [{ ...DEFAULT_WINDOWS[0], state: req["state"] }],
+        });
+        break;
+      case "close_app":
+        write({ id: req.id, ok: true, closed: 1, echo: req });
+        break;
       case "hang":
         break;
       case "die":

@@ -36,18 +36,58 @@
  *   not covered by another app, and a screenshot blacks out every other
  *   window and the desktop. Without a scope (a cloud desk) nothing changes.
  *
+ * Desk contract v3 (P2-05x; fluidgrids-specs
+ * `product/specs/rpa/contracts/desk-contract-v3.md`):
+ *
+ * - `capabilities()` reports the actions below, the `ref`, `point` and
+ *   `window` target kinds and no selector platform, so the SDK guard refuses
+ *   selector, image and text targets with `UNSUPPORTED_ON_DESK` before this
+ *   backend is called.
+ * - `list_windows`, `close_app` (`_NET_CLOSE_WINDOW`, never a forced kill)
+ *   and `window_state` work on the EWMH client list; `get` reads an
+ *   element's or a window's name, text, value, state, bounds or attributes,
+ *   never a secret field's value; `highlight` outlines a target on the screen
+ *   and never acts; `snapshot` with options answers the `desk-tree-v1`
+ *   format. A window is also a ref, `w<window id>`.
+ * - `open_app` starts only a registered desktop entry (`apps.ts`), never a
+ *   path or a command line, and with an app scope only an approved app.
+ * - `sessions()` reports the one X session: display, size, scale and whether
+ *   the screen is locked. While it is locked the v3 actions are refused with
+ *   `DESK_UNAVAILABLE`; the version 2 actions keep their behaviour.
+ *
  * There is one screen, so every desk id served by one backend shares it.
  */
+import { readFile } from "node:fs/promises";
+
 import type {
   DeskAction,
   DeskActionType,
   DeskBackend,
   DeskBackendResult,
+  DeskBounds,
   DeskErrorCode,
   ConfinedPaths,
+  DeskGetValue,
+  DeskMatch,
+  DeskProviderCapabilities,
+  DeskSession,
   DeskTarget,
+  DeskTargetKind,
+  DeskTreeNode,
+  DeskTreeSnapshot,
+  DeskWindow,
+  DeskWindowState,
 } from "@vibecontrols/plugin-sdk/desk";
 
+import {
+  AppRefusal,
+  applicationDirs,
+  buildArgv,
+  type DesktopEntry,
+  entryNames,
+  findApp,
+  launch,
+} from "./apps.js";
 import { deskEnv } from "./display.js";
 import { readConfinedFile, runShell, writeConfinedFile } from "./files.js";
 import {
@@ -71,7 +111,21 @@ export const X11_ACTIONS = [
   "shell",
   "read_file",
   "write_file",
+  // Desk contract v3 (P2-05x), in DESK_ACTION_TYPES order.
+  "get",
+  "list_windows",
+  "open_app",
+  "close_app",
+  "window_state",
+  "highlight",
 ] as const satisfies readonly DeskActionType[];
+
+/** The target kinds this desk resolves. Selector, image and text are not among them. */
+export const X11_TARGET_KINDS = [
+  "ref",
+  "point",
+  "window",
+] as const satisfies readonly DeskTargetKind[];
 
 /** Mirrors the limits in helper/desk_x11_helper.py. */
 export const X11_LIMITS = {
@@ -81,6 +135,14 @@ export const X11_LIMITS = {
   maxClipboardBytes: 64 * 1024,
   /** Pixels per wheel step for `scroll`. */
   scrollStepPixels: 100,
+  /** `list_windows` (contract v3 section 5). */
+  maxWindows: 200,
+  /** `highlight` duration, ms. */
+  maxHighlightMs: 3_000,
+  /** How often `open_app` looks for the app's window. */
+  openPollMs: 200,
+  /** How long `open_app` waits for a window when `waitForTitle` is absent. */
+  openWaitMs: 10_000,
 } as const;
 
 /**
@@ -108,11 +170,17 @@ export interface X11DeskOptions {
   start?: HelperStarter;
   startTimeoutMs?: number;
   abortGraceMs?: number;
+  /** XDG application folders for `open_app` (default: the XDG ones). Tests only. */
+  applicationDirs?: readonly string[];
 }
 
-const fail = (code: DeskErrorCode, message: string): DeskBackendResult => ({
+const fail = (
+  code: DeskErrorCode,
+  message: string,
+  detail?: Record<string, unknown>,
+): DeskBackendResult => ({
   ok: false,
-  error: { code, message },
+  error: { code, message, ...(detail ? { detail } : {}) },
 });
 
 /** Most approved apps a scope may hold (the meta accepts 64). */
@@ -146,6 +214,11 @@ export function readAppScope(context: object): HelperScope | undefined | null {
   return { apps: names };
 }
 
+/**
+ * The helper's form of a target. Selector, image and text targets never get
+ * here (the guard refuses them from `capabilities()`); if one does, the
+ * helper answers UNSUPPORTED_ON_DESK.
+ */
 function targetArg(target: DeskTarget): Record<string, unknown> {
   switch (target.by) {
     case "ref":
@@ -156,8 +229,136 @@ function targetArg(target: DeskTarget): Record<string, unknown> {
       return target.title === undefined
         ? { by: "window", app: target.app }
         : { by: "window", app: target.app, title: target.title };
+    default:
+      return { by: target.by };
   }
 }
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const isInt = (value: unknown): value is number =>
+  typeof value === "number" && Number.isInteger(value);
+
+/** `{x, y, w, h}` from the helper, or null when it is not one. */
+export function readBounds(value: unknown): DeskBounds | null {
+  if (!isRecord(value)) return null;
+  const { x, y, w, h } = value;
+  return isInt(x) && isInt(y) && isInt(w) && isInt(h) ? { x, y, w, h } : null;
+}
+
+const WINDOW_STATES: readonly DeskWindowState[] = [
+  "normal",
+  "minimized",
+  "maximized",
+];
+
+/** One window from the helper as a DeskWindow, or null when malformed. */
+export function readWindow(value: unknown): DeskWindow | null {
+  if (!isRecord(value)) return null;
+  const bounds = readBounds(value["bounds"]);
+  const { app, title, state, focused, pid } = value;
+  if (
+    typeof app !== "string" ||
+    typeof title !== "string" ||
+    bounds === null ||
+    typeof state !== "string" ||
+    !WINDOW_STATES.some((s) => s === state)
+  ) {
+    return null;
+  }
+  return {
+    app,
+    title,
+    bounds,
+    // Checked against WINDOW_STATES just above.
+    state: state as DeskWindowState,
+    focused: focused === true,
+    ...(isInt(pid) && pid > 0 ? { pid } : {}),
+  };
+}
+
+/** One element (or window) match from the helper, or null when malformed. */
+export function readMatch(value: unknown): DeskMatch | null {
+  if (!isRecord(value)) return null;
+  const bounds = readBounds(value["bounds"]);
+  const { ref, role, name, className, value: text, enabled, visible } = value;
+  if (typeof ref !== "string" || typeof role !== "string" || bounds === null)
+    return null;
+  return {
+    ref,
+    role,
+    ...(typeof name === "string" ? { name } : {}),
+    ...(typeof className === "string" ? { className } : {}),
+    ...(typeof text === "string" ? { value: text } : {}),
+    enabled: enabled === true,
+    visible: visible === true,
+    bounds,
+  };
+}
+
+/** A `get` value from the helper, or undefined when it is not a DeskGetValue. */
+export function readGetValue(value: unknown): DeskGetValue | undefined {
+  if (value === null || typeof value === "string" || typeof value === "boolean")
+    return value;
+  if (typeof value === "number")
+    return Number.isFinite(value) ? value : undefined;
+  const bounds = readBounds(value);
+  if (bounds) return bounds;
+  if (!isRecord(value)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  return out;
+}
+
+/** The process name of `pid` (`/proc/<pid>/comm`), or undefined. */
+export async function processName(pid: number): Promise<string | undefined> {
+  try {
+    const name = (await readFile(`/proc/${pid}/comm`, "utf8")).trim();
+    return name ? name.slice(0, 64) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Is `entry` one of the approved apps of a scope? By id, last id part or StartupWMClass. */
+function entryInScope(entry: DesktopEntry, scope: HelperScope): boolean {
+  return entryNames(entry).some((name) => scope.apps.includes(name));
+}
+
+/** Does a window belong to the app `entry` started (by pid or by WM_CLASS)? */
+function windowOfEntry(
+  window: DeskWindow & { instance?: string },
+  entry: DesktopEntry,
+  pid: number | undefined,
+): boolean {
+  if (pid !== undefined && window.pid === pid) return true;
+  const names = entryNames(entry);
+  const program = entry.exec[0]?.split("/").pop()?.toLowerCase();
+  const own = [
+    window.app.toLowerCase(),
+    ...(window.instance ? [window.instance.toLowerCase()] : []),
+  ];
+  return own.some((n) => names.includes(n) || n === program);
+}
+
+/** Wait `ms`, or less when `signal` aborts. */
+const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
+  new Promise<void>((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const done = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
 
 /**
  * The start of the `screenshot` warning when secret fields could not all be
@@ -177,6 +378,8 @@ function unmaskedWarning(reason: string): string {
 export class X11DeskBackend implements DeskBackend {
   readonly kind = "x11";
   readonly actions: readonly DeskActionType[] = X11_ACTIONS;
+  /** XDG application folders `open_app` looks in. Tests replace them. */
+  readonly applicationDirs: readonly string[];
   /** Honours the desk meta's `context.appScope` (BOFF-18156). */
   readonly enforcesAppScope = true;
 
@@ -187,6 +390,55 @@ export class X11DeskBackend implements DeskBackend {
 
   constructor(private readonly options: X11DeskOptions) {
     this.env = deskEnv(options.display, options.env ?? process.env);
+    const sourceEnv = options.env ?? process.env;
+    this.applicationDirs =
+      options.applicationDirs ??
+      applicationDirs({
+        HOME: this.env["HOME"],
+        XDG_DATA_HOME: sourceEnv["XDG_DATA_HOME"],
+        XDG_DATA_DIRS: sourceEnv["XDG_DATA_DIRS"],
+      });
+  }
+
+  /** Desk contract v3: what this provider resolves (section 6). */
+  capabilities(): DeskProviderCapabilities {
+    return {
+      actions: [...X11_ACTIONS],
+      targetKinds: [...X11_TARGET_KINDS],
+      selectorPlatforms: [],
+    };
+  }
+
+  /**
+   * Desk contract v3 section 9: the one X session this backend drives. The
+   * desk meta adds `busy`. Throws when the helper cannot answer.
+   */
+  async sessions(signal?: AbortSignal): Promise<DeskSession[]> {
+    const reply = await (
+      await this.ensureHelper()
+    ).request("session", {}, signal);
+    const num = (v: unknown, fallback: number) =>
+      typeof v === "number" && Number.isFinite(v) && v > 0 ? v : fallback;
+    const user = this.env["USER"] ?? this.env["LOGNAME"];
+    return [
+      {
+        sessionKey: "default",
+        kind: "x11",
+        ...(user ? { user } : {}),
+        display:
+          typeof reply["display"] === "string" && reply["display"]
+            ? reply["display"]
+            : this.options.display,
+        interactive: true,
+        locked: reply["locked"] === true,
+        width: num(reply["width"], 0),
+        height: num(reply["height"], 0),
+        scale: num(reply["scale"], 1),
+        busy: null,
+        // Without AT-SPI there are no refs, snapshots or secret masking.
+        missingPermissions: reply["atspi"] === false ? ["accessibility"] : [],
+      },
+    ];
   }
 
   /** The helper command line. */
@@ -237,11 +489,17 @@ export class X11DeskBackend implements DeskBackend {
               "the app scope is malformed, so the app allow list cannot be held",
             );
           }
+          if (action.type === "open_app") {
+            return await this.openApp(action, context.signal, scope);
+          }
           return await this.screenAction(action, context.signal, scope);
         }
       }
     } catch (err) {
-      if (err instanceof HelperError) return fail(err.code, err.message);
+      if (err instanceof HelperError)
+        return fail(err.code, err.message, err.detail);
+      if (err instanceof AppRefusal)
+        return fail(err.code, err.message, err.detail);
       if (err instanceof X11UnavailableError)
         return fail("DESK_OFFLINE", err.message);
       return fail(
@@ -345,7 +603,10 @@ export class X11DeskBackend implements DeskBackend {
   }
 
   private async screenAction(
-    action: Exclude<DeskAction, { type: "read_file" | "write_file" | "shell" }>,
+    action: Exclude<
+      DeskAction,
+      { type: "read_file" | "write_file" | "shell" | "open_app" }
+    >,
     signal: AbortSignal,
     scope: HelperScope | undefined,
   ): Promise<DeskBackendResult> {
@@ -371,6 +632,28 @@ export class X11DeskBackend implements DeskBackend {
       }
 
       case "snapshot": {
+        const options = {
+          // "within": the helper's "scope" is the app scope (BOFF-18156).
+          ...(action.scope !== undefined
+            ? {
+                within:
+                  "target" in action.scope
+                    ? { target: targetArg(action.scope.target) }
+                    : action.scope,
+              }
+            : {}),
+          ...(action.depth !== undefined ? { depth: action.depth } : {}),
+          ...(action.attributes !== undefined
+            ? { attributes: action.attributes }
+            : {}),
+          ...(action.maxNodes !== undefined
+            ? { maxNodes: action.maxNodes }
+            : {}),
+        };
+        if (Object.keys(options).length > 0) {
+          return this.treeSnapshot(await call("tree", options));
+        }
+        // No option: the version 2 result, unchanged.
         const reply = await call("snapshot");
         return {
           ok: true,
@@ -423,8 +706,187 @@ export class X11DeskBackend implements DeskBackend {
         };
       }
 
+      case "list_windows": {
+        const reply = await call(
+          "list_windows",
+          action.app !== undefined ? { app: action.app } : {},
+        );
+        return { ok: true, windows: await this.windows(reply["windows"]) };
+      }
+
+      case "close_app": {
+        await call("close_app", {
+          app: action.app,
+          ...(action.title !== undefined ? { title: action.title } : {}),
+        });
+        return { ok: true };
+      }
+
+      case "window_state": {
+        const reply = await call("window_state", {
+          app: action.app,
+          state: action.state,
+          ...(action.title !== undefined ? { title: action.title } : {}),
+        });
+        return { ok: true, windows: await this.windows(reply["windows"]) };
+      }
+
+      case "get": {
+        const reply = await call("get", {
+          target: targetArg(action.target),
+          what: action.what,
+          ...(action.attributes !== undefined
+            ? { attributes: action.attributes }
+            : {}),
+        });
+        const value = readGetValue(reply["value"]);
+        if (value === undefined)
+          return fail("DESK_OFFLINE", "the desk answered an unreadable value");
+        return { ok: true, value };
+      }
+
+      case "highlight": {
+        const durationMs = action.durationMs ?? 1_000;
+        if (
+          !Number.isInteger(durationMs) ||
+          durationMs < 1 ||
+          durationMs > X11_LIMITS.maxHighlightMs
+        ) {
+          return fail(
+            "TARGET_NOT_FOUND",
+            `durationMs must be 1 to ${X11_LIMITS.maxHighlightMs}`,
+          );
+        }
+        const reply = await call("highlight", {
+          target: targetArg(action.target),
+          durationMs,
+        });
+        const matches = Array.isArray(reply["matches"])
+          ? reply["matches"]
+              .map(readMatch)
+              .filter((m): m is DeskMatch => m !== null)
+          : [];
+        return { ok: true, matches };
+      }
+
       default:
         return fail("DESK_OFFLINE", `an X11 desk cannot ${action.type}`);
+    }
+  }
+
+  /** The helper's windows as DeskWindows, with each process name. */
+  private async windows(value: unknown): Promise<DeskWindow[]> {
+    if (!Array.isArray(value)) return [];
+    const out: DeskWindow[] = [];
+    for (const item of value.slice(0, X11_LIMITS.maxWindows)) {
+      const window = readWindow(item);
+      if (window === null) continue;
+      const name =
+        window.pid !== undefined ? await processName(window.pid) : undefined;
+      out.push(name ? { ...window, processName: name } : window);
+    }
+    return out;
+  }
+
+  private async treeSnapshot(
+    reply: Record<string, unknown>,
+  ): Promise<DeskBackendResult> {
+    const nodes: DeskTreeNode[] = [];
+    if (Array.isArray(reply["nodes"])) {
+      for (const item of reply["nodes"]) {
+        const match = readMatch(item);
+        if (match === null || !isRecord(item) || !isInt(item["depth"]))
+          continue;
+        const parentRef = item["parentRef"];
+        nodes.push({
+          ...match,
+          depth: item["depth"],
+          ...(typeof parentRef === "string" ? { parentRef } : {}),
+        });
+      }
+    }
+    const [window] =
+      reply["window"] !== undefined
+        ? await this.windows([reply["window"]])
+        : [];
+    const snapshot: DeskTreeSnapshot = {
+      format: "desk-tree-v1",
+      nodes,
+      truncated: reply["truncated"] === true,
+      ...(window ? { window } : {}),
+    };
+    return { ok: true, snapshot };
+  }
+
+  /**
+   * `open_app`: a registered desktop entry only, started without a shell,
+   * then the app's windows once one shows (or `waitForTitle` does).
+   */
+  private async openApp(
+    action: Extract<DeskAction, { type: "open_app" }>,
+    signal: AbortSignal,
+    scope: HelperScope | undefined,
+  ): Promise<DeskBackendResult> {
+    const helper = await this.ensureHelper();
+    // Refused on a locked screen, like every v3 action (section 9).
+    const session = await helper.request("session", {}, signal);
+    if (session["locked"] === true) {
+      return fail("DESK_UNAVAILABLE", "the screen is locked", {
+        reason: "locked",
+      });
+    }
+    const entry = await findApp(
+      action.app,
+      this.applicationDirs,
+      this.env["PATH"] ?? "",
+    );
+    if (scope && !entryInScope(entry, scope)) {
+      return fail(
+        "LOCAL_CONSENT_OFF",
+        `app '${entry.id}' is not on the allow list`,
+      );
+    }
+    const argv = buildArgv(entry, action.args ?? []);
+    if (signal.aborted) return fail("TIMEOUT", "the action was aborted");
+    const pid = await launch({
+      argv,
+      env: this.env,
+      ...(entry.cwd ? { cwd: entry.cwd } : {}),
+    });
+    const wanted = action.waitForTitle?.toLowerCase();
+    const deadline =
+      wanted === undefined
+        ? Date.now() + X11_LIMITS.openWaitMs
+        : Number.POSITIVE_INFINITY;
+    for (;;) {
+      const reply = await helper.request(
+        "list_windows",
+        scope ? { scope } : {},
+        signal,
+      );
+      const all = Array.isArray(reply["windows"]) ? reply["windows"] : [];
+      const mine = all.filter((item) => {
+        const w = readWindow(item);
+        if (w === null) return false;
+        const instance =
+          isRecord(item) && typeof item["instance"] === "string"
+            ? item["instance"]
+            : undefined;
+        return windowOfEntry(instance ? { ...w, instance } : w, entry, pid);
+      });
+      const shown =
+        wanted === undefined
+          ? mine.length > 0
+          : mine.some((item) => {
+              const w = readWindow(item);
+              return w !== null && w.title.toLowerCase().includes(wanted);
+            });
+      if (shown || Date.now() >= deadline) {
+        return { ok: true, windows: await this.windows(mine) };
+      }
+      await sleep(X11_LIMITS.openPollMs, signal);
+      if (signal.aborted)
+        return fail("TIMEOUT", `${entry.id} showed no matching window in time`);
     }
   }
 }

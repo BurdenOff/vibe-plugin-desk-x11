@@ -21,24 +21,60 @@ import { fileURLToPath } from "node:url";
 /**
  * Error codes the helper may answer with. Anything else reads as
  * DESK_OFFLINE. LOCAL_CONSENT_OFF is an app-scope refusal (BOFF-18156).
+ * DESK_UNAVAILABLE (a locked screen) and UNSUPPORTED_ON_DESK come only from
+ * the desk contract v3 operations (P2-05x), so a version 2 caller of the
+ * version 2 operations never sees them.
  */
 export type HelperErrorCode =
-  "TARGET_NOT_FOUND" | "LOCAL_CONSENT_OFF" | "DESK_OFFLINE";
+  | "TARGET_NOT_FOUND"
+  | "LOCAL_CONSENT_OFF"
+  | "DESK_OFFLINE"
+  | "DESK_UNAVAILABLE"
+  | "UNSUPPORTED_ON_DESK";
 
 const HELPER_ERROR_CODES: ReadonlySet<string> = new Set<HelperErrorCode>([
   "TARGET_NOT_FOUND",
   "LOCAL_CONSENT_OFF",
+  "DESK_UNAVAILABLE",
+  "UNSUPPORTED_ON_DESK",
 ]);
+
+/** Longest `detail` the backend passes on (keys and values are the helper's). */
+const MAX_DETAIL_KEYS = 8;
 
 /** A failed request, with the code the desk result should carry. */
 export class HelperError extends Error {
   constructor(
     readonly code: HelperErrorCode,
     message: string,
+    /** Contract v3 `error.detail`, e.g. `{ matches: 0 }`. */
+    readonly detail?: Record<string, unknown>,
   ) {
     super(message);
     this.name = "HelperError";
   }
+}
+
+/**
+ * The helper's `detail`: only numbers, booleans and short strings, at most
+ * {@link MAX_DETAIL_KEYS} keys, so a reply cannot smuggle a large value
+ * into a result.
+ */
+export function readDetail(
+  value: unknown,
+): Record<string, unknown> | undefined {
+  if (!isRecord(value)) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value).slice(0, MAX_DETAIL_KEYS)) {
+    if (
+      typeof item === "number" ||
+      typeof item === "boolean" ||
+      (typeof item === "string" && item.length <= 64)
+    ) {
+      out[key] = item;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 /** The helper could not start: no display, no python3-xlib, no XTEST. */
@@ -287,7 +323,7 @@ export class X11Helper {
       typeof parsed["message"] === "string"
         ? parsed["message"]
         : "the X11 desk helper refused the request";
-    entry.reject(new HelperError(code, message));
+    entry.reject(new HelperError(code, message, readDetail(parsed["detail"])));
   }
 
   private failAll(message: string): void {
