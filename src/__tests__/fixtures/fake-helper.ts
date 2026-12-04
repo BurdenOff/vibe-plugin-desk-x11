@@ -11,7 +11,8 @@
  *   truncated        like ready, but screenshots report a truncated mask walk
  *   blank-unmasked   like ready, but screenshots report an empty unmasked reason
  *
- * Requests: `fail` answers TARGET_NOT_FOUND, `weird` answers an unknown
+ * Requests: `fail` answers TARGET_NOT_FOUND, `deny` LOCAL_CONSENT_OFF (an
+ * app-scope refusal), `weird` answers an unknown
  * code, `hang` never answers, `die` exits, `noise` sends junk lines before
  * answering; every other op echoes its request back. `screenshot` returns
  * a PNG signature, unmasked in no-atspi mode. `active_app` answers the JSON
@@ -85,6 +86,14 @@ process.stdin.on("data", (chunk: Buffer) => {
           ok: false,
           code: "TARGET_NOT_FOUND",
           message: "ref e9 is unknown",
+        });
+        break;
+      case "deny":
+        write({
+          id: req.id,
+          ok: false,
+          code: "LOCAL_CONSENT_OFF",
+          message: "app 'XTerm' is not on the allow list",
         });
         break;
       case "weird":

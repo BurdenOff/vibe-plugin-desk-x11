@@ -34,9 +34,9 @@
     "@vibecontrols/plugin-sdk": "2026.1125.1"
   },
   "devDependencies": {
-    "@burdenoff/toolchain": "2026.1130.2",
+    "@burdenoff/toolchain": "2026.1203.2",
     "@types/bun": "^1.4.4",
-    "@vibecontrols/vibe-plugin-desk": "2026.1127.2",
+    "@vibecontrols/vibe-plugin-desk": "2026.1204.1",
     "elysia": "1.4.32",
     "eslint": "^9.39.5",
     "knip": "^6.44.1",

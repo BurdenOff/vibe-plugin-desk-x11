@@ -54,6 +54,11 @@ describe("X11Helper", () => {
     expect(notFound).toBeInstanceOf(HelperError);
     expect((notFound as HelperError).code).toBe("TARGET_NOT_FOUND");
     expect((notFound as HelperError).message).toBe("ref e9 is unknown");
+    const denied = (await helper
+      .request("deny")
+      .catch((e: unknown) => e)) as HelperError;
+    expect(denied.code).toBe("LOCAL_CONSENT_OFF");
+    expect(denied.message).toBe("app 'XTerm' is not on the allow list");
     const weird = (await helper
       .request("weird")
       .catch((e: unknown) => e)) as HelperError;

@@ -14,7 +14,14 @@ Protocol: one JSON object per line.
               or {"fatal": "<reason>"} and exit code 2
   request  <- {"id": <int>, "op": "<name>", ...arguments}
   reply    -> {"id": <int>, "ok": true, ...}
-              {"id": <int>, "ok": false, "code": "TARGET_NOT_FOUND" | "DESK_OFFLINE", "message"}
+              {"id": <int>, "ok": false, "code": "TARGET_NOT_FOUND" | "LOCAL_CONSENT_OFF" | "DESK_OFFLINE", "message"}
+
+App scope (BOFF-18156): a request may carry "scope": {"apps": [...]}, the
+apps a Steward may touch on a person's own machine (lower-cased names). With
+a scope, input goes only to an approved app's window, the app in front is
+checked again before keystrokes, a snapshot holds only approved apps' visible
+elements, and a screenshot shows only approved apps' windows. A refusal is
+LOCAL_CONSENT_OFF with "app '<name>' is not on the allow list".
 
 Operations: info, screenshot, snapshot, click, type, key, scroll,
 focus_window, active_app, clipboard_get, clipboard_set. Nothing else is
@@ -37,7 +44,8 @@ import struct
 import sys
 import time
 import zlib
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from contextlib import contextmanager
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 try:
     from Xlib import X, XK, Xatom
@@ -76,6 +84,19 @@ REMAP_SETTLE_S = 0.03
 MAX_ANCESTORS = 8
 MAX_FRAME_DEPTH = 3
 MAX_FRAME_WINDOWS = 64
+# App scope (BOFF-18156).
+MAX_SCOPE_APPS = 64
+MAX_SCOPE_APP = 200
+# `type` checks the app in front again before every this many keystrokes.
+FRONT_CHECK_EVERY = 16
+# A window target is raised through the window manager, which takes a moment:
+# how long to wait for it to be on top at its centre before refusing.
+WINDOW_SETTLE_S = 0.5
+WINDOW_SETTLE_STEP_S = 0.05
+# Viewable top-level windows looked at to tell which app owns a point, and
+# root children walked to find them (unmapped ones included).
+MAX_TOPLEVELS = 512
+MAX_ROOT_CHILDREN = 8192
 
 SECRET_NAME = re.compile(
     r"pass(word|phrase|code)|secret|token|api.?key|otp|one.?time|"
@@ -99,6 +120,132 @@ def not_found(message: str) -> OpError:
 
 def offline(message: str) -> OpError:
     return OpError("DESK_OFFLINE", message)
+
+
+def refused(message: str) -> OpError:
+    return OpError("LOCAL_CONSENT_OFF", message)
+
+
+# ---------------------------------------------------------------------------
+# App scope (BOFF-18156): pure parts, unit tested
+# ---------------------------------------------------------------------------
+
+App = Optional[Dict[str, str]]
+
+
+def parse_scope(value: Any) -> frozenset:
+    """The approved app names of a request's "scope", lower-cased."""
+    if not isinstance(value, dict):
+        raise refused("the app scope is malformed")
+    apps = value.get("apps")
+    if not isinstance(apps, list) or len(apps) > MAX_SCOPE_APPS:
+        raise refused("the app scope is malformed")
+    names = set()
+    for app in apps:
+        if not isinstance(app, str) or len(app) > MAX_SCOPE_APP:
+            raise refused("the app scope is malformed")
+        name = app.strip().lower()
+        if name:
+            names.add(name)
+    return frozenset(names)
+
+
+def app_from_wm_class(wm_class: Any) -> App:
+    """{"name": class, "instance"?: instance} from a WM_CLASS pair, or None.
+
+    The same shape `active_app` reports and the desk meta matches."""
+    if not wm_class:
+        return None
+    instance, klass = (list(wm_class) + ["", ""])[:2]
+    name = clip(klass or instance, MAX_NAME)
+    if not name:
+        return None
+    app: Dict[str, str] = {"name": name}
+    if instance and instance != klass:
+        app["instance"] = clip(instance, MAX_NAME)
+    return app
+
+
+def describe_app(app: App) -> str:
+    """How the desk meta names an app: `Name (instance)`, or "none"."""
+    if app is None:
+        return "none"
+    instance = app.get("instance")
+    return f"{app['name']} ({instance})" if instance else app["name"]
+
+
+def scope_allows(apps: frozenset, app: App) -> bool:
+    """Is `app` approved? Matched by name or instance, as the meta does."""
+    if app is None:
+        return False
+    names = [app["name"]] + ([app["instance"]] if app.get("instance") else [])
+    return any(n.strip().lower() in apps for n in names)
+
+
+def not_on_allow_list(app: App) -> OpError:
+    return refused(f"app '{describe_app(app)}' is not on the allow list")
+
+
+# One top-level window as the scope sees it: its outer box on the root
+# window, the app that owns it (None when it has none), that app's
+# _NET_WM_PID (None when it sets none), and whether it draws (InputOutput)
+# or only takes input (InputOnly).
+Layer = Tuple[int, int, int, int, App, Optional[int], bool]
+
+
+def drawn(layers: List[Layer]) -> List[Layer]:
+    """The layers that draw pixels. InputOnly windows take pointer input
+    but show nothing, so they count for input checks only."""
+    return [layer for layer in layers if layer[6]]
+
+
+def layer_at(layers: List[Layer], x: int, y: int) -> Optional[Layer]:
+    """The top-most layer containing (x, y). `layers` is top first."""
+    for layer in layers:
+        lx, ly, lw, lh = layer[0], layer[1], layer[2], layer[3]
+        if lx <= x < lx + lw and ly <= y < ly + lh:
+            return layer
+    return None
+
+
+def compose_scoped(
+    rgb: bytes, width: int, height: int, layers: List[Layer], apps: frozenset
+) -> bytearray:
+    """A copy of the screen that shows only approved apps' windows.
+
+    `layers` is top first. Painting bottom to top, an approved window copies
+    its box from the screen and any other window blacks it out, so each
+    pixel ends up as the top window there decided. The desktop behind every
+    window stays black."""
+    out = bytearray(len(rgb))
+    for x, y, w, h, app, _pid, _draws in reversed(drawn(layers)):
+        x0, y0 = max(0, x), max(0, y)
+        x1, y1 = min(width, x + w), min(height, y + h)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        keep = scope_allows(apps, app)
+        span = bytes((x1 - x0) * 3)
+        for row in range(y0, y1):
+            start = (row * width + x0) * 3
+            end = start + (x1 - x0) * 3
+            out[start:end] = rgb[start:end] if keep else span
+    return out
+
+
+def element_in_scope(
+    layers: List[Layer], apps: frozenset, box: Tuple[int, int, int, int], pid: Optional[int]
+) -> bool:
+    """Does a snapshot element belong to an approved app and show on screen?
+
+    The window on top at the element's centre must be an approved app's, and
+    its _NET_WM_PID must be the process the accessibility tree says the
+    element belongs to. A covered element (another window on top there) or
+    one whose process cannot be matched is left out."""
+    if pid is None:
+        return False
+    x, y, w, h = box
+    layer = layer_at(drawn(layers), x + w // 2, y + h // 2)
+    return layer is not None and layer[5] == pid and scope_allows(apps, layer[4])
 
 
 # ---------------------------------------------------------------------------
@@ -386,11 +533,23 @@ def _is_secret(acc: Any, role: str, name: str) -> bool:
     return role in VALUE_ROLES and bool(SECRET_NAME.search(name))
 
 
+def _process_id(app: Any) -> Optional[int]:
+    """The process an AT-SPI application runs in, or None."""
+    try:
+        pid = app.get_process_id()
+    except Exception:  # noqa: BLE001 - a D-Bus failure means "unknown"
+        return None
+    return pid if isinstance(pid, int) and pid > 0 else None
+
+
 def walk_showing(
-    on_node: Callable[[Any, str, str, str, str], bool],
+    on_node: Callable[[Any, str, str, str, str, Optional[int]], bool],
     max_nodes: int = MAX_NODES,
 ) -> bool:
     """Visit showing accessibles depth first. `on_node` returns False to stop.
+
+    `on_node` gets the node, its role and name, its application's name, its
+    window's title and its application's process id (None when unknown).
 
     Returns True when the walk was cut short (node cap, or `on_node` stopped
     it), so callers know some accessibles were never seen."""
@@ -402,6 +561,7 @@ def walk_showing(
         if app is None:
             continue
         app_name = clip(app.get_name(), MAX_NAME)
+        pid = _process_id(app)
         for w in range(app.get_child_count()):
             window = app.get_child_at_index(w)
             if window is None:
@@ -424,7 +584,7 @@ def walk_showing(
                         continue
                     role = role_name(node)
                     name = clip(node.get_name(), MAX_NAME)
-                    if not on_node(node, role, name, app_name, title):
+                    if not on_node(node, role, name, app_name, title, pid):
                         return True
                     total = node.get_child_count()
                     if total > MAX_CHILDREN:
@@ -449,7 +609,7 @@ def secret_rects() -> Tuple[List[Tuple[int, int, int, int]], bool]:
     node cap and some fields may have been missed."""
     rects: List[Tuple[int, int, int, int]] = []
 
-    def visit(node: Any, role: str, name: str, _app: str, _title: str) -> bool:
+    def visit(node: Any, role: str, name: str, _app: str, _title: str, _pid: Optional[int]) -> bool:
         if _is_secret(node, role, name):
             box = _extents(node)
             if box:
@@ -476,6 +636,8 @@ class DeskServer:
             raise RuntimeError("the X server has no XTEST extension")
         self.atspi_error = load_atspi()
         self.refs: Dict[str, Any] = {}
+        # The app scope of the request being handled (BOFF-18156), else None.
+        self.scope: Optional[frozenset] = None
         self.atom = self.d.intern_atom
         # An unmapped window that owns the clipboard and receives selections.
         self.win = self.root.create_window(0, 0, 1, 1, 0, X.CopyFromParent)
@@ -664,9 +826,122 @@ class DeskServer:
             return self._ref_point(str(target["ref"]))
         if kind == "window":
             window = self._find_window(str(target["app"]), target.get("title"))
+            if self.scope is not None:
+                # Refused before the window is raised or focused.
+                app = app_from_wm_class(window.get_wm_class())
+                if not scope_allows(self.scope, app):
+                    raise not_on_allow_list(app)
             self._focus(window)
             return self._window_point(window)
         raise not_found("target.by must be ref, point or window")
+
+    # -- app scope (BOFF-18156) -------------------------------------------
+
+    def _client_of(self, toplevel: Any) -> Any:
+        """The client window a top-level window shows: itself when it has a
+        WM_CLASS (a client or an override-redirect popup), else the one
+        client inside a window manager frame, else None."""
+        if toplevel.get_wm_class():
+            return toplevel
+        return self._client_in_frame(toplevel)
+
+    def _pid_of(self, window: Any) -> Optional[int]:
+        prop = window.get_full_property(self.atom("_NET_WM_PID"), Xatom.CARDINAL)
+        if prop is None or not len(prop.value):
+            return None
+        pid = int(prop.value[0])
+        return pid if pid > 0 else None
+
+    def _layers(self) -> List[Layer]:
+        """Every viewable top-level window, top first, with the app that
+        owns it.
+
+        The root's children in stacking order are what the X server shows
+        and where it sends pointer input: window manager frames, clients
+        without a frame, override-redirect popups, and InputOnly windows,
+        which take pointer input but draw nothing. WM_CLASS and _NET_WM_PID
+        are set by the client itself (README, "App allow list")."""
+        children = self.root.query_tree().children
+        if len(children) > MAX_ROOT_CHILDREN:
+            raise refused(
+                f"more than {MAX_ROOT_CHILDREN} top-level windows; the app allow list cannot be checked"
+            )
+        layers: List[Layer] = []
+        for window in reversed(children):
+            try:
+                attrs = window.get_attributes()
+                if attrs.map_state != X.IsViewable:
+                    continue
+                if len(layers) >= MAX_TOPLEVELS:
+                    raise refused(
+                        f"more than {MAX_TOPLEVELS} windows on screen; the app allow list cannot be checked"
+                    )
+                geometry = window.get_geometry()
+                border = geometry.border_width
+                client = self._client_of(window)
+                app = app_from_wm_class(client.get_wm_class()) if client is not None else None
+                pid = self._pid_of(client) if client is not None else None
+            except xerror.XError:
+                continue  # it went away while we looked
+            layers.append(
+                (
+                    geometry.x,
+                    geometry.y,
+                    geometry.width + 2 * border,
+                    geometry.height + 2 * border,
+                    app,
+                    pid,
+                    attrs.win_class != X.InputOnly,
+                )
+            )
+        return layers
+
+    @contextmanager
+    def _grabbed(self) -> Iterator[None]:
+        """Hold the X server, so no other client can map, move or restack a
+        window between a scope check and the input or image that follows."""
+        if self.scope is None:
+            yield
+            return
+        self.d.grab_server()
+        try:
+            yield
+        finally:
+            self.d.ungrab_server()
+            self.d.sync()
+
+    def _require_at(self, x: int, y: int, settle: bool = False) -> None:
+        """With a scope, refuse unless an approved app's window is on top at
+        (x, y): that window gets the click, the keys after it or the wheel.
+        `settle` waits a moment for a window the window manager is raising;
+        never settle while the server is grabbed, or the window manager
+        cannot raise anything."""
+        if self.scope is None:
+            return
+        deadline = time.monotonic() + (WINDOW_SETTLE_S if settle else 0.0)
+        while True:
+            layer = layer_at(self._layers(), x, y)
+            app = layer[4] if layer is not None else None
+            if scope_allows(self.scope, app):
+                return
+            if time.monotonic() >= deadline:
+                raise not_on_allow_list(app)
+            time.sleep(WINDOW_SETTLE_STEP_S)
+
+    def _check_front(self, first: App) -> App:
+        """With a scope, the app in front must be approved and, after the
+        first check of an action, still the same app. Returns it."""
+        if self.scope is None:
+            return None
+        app = self._front_app()
+        if not scope_allows(self.scope, app):
+            raise not_on_allow_list(app)
+        if first is not None and app != first:
+            raise refused(
+                f"the app in front changed from '{describe_app(first)}' to "
+                f"'{describe_app(app)}'; the action stopped"
+            )
+        return app
 
     # -- pointer ----------------------------------------------------------
 
@@ -700,10 +975,21 @@ class DeskServer:
         )
         if formats.get(depth) != 32 or visual is None or visual.red_mask != 0xFF0000:
             raise offline("only 24/32-bit TrueColor X screens are supported")
-        image = self.root.get_image(0, 0, self.width, self.height, X.ZPixmap, 0xFFFFFFFF)
+        # With a scope, the window layout and the pixels are read under one
+        # server grab, so the black-out matches the image exactly.
+        layers: List[Layer] = []
+        with self._grabbed():
+            if self.scope is not None:
+                layers = self._layers()
+            image = self.root.get_image(0, 0, self.width, self.height, X.ZPixmap, 0xFFFFFFFF)
         lsb_first = self.d.display.info.image_byte_order == X.LSBFirst
         rgb = pixels_to_rgb(image.data, self.width, self.height, lsb_first)
         reply: Dict[str, Any] = {"width": self.width, "height": self.height}
+        if self.scope is not None:
+            # Only approved apps' windows: everything else, the desktop
+            # included, is black (BOFF-18156).
+            rgb = compose_scoped(rgb, self.width, self.height, layers, self.scope)
+            reply["scoped"] = True
         if Atspi is not None:
             try:
                 rects, truncated = secret_rects()
@@ -727,17 +1013,27 @@ class DeskServer:
         windows: List[Dict[str, str]] = []
         texts: List[str] = []
         text_size = 0
+        scope = self.scope
+        # With a scope, only what an approved app shows on top (BOFF-18156).
+        layers = self._layers() if scope is not None else []
 
-        def visit(node: Any, role: str, name: str, app: str, title: str) -> bool:
+        def in_scope(box: Optional[Tuple[int, int, int, int]], pid: Optional[int]) -> bool:
+            return scope is None or (box is not None and element_in_scope(layers, scope, box, pid))
+
+        def visit(node: Any, role: str, name: str, app: str, title: str, pid: Optional[int]) -> bool:
             nonlocal text_size
-            if role in WINDOW_ROLES and not any(w["title"] == title and w["app"] == app for w in windows):
+            if (
+                role in WINDOW_ROLES
+                and not any(w["title"] == title and w["app"] == app for w in windows)
+                and (scope is None or in_scope(_extents(node), pid))
+            ):
                 windows.append({"app": app, "title": title})
             interactive = role in INTERACTIVE_ROLES
             readable = role in READABLE_ROLES and bool(name)
             if not interactive and not readable:
                 return True
             box = _extents(node)
-            if box is None:
+            if box is None or not in_scope(box, pid):
                 return True
             if len(elements) >= MAX_ELEMENTS:
                 return False
@@ -784,28 +1080,64 @@ class DeskServer:
             "text": "\n".join(texts)[:MAX_TEXT],
         }
 
+    def _scoped_point(self, target: Dict[str, Any]) -> Tuple[int, int]:
+        """The target's point, once an approved app is on top there (after a
+        window target was raised). The caller checks again under the grab."""
+        x, y = self._target_point(target)
+        self._require_at(x, y, settle=target.get("by") == "window")
+        return x, y
+
+    def _layer_app(self, x: int, y: int) -> App:
+        layer = layer_at(self._layers(), x, y)
+        return layer[4] if layer is not None else None
+
     def op_click(self, req: Dict[str, Any]) -> Dict[str, Any]:
-        x, y = self._target_point(req["target"])
+        x, y = self._scoped_point(req["target"])
         button = 3 if req.get("button") == "right" else 1
         count = 2 if req.get("count") == 2 else 1
-        self._move(x, y)
-        self._button(button, count)
+        with self._grabbed():
+            self._require_at(x, y)
+            self._move(x, y)
+            self._button(button, count)
         return {"x": x, "y": y}
+
+    def _front_after_click(self, clicked: App) -> App:
+        """The app in front once a click had time to move the focus to the
+        clicked app (a window manager does that asynchronously), checked
+        against the scope. Typing then holds to that app."""
+        if self.scope is None:
+            return None
+        deadline = time.monotonic() + WINDOW_SETTLE_S
+        while self._front_app() != clicked and time.monotonic() < deadline:
+            time.sleep(WINDOW_SETTLE_STEP_S)
+        return self._check_front(None)
 
     def op_type(self, req: Dict[str, Any]) -> Dict[str, Any]:
         text = str(req["text"])
         keysyms = [char_keysym(c) for c in text]
         if req.get("target"):
-            x, y = self._target_point(req["target"])
-            self._move(x, y)
-            self._button(1)
+            x, y = self._scoped_point(req["target"])
+            with self._grabbed():
+                self._require_at(x, y)
+                clicked = self._layer_app(x, y) if self.scope is not None else None
+                self._move(x, y)
+                self._button(1)
+            # The click may move the focus: the keys go to the app in front
+            # then, which must be approved and must not change while typing.
+            front = self._front_after_click(clicked)
+        else:
+            front = self._check_front(None)
+        typed = 0
         for segment in self._segments(keysyms):
             remapped = self._remap(list(dict.fromkeys(k for k in segment if k not in self.keymap)))
             try:
                 for keysym in segment:
+                    if typed and typed % FRONT_CHECK_EVERY == 0:
+                        self._check_front(front)
                     code, index = self._code_of(keysym, remapped)
                     self._tap(code, index, shift_held=False)
                     self.d.sync()
+                    typed += 1
             finally:
                 self._unmap(remapped)
         return {"typed": len(text)}
@@ -826,7 +1158,9 @@ class DeskServer:
                 if m not in self.keymap:
                     raise not_found("a modifier key in the combination is not on this keyboard")
             plans.append((modifiers, main))
+        front: App = None
         for modifiers, main in plans:
+            front = self._check_front(front)
             codes = [self.keymap[m][0] for m in modifiers]
             shift_held = any(m in shift_syms for m in modifiers)
             remapped = self._remap([main] if main not in self.keymap else [])
@@ -843,9 +1177,7 @@ class DeskServer:
         return {"pressed": len(plans)}
 
     def op_scroll(self, req: Dict[str, Any]) -> Dict[str, Any]:
-        if req.get("target"):
-            x, y = self._target_point(req["target"])
-            self._move(x, y)
+        point = self._scoped_point(req["target"]) if req.get("target") else None
         dx, dy = int(req.get("dx", 0)), int(req.get("dy", 0))
 
         def steps(delta: int) -> int:
@@ -853,14 +1185,26 @@ class DeskServer:
                 return 0
             return min(MAX_SCROLL_STEPS, max(1, round(abs(delta) / SCROLL_STEP_PIXELS)))
 
-        if dy:
-            self._button(5 if dy > 0 else 4, steps(dy))
-        if dx:
-            self._button(7 if dx > 0 else 6, steps(dx))
+        with self._grabbed():
+            if point is not None:
+                self._require_at(*point)
+                self._move(*point)
+            elif self.scope is not None:
+                # The wheel goes to the window under the pointer, wherever it is.
+                pointer = self.root.query_pointer()
+                self._require_at(pointer.root_x, pointer.root_y)
+            if dy:
+                self._button(5 if dy > 0 else 4, steps(dy))
+            if dx:
+                self._button(7 if dx > 0 else 6, steps(dx))
         return {"steps": steps(dx) + steps(dy)}
 
     def op_focus_window(self, req: Dict[str, Any]) -> Dict[str, Any]:
         window = self._find_window(str(req["app"]), req.get("title"))
+        if self.scope is not None:
+            app = app_from_wm_class(window.get_wm_class())
+            if not scope_allows(self.scope, app):
+                raise not_on_allow_list(app)
         self._focus(window)
         return {"title": clip(self._title(window), MAX_NAME)}
 
@@ -915,28 +1259,21 @@ class DeskServer:
         person approved; it does not tell apart two programs that claim the
         same WM_CLASS (README, "App allow list").
         """
+        return {"app": self._front_app()}
+
+    def _front_app(self) -> App:
+        """The app in front (see op_active_app), or None."""
         start = self._active_window()
         if start is None or start.id == self.root.id:
-            return {"app": None}
+            return None
         try:
             wm_class = self._wm_class_up(start)
             if wm_class is None:
                 client = self._client_in_frame(start)
                 wm_class = client.get_wm_class() if client is not None else None
         except xerror.XError:
-            return {"app": None}  # a window went away
-        if not wm_class:
-            return {"app": None}
-        instance, klass = (list(wm_class) + ["", ""])[:2]
-        name = clip(klass or instance, MAX_NAME)
-        if not name:
-            return {"app": None}
-        return {
-            "app": {
-                "name": name,
-                **({"instance": clip(instance, MAX_NAME)} if instance and instance != klass else {}),
-            }
-        }
+            return None  # a window went away
+        return app_from_wm_class(wm_class)
 
     def _wm_class_up(self, window: Any) -> Any:
         """WM_CLASS of `window` or its nearest ancestor that has one, else None."""
@@ -1064,10 +1401,13 @@ class DeskServer:
         op = self.OPS.get(str(req.get("op")))
         if op is None:
             raise offline(f"unknown operation {json.dumps(req.get('op'))[:40]}")
+        self.scope = parse_scope(req["scope"]) if "scope" in req else None
         try:
             return op(self, req)
         except (KeyError, TypeError, ValueError) as exc:
             raise not_found(f"malformed request: {str(exc)[:120]}") from None
+        finally:
+            self.scope = None
 
 
 def write_line(payload: Dict[str, Any]) -> None:

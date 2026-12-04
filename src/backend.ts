@@ -27,6 +27,14 @@
  * - `activeApp` reports the app in front by WM_CLASS, so the desk meta can
  *   enforce a Steward's app allow list on a person's own machine
  *   (BOFF-16567). Without it the meta refuses every screen action.
+ * - `enforcesAppScope` (BOFF-18156): on a person's own machine the meta
+ *   passes the approved apps as `context.appScope`, and the helper holds
+ *   them itself: a point, ref or window target must land in an approved
+ *   app's top window, the app in front is checked again after the click
+ *   and before every few keystrokes, an untargeted scroll must be over an
+ *   approved app, a snapshot keeps only elements of approved apps that are
+ *   not covered by another app, and a screenshot blacks out every other
+ *   window and the desktop. Without a scope (a cloud desk) nothing changes.
  *
  * There is one screen, so every desk id served by one backend shares it.
  */
@@ -107,6 +115,37 @@ const fail = (code: DeskErrorCode, message: string): DeskBackendResult => ({
   error: { code, message },
 });
 
+/** Most approved apps a scope may hold (the meta accepts 64). */
+const MAX_SCOPE_APPS = 64;
+/** Longest app name in a scope. */
+const MAX_SCOPE_APP = 200;
+
+/** The app scope as the helper takes it: `{ apps: [...] }`, lower-cased. */
+type HelperScope = { apps: string[] };
+
+/**
+ * Read `context.appScope` (the desk meta's `DeskAppScope`). Undefined when
+ * there is none, null when it is malformed: a malformed scope must refuse
+ * the action, never run it unscoped.
+ */
+export function readAppScope(context: object): HelperScope | undefined | null {
+  // The SDK's act() context does not declare `appScope` (the desk meta adds
+  // it), so it is read as unknown and checked field by field below.
+  const scope = (context as { appScope?: unknown }).appScope;
+  if (scope === undefined) return undefined;
+  if (typeof scope !== "object" || scope === null) return null;
+  // Narrowed to a non-null object above; `apps` is still checked as unknown.
+  const apps = (scope as { apps?: unknown }).apps;
+  if (!Array.isArray(apps) || apps.length > MAX_SCOPE_APPS) return null;
+  const names: string[] = [];
+  for (const app of apps) {
+    if (typeof app !== "string" || app.length > MAX_SCOPE_APP) return null;
+    const name = app.trim().toLowerCase();
+    if (name) names.push(name);
+  }
+  return { apps: names };
+}
+
 function targetArg(target: DeskTarget): Record<string, unknown> {
   switch (target.by) {
     case "ref":
@@ -138,6 +177,8 @@ function unmaskedWarning(reason: string): string {
 export class X11DeskBackend implements DeskBackend {
   readonly kind = "x11";
   readonly actions: readonly DeskActionType[] = X11_ACTIONS;
+  /** Honours the desk meta's `context.appScope` (BOFF-18156). */
+  readonly enforcesAppScope = true;
 
   private helper: X11Helper | null = null;
   private starting: Promise<X11Helper> | null = null;
@@ -188,8 +229,16 @@ export class X11DeskBackend implements DeskBackend {
             env: this.env,
             signal: context.signal,
           });
-        default:
-          return await this.screenAction(action, context.signal);
+        default: {
+          const scope = readAppScope(context);
+          if (scope === null) {
+            return fail(
+              "LOCAL_CONSENT_OFF",
+              "the app scope is malformed, so the app allow list cannot be held",
+            );
+          }
+          return await this.screenAction(action, context.signal, scope);
+        }
       }
     } catch (err) {
       if (err instanceof HelperError) return fail(err.code, err.message);
@@ -298,12 +347,14 @@ export class X11DeskBackend implements DeskBackend {
   private async screenAction(
     action: Exclude<DeskAction, { type: "read_file" | "write_file" | "shell" }>,
     signal: AbortSignal,
+    scope: HelperScope | undefined,
   ): Promise<DeskBackendResult> {
     const helper = await this.ensureHelper();
     const call = (
       op: string,
       args: Record<string, unknown> = {},
-    ): Promise<HelperReply> => helper.request(op, args, signal);
+    ): Promise<HelperReply> =>
+      helper.request(op, scope ? { ...args, scope } : args, signal);
 
     switch (action.type) {
       case "screenshot": {
