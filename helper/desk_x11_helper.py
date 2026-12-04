@@ -138,6 +138,8 @@ LOCKER_CLASSES = frozenset(
 )
 # A ref for a top-level window (`w<window id>`), next to the AT-SPI refs.
 WINDOW_REF = re.compile(r"w([1-9][0-9]{0,9})")
+# How many handed-out window refs the helper remembers (oldest dropped first).
+MAX_WINDOW_REFS = 1024
 
 SECRET_NAME = re.compile(
     r"pass(word|phrase|code)|secret|token|api.?key|otp|one.?time|"
@@ -705,6 +707,13 @@ class DeskServer:
         # Size and place before window_state maximized them, without a
         # window manager (which would remember them itself).
         self.restore: Dict[int, Tuple[int, int, int, int]] = {}
+        # Window ids whose `w<id>` ref a result handed to the caller, oldest
+        # first. Only a window match does that (`highlight` of a window, a
+        # window ref or a point); DeskWindow results carry no ref. Only these
+        # resolve as ref targets: a version 2 caller never receives one, so
+        # its `w<id>` refs stay unknown, as before desk contract v3 (contract
+        # section 2).
+        self.window_refs: Dict[int, None] = {}
         self._load_keymap()
 
     # -- keyboard ---------------------------------------------------------
@@ -1445,10 +1454,21 @@ class DeskServer:
 
     # Windows ---------------------------------------------------------------
 
+    def _issue_window_ref(self, window: Any) -> None:
+        """Remember that a reply hands out `window`'s `w<id>` ref."""
+        self.window_refs.pop(window.id, None)
+        self.window_refs[window.id] = None
+        while len(self.window_refs) > MAX_WINDOW_REFS:
+            del self.window_refs[next(iter(self.window_refs))]
+
     def _window_of_ref(self, ref: str) -> Any:
-        """The client window a `w<id>` ref names, if it is still a client."""
+        """The client window a `w<id>` ref names, if this helper handed the
+        ref out and the window is still a client. Any other `w<id>` is
+        unknown, with the message a version 2 caller always got for it."""
         match = WINDOW_REF.fullmatch(ref)
         wid = int(match.group(1)) if match else -1
+        if wid not in self.window_refs:
+            raise not_found(f"ref {ref} is unknown; take a snapshot first", 0)
         for window in self._client_windows():
             if window.id == wid:
                 return window
@@ -1988,6 +2008,8 @@ class DeskServer:
         else:
             match = self._window_match(found)
         self._draw_outline(match["bounds"], duration)
+        if kind == "window":
+            self._issue_window_ref(found)  # the reply hands its `w<id>` out
         return {"matches": [match]}
 
     # Tree snapshot (snapshot with options) ---------------------------------------

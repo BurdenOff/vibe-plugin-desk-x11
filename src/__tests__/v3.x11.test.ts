@@ -423,6 +423,88 @@ describe.skipIf(!DISPLAY)("X11 desk contract v3 on a real display", () => {
     expect(point.matches![0]).toMatchObject({ ref: windowRef });
   });
 
+  test("a window ref works only once a result handed it out; version 2 callers see no change", async () => {
+    const outlined = await act({
+      type: "highlight",
+      target: { by: "window", app: "DeskV3Test" },
+      durationMs: 10,
+    });
+    const windowRef = outlined.matches?.[0]?.ref ?? "";
+    expect(windowRef).toMatch(/^w\d+$/);
+
+    // A second backend has its own helper, which never handed that ref out.
+    const fresh = new X11DeskBackend({
+      display: DISPLAY ?? "",
+      python: PYTHON,
+      env: { ...process.env, DISPLAY },
+    });
+    try {
+      await fresh.connect();
+      const freshGuard = createDeskGuard(fresh, {
+        workspaceFolder: tempDir("desk-x11-ws-"),
+      });
+      let k = 0;
+      const send = (action: DeskAction, v3: boolean) =>
+        freshGuard.act({
+          deskId: "desk-v3-fresh",
+          fencingToken: "1",
+          idempotencyKey: `fresh-${++k}`,
+          timeoutMs: 20_000,
+          action,
+          ...(v3 ? { deskContractVersion: DESK_CONTRACT_VERSION } : {}),
+        });
+      const greetedBefore = main.events.filter(
+        (e) => e.event === "greeted",
+      ).length;
+      // Version 2: exactly the refusal it got before desk contract v3, and
+      // nothing is clicked.
+      const target = { by: "ref", ref: windowRef } as const;
+      for (const action of [
+        { type: "click", target },
+        { type: "type", text: "x", target },
+        { type: "scroll", dx: 0, dy: 100, target },
+      ] satisfies DeskAction[]) {
+        const r = await send(action, false);
+        expect(r.ok).toBe(false);
+        expect(r.error).toEqual({
+          code: "TARGET_NOT_FOUND",
+          message: `ref ${windowRef} is unknown; take a snapshot first`,
+        });
+      }
+      expect(main.events.filter((e) => e.event === "greeted").length).toBe(
+        greetedBefore,
+      );
+      // Version 3: the same refusal, with detail.matches 0, until a result
+      // of this helper hands the ref out. list_windows does not (a
+      // DeskWindow carries no ref); a highlight window match does.
+      const before = await send({ type: "get", target, what: "name" }, true);
+      expect(before.error).toMatchObject({
+        code: "TARGET_NOT_FOUND",
+        message: `ref ${windowRef} is unknown; take a snapshot first`,
+        detail: { matches: 0 },
+      });
+      await send({ type: "list_windows", app: "DeskV3Test" }, true);
+      const stillUnknown = await send(
+        { type: "get", target, what: "name" },
+        true,
+      );
+      expect(stillUnknown.error?.code).toBe("TARGET_NOT_FOUND");
+      const handed = await send(
+        {
+          type: "highlight",
+          target: { by: "window", app: "DeskV3Test" },
+          durationMs: 10,
+        },
+        true,
+      );
+      expect(handed.matches?.[0]?.ref).toBe(windowRef);
+      const after = await send({ type: "get", target, what: "name" }, true);
+      expect(after).toMatchObject({ ok: true, value: "Desk V3 Test" });
+    } finally {
+      await fresh.close();
+    }
+  });
+
   test("window_state maximizes, restores, minimizes and restores again", async () => {
     const other = new GtkWindow(
       "desk-state-test",
