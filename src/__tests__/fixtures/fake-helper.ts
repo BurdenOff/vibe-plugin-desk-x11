@@ -10,6 +10,7 @@
  *   not-ready        sends a first line that is neither ready nor fatal
  *   truncated        like ready, but screenshots report a truncated mask walk
  *   blank-unmasked   like ready, but screenshots report an empty unmasked reason
+ *   notice-first     like ready, but sends a notice event before the ready line
  *
  * Requests: `fail` answers TARGET_NOT_FOUND, `deny` LOCAL_CONSENT_OFF (an
  * app-scope refusal), `weird` answers an unknown
@@ -26,6 +27,11 @@
  * three nodes, `get` "OK" (or FAKE_GET_VALUE as JSON), `highlight` one
  * match, `window_state` one window in the asked state, `close_app` closed 1,
  * and `locked` answers DESK_UNAVAILABLE.
+ *
+ * Own-machine safety (S-16567): `indicator` records its state on stderr,
+ * `watch_input` answers `watching`, and `events` sends event lines (the kill
+ * hotkey, the person's pointer and keyboard input, a notice, and lines that
+ * are not events) before answering.
  */
 const mode = process.env.FAKE_MODE ?? "ready";
 
@@ -50,7 +56,11 @@ const UNMASKED: Record<string, string> = {
   "blank-unmasked": "  ",
 };
 
-if (mode === "ready" || mode in UNMASKED) {
+if (mode === "notice-first") {
+  // The controls thread can speak before the main thread says it is ready.
+  write({ event: "notice", message: "the kill hotkey is taken" });
+}
+if (mode === "ready" || mode === "notice-first" || mode in UNMASKED) {
   write({
     ready: true,
     width: 1280,
@@ -292,6 +302,24 @@ process.stdin.on("data", (chunk: Buffer) => {
         break;
       case "focus_window":
         write({ id: req.id, ok: true, title: `${String(req["app"])} window` });
+        break;
+      case "indicator":
+        process.stderr.write(`indicator ${JSON.stringify(req["state"])}\n`);
+        write({ id: req.id, ok: true });
+        break;
+      case "watch_input":
+        write({ id: req.id, ok: true, watching: req["on"] });
+        break;
+      case "events":
+        write({ event: "kill", source: "hotkey" });
+        write({ event: "input", kind: "pointer" });
+        write({ event: "input", kind: "keyboard" });
+        write({ event: "input", kind: "touch" });
+        write({ event: "notice", message: "the kill hotkey is taken" });
+        write({ event: "notice" });
+        write({ event: "unknown" });
+        write({ id: 999_999, event: "kill" });
+        write({ id: req.id, ok: true });
         break;
       default:
         write({ id: req.id, ok: true, echo: req });

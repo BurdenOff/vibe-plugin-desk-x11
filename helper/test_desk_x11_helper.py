@@ -889,3 +889,51 @@ class WindowRefTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ControlsPureTest(unittest.TestCase):
+    """The pure parts of the indicator and the input watch (S-16567)."""
+
+    def test_indicator_text_is_printable_ascii_and_clipped(self):
+        self.assertEqual(
+            h.indicator_text("  Ops Steward "),
+            "Steward Ops Steward is in control. Stop: Ctrl+Alt+Shift+K",
+        )
+        self.assertEqual(h.indicator_text("Ad\u00e9\n"), "Steward Ad? is in control. Stop: Ctrl+Alt+Shift+K")
+        self.assertIn("A Steward", h.indicator_text(""))
+        self.assertIn("A Steward", h.indicator_text(None))
+        long = h.indicator_text("x" * 500)
+        self.assertIn("x" * h.INDICATOR_MAX_NAME + " is in control", long)
+        self.assertNotIn("x" * (h.INDICATOR_MAX_NAME + 1), long)
+
+    def test_indicator_strips_frame_the_screen(self):
+        self.assertEqual(
+            h.indicator_strips(800, 600, 4),
+            [(0, 0, 800, 4), (0, 596, 800, 4), (0, 0, 4, 600), (796, 0, 4, 600)],
+        )
+
+    def raw(self, source, device=2):
+        return h.RAW_EVENT_HEAD.pack(device, 1234, 38, source) + bytes(8)
+
+    def test_raw_input_kind_leaves_out_xtest_devices(self):
+        xtest = frozenset({4, 5})
+        self.assertEqual(h.raw_input_kind(h.XI_RAW_MOTION, self.raw(6), xtest), "pointer")
+        self.assertEqual(h.raw_input_kind(h.XI_RAW_BUTTON_PRESS, self.raw(6), xtest), "pointer")
+        self.assertEqual(h.raw_input_kind(h.XI_RAW_KEY_PRESS, self.raw(7, 3), xtest), "keyboard")
+        self.assertIsNone(h.raw_input_kind(h.XI_RAW_MOTION, self.raw(4), xtest))
+        self.assertIsNone(h.raw_input_kind(h.XI_RAW_KEY_PRESS, self.raw(5, 3), xtest))
+        self.assertIsNone(h.raw_input_kind(14, self.raw(6), xtest))  # RawKeyRelease
+        self.assertIsNone(h.raw_input_kind(h.XI_RAW_MOTION, b"\x00" * 4, xtest))
+        self.assertIsNone(h.raw_input_kind(h.XI_RAW_MOTION, None, xtest))
+        self.assertEqual(h.raw_input_kind(h.XI_RAW_MOTION, bytearray(self.raw(6)), xtest), "pointer")
+
+    def test_throttle_reports_once_per_kind_per_interval(self):
+        now = [10.0]
+        t = h.Throttle(0.1, clock=lambda: now[0])
+        self.assertTrue(t.due("pointer"))
+        self.assertFalse(t.due("pointer"))
+        self.assertTrue(t.due("keyboard"))
+        now[0] += 0.05
+        self.assertFalse(t.due("pointer"))
+        now[0] += 0.06
+        self.assertTrue(t.due("pointer"))

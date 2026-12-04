@@ -35,6 +35,16 @@
  *   approved app, a snapshot keeps only elements of approved apps that are
  *   not covered by another app, and a screenshot blacks out every other
  *   window and the desktop. Without a scope (a cloud desk) nothing changes.
+ * - `showIndicator` (BOFF-16567, S-16567) draws the "Steward in control"
+ *   indicator: an orange, click-through border around the screen and a
+ *   label at the top naming the Steward and the kill hotkey. The helper
+ *   holds the kill hotkey Ctrl+Alt+Shift+K for as long as it runs; a press
+ *   arrives as a helper event (`onEvent`) and the plugin presses the meta's
+ *   kill switch.
+ * - `onUserInput` (S-16567) reports the person's own mouse and keyboard
+ *   input (XInput2 raw events, leaving out the XTEST devices that every
+ *   injected event comes from), so the meta can pause a session when the
+ *   person takes control.
  *
  * Desk contract v3 (P2-05x; fluidgrids-specs
  * `product/specs/rpa/contracts/desk-contract-v3.md`):
@@ -97,6 +107,7 @@ import {
   HelperError,
   type HelperInfo,
   type HelperOptions,
+  type HelperEvent,
   type HelperReply,
   X11Helper,
   X11UnavailableError,
@@ -174,6 +185,20 @@ export interface X11DeskOptions {
   abortGraceMs?: number;
   /** XDG application folders for `open_app` (default: the XDG ones). Tests only. */
   applicationDirs?: readonly string[];
+  /** The kill hotkey and notices from the helper (S-16567). */
+  onEvent?: (event: Exclude<HelperEvent, { event: "input" }>) => void;
+}
+
+/** What the desk meta asks the indicator to show; null hides it. */
+export interface X11IndicatorState {
+  stewardId: string;
+  stewardName: string;
+  since: string;
+}
+
+/** The person's own input, as the desk meta's `onUserInput` hook reports it. */
+export interface X11UserInput {
+  kind: "pointer" | "keyboard";
 }
 
 const fail = (
@@ -384,6 +409,11 @@ export class X11DeskBackend implements DeskBackend {
   private starting: Promise<X11Helper> | null = null;
   private closed = false;
   private readonly env: Record<string, string>;
+  private helperStarts = 0;
+  /** The indicator the meta last asked for; a restarted helper shows it again. */
+  private indicator: X11IndicatorState | null = null;
+  /** The desk meta's `onUserInput` listeners (S-16567). */
+  private readonly inputListeners = new Set<(input: X11UserInput) => void>();
 
   constructor(private readonly options: X11DeskOptions) {
     this.env = deskEnv(options.display, options.env ?? process.env);
@@ -527,6 +557,84 @@ export class X11DeskBackend implements DeskBackend {
     };
   }
 
+  /**
+   * Show the "Steward in control" indicator, or hide it with null
+   * (BOFF-16567, S-16567): an orange border around the screen and a label
+   * at the top naming the Steward and the kill hotkey, both click-through.
+   * Does not wait for the helper, and starts it if needed.
+   */
+  showIndicator(state: X11IndicatorState | null): void {
+    this.indicator = state;
+    if (this.closed) return;
+    void this.ensureHelper()
+      .then((helper) => helper.request("indicator", this.indicatorArgs()))
+      .catch(() => {
+        /* the helper is down; a restarted one shows the indicator again */
+      });
+  }
+
+  private indicatorArgs(): Record<string, unknown> {
+    return {
+      state: this.indicator
+        ? {
+            stewardName: this.indicator.stewardName,
+            since: this.indicator.since,
+          }
+        : null,
+    };
+  }
+
+  /**
+   * Hear about the person's own mouse and keyboard input (S-16567). The
+   * helper watches XInput2 raw events only while someone listens, and never
+   * reports input from the XTEST devices, which is how this desk (and any
+   * other program) injects input. Returns the function that stops listening.
+   */
+  onUserInput(listener: (input: X11UserInput) => void): () => void {
+    const first = this.inputListeners.size === 0;
+    this.inputListeners.add(listener);
+    if (first) this.sendWatch();
+    return () => {
+      if (!this.inputListeners.delete(listener)) return;
+      if (this.inputListeners.size === 0) this.sendWatch();
+    };
+  }
+
+  private sendWatch(): void {
+    if (this.closed) return;
+    const on = this.inputListeners.size > 0;
+    void this.ensureHelper()
+      .then((helper) => helper.request("watch_input", { on }))
+      .catch((err: unknown) => {
+        // A restarted helper is told again; until then the person should
+        // know that their input does not pause anything.
+        if (on && !this.closed) {
+          this.options.onEvent?.({
+            event: "notice",
+            message:
+              `pause on input is not working: ${err instanceof Error ? err.message : String(err)}`.slice(
+                0,
+                500,
+              ),
+          });
+        }
+      });
+  }
+
+  private onHelperEvent(event: HelperEvent): void {
+    if (event.event === "input") {
+      for (const listener of [...this.inputListeners]) {
+        try {
+          listener({ kind: event.kind });
+        } catch {
+          // One listener's failure must not hide the input from another.
+        }
+      }
+      return;
+    }
+    this.options.onEvent?.(event);
+  }
+
   /** The text on the X clipboard ("" when it is empty). */
   async readClipboard(signal?: AbortSignal): Promise<string> {
     const reply = await (
@@ -583,6 +691,7 @@ export class X11DeskBackend implements DeskBackend {
         ...(this.options.abortGraceMs !== undefined
           ? { abortGraceMs: this.options.abortGraceMs }
           : {}),
+        onEvent: (event) => this.onHelperEvent(event),
       })
         .then((helper) => {
           if (this.closed) {
@@ -590,6 +699,23 @@ export class X11DeskBackend implements DeskBackend {
             throw new X11UnavailableError("the X11 desk is stopped");
           }
           this.helper = helper;
+          this.helperStarts += 1;
+          // A helper that restarted shows the indicator and watches the
+          // person's input again before any action.
+          if (this.helperStarts > 1) {
+            if (this.indicator) {
+              void helper
+                .request("indicator", this.indicatorArgs())
+                .catch(() => {
+                  /* reported by the next action */
+                });
+            }
+            if (this.inputListeners.size > 0) {
+              void helper.request("watch_input", { on: true }).catch(() => {
+                /* reported by the next action */
+              });
+            }
+          }
           return helper;
         })
         .finally(() => {

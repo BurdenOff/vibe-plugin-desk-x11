@@ -1,0 +1,258 @@
+/**
+ * Own-machine safety in the X11 backend (BOFF-16567, S-16567): the
+ * indicator, the person's input and the kill hotkey, against the fake
+ * helper. The real X server checks are in controls.x11.test.ts.
+ */
+import { describe, expect, test } from "bun:test";
+
+import { X11DeskBackend } from "../backend.js";
+import { type HelperEvent, parseHelperEvent, X11Helper } from "../helper.js";
+import createPlugin, { createDeskX11Plugin } from "../index.js";
+import { FAKE_HELPER, fakeHost, fakeStarter, profile } from "./helpers.js";
+
+type Helperish = {
+  request: (op: string, args?: Record<string, unknown>) => Promise<unknown>;
+};
+
+/** A starter whose helpers record every request. */
+function recordingStarter(sent: Array<[string, unknown]>, starts: number[]) {
+  return async (options: Parameters<typeof X11Helper.start>[0]) => {
+    starts.push(1);
+    const helper = await X11Helper.start({
+      ...options,
+      command: FAKE_HELPER,
+      env: { ...options.env, FAKE_MODE: "ready" },
+    });
+    const original = helper.request.bind(helper);
+    helper.request = (op, args, signal) => {
+      if (op === "indicator") sent.push([op, args?.["state"]]);
+      if (op === "watch_input") sent.push([op, args?.["on"]]);
+      return original(op, args, signal);
+    };
+    return helper;
+  };
+}
+
+const helperOf = (backend: X11DeskBackend) =>
+  (backend as unknown as { ensureHelper(): Promise<Helperish> }).ensureHelper();
+
+describe("parseHelperEvent", () => {
+  test("reads kill, input and notice lines only", () => {
+    expect(parseHelperEvent({ event: "kill", source: "anything" })).toEqual({
+      event: "kill",
+      source: "hotkey",
+    });
+    expect(parseHelperEvent({ event: "input", kind: "pointer" })).toEqual({
+      event: "input",
+      kind: "pointer",
+    });
+    expect(parseHelperEvent({ event: "input", kind: "touch" })).toBeNull();
+    expect(
+      parseHelperEvent({ event: "notice", message: "x".repeat(600) }),
+    ).toEqual({ event: "notice", message: "x".repeat(500) });
+    expect(parseHelperEvent({ event: "notice", message: 1 })).toBeNull();
+    expect(parseHelperEvent({ id: 3, event: "kill" })).toBeNull();
+    expect(parseHelperEvent({ ok: true })).toBeNull();
+  });
+});
+
+describe("X11DeskBackend own-machine safety", () => {
+  test("showIndicator sends the state, hides it, and shows it again after a restart", async () => {
+    const sent: Array<[string, unknown]> = [];
+    const starts: number[] = [];
+    const backend = new X11DeskBackend({
+      display: ":99",
+      env: { PATH: process.env.PATH },
+      start: recordingStarter(sent, starts),
+    });
+    const state = {
+      stewardId: "s1",
+      stewardName: "Ops Steward",
+      since: "2026-12-04T10:00:00.000Z",
+    };
+    backend.showIndicator(state);
+    await Bun.sleep(100);
+    expect(sent).toEqual([
+      [
+        "indicator",
+        { stewardName: "Ops Steward", since: "2026-12-04T10:00:00.000Z" },
+      ],
+    ]);
+    // The helper dies; the restarted one shows the indicator again.
+    await (await helperOf(backend)).request("die").catch(() => undefined);
+    await Bun.sleep(50);
+    await helperOf(backend);
+    await Bun.sleep(50);
+    expect(starts).toHaveLength(2);
+    expect(sent).toHaveLength(2);
+    backend.showIndicator(null);
+    await Bun.sleep(100);
+    expect(sent.at(-1)).toEqual(["indicator", null]);
+    await backend.close();
+    backend.showIndicator(state);
+    await Bun.sleep(20);
+    expect(sent).toHaveLength(3);
+  });
+
+  test("onUserInput watches while someone listens and gets only input events", async () => {
+    const sent: Array<[string, unknown]> = [];
+    const starts: number[] = [];
+    const events: HelperEvent[] = [];
+    const backend = new X11DeskBackend({
+      display: ":99",
+      env: { PATH: process.env.PATH },
+      start: recordingStarter(sent, starts),
+      onEvent: (event) => void events.push(event),
+    });
+    const inputs: string[] = [];
+    const failing: string[] = [];
+    const stop = backend.onUserInput((input) => void inputs.push(input.kind));
+    const stopFailing = backend.onUserInput(() => {
+      failing.push("x");
+      throw new Error("a listener that fails");
+    });
+    await Bun.sleep(100);
+    expect(sent).toEqual([["watch_input", true]]);
+    await (await helperOf(backend)).request("events");
+    expect(inputs).toEqual(["pointer", "keyboard"]);
+    expect(failing).toHaveLength(2);
+    // The kill hotkey and notices go to onEvent, never input.
+    expect(events).toEqual([
+      { event: "kill", source: "hotkey" },
+      { event: "notice", message: "the kill hotkey is taken" },
+    ]);
+    // A restarted helper watches again.
+    await (await helperOf(backend)).request("die").catch(() => undefined);
+    await Bun.sleep(50);
+    await helperOf(backend);
+    await Bun.sleep(50);
+    expect(sent).toEqual([
+      ["watch_input", true],
+      ["watch_input", true],
+    ]);
+    stop();
+    stop();
+    await Bun.sleep(30);
+    expect(sent).toHaveLength(2);
+    stopFailing();
+    await Bun.sleep(100);
+    expect(sent.at(-1)).toEqual(["watch_input", false]);
+    await backend.close();
+    backend.onUserInput(() => undefined)();
+    await Bun.sleep(20);
+    expect(sent).toHaveLength(3);
+  });
+
+  test("an event before the ready line does not stop the helper from starting", async () => {
+    const events: HelperEvent[] = [];
+    const backend = new X11DeskBackend({
+      display: ":99",
+      env: { PATH: process.env.PATH },
+      start: fakeStarter("notice-first"),
+      onEvent: (event) => void events.push(event),
+    });
+    const info = await backend.connect();
+    expect(info.width).toBe(1280);
+    expect(events).toEqual([
+      { event: "notice", message: "the kill hotkey is taken" },
+    ]);
+    await backend.close();
+  });
+
+  test("a listener that throws does not stop the helper", async () => {
+    const backend = new X11DeskBackend({
+      display: ":99",
+      env: { PATH: process.env.PATH },
+      start: fakeStarter(),
+      onEvent: () => {
+        throw new Error("listener failed");
+      },
+    });
+    const helper = await helperOf(backend);
+    await helper.request("events");
+    expect(await helper.request("watch_input", { on: false })).toEqual({
+      watching: false,
+    });
+    await backend.close();
+  });
+
+  test("events without an onEvent listener are dropped quietly", async () => {
+    const backend = new X11DeskBackend({
+      display: ":99",
+      env: { PATH: process.env.PATH },
+      start: fakeStarter(),
+    });
+    await (await helperOf(backend)).request("events");
+    await backend.close();
+  });
+
+  test("a watch that cannot start is a notice, so the person can see it", async () => {
+    const events: HelperEvent[] = [];
+    const backend = new X11DeskBackend({
+      display: ":99",
+      env: { PATH: process.env.PATH },
+      start: fakeStarter("fatal"),
+      onEvent: (event) => void events.push(event),
+    });
+    const stop = backend.onUserInput(() => undefined);
+    await Bun.sleep(150);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ event: "notice" });
+    expect((events[0] as { message: string }).message).toStartWith(
+      "pause on input is not working:",
+    );
+    stop(); // turning it off fails quietly
+    await Bun.sleep(150);
+    expect(events).toHaveLength(1);
+    await backend.close();
+  });
+
+  test("indicator and input calls do not throw when the helper cannot start", async () => {
+    const backend = new X11DeskBackend({
+      display: ":99",
+      env: { PATH: process.env.PATH },
+      start: fakeStarter("fatal"),
+    });
+    backend.showIndicator({ stewardId: "s", stewardName: "S", since: "now" });
+    const stop = backend.onUserInput(() => undefined);
+    await Bun.sleep(100);
+    stop();
+    await backend.close();
+  });
+});
+
+describe("the kill hotkey in the plugin", () => {
+  async function started(withKillService: boolean) {
+    const plugin = createDeskX11Plugin({
+      start: fakeStarter(),
+      env: { PATH: process.env.PATH, DISPLAY: ":99" },
+    })(profile());
+    const { host, providers } = fakeHost();
+    const kills: string[] = [];
+    host.serviceRegistry!.getService = <T>(plugin: string, name: string) =>
+      (withKillService && plugin === "desk" && name === "kill"
+        ? { kill: (source: string) => void kills.push(source) }
+        : undefined) as T | undefined;
+    await plugin.onServerStart?.({}, host);
+    const backend = providers[0]!.provider as X11DeskBackend;
+    return { plugin, backend, kills };
+  }
+
+  test("presses the desk meta's kill switch", async () => {
+    const t = await started(true);
+    await (await helperOf(t.backend)).request("events");
+    expect(t.kills).toEqual(["x11-hotkey"]);
+    await t.plugin.onServerStop?.();
+  });
+
+  test("says so when the desk meta is not loaded", async () => {
+    const t = await started(false);
+    await (await helperOf(t.backend)).request("events");
+    expect(t.kills).toEqual([]);
+    await t.plugin.onServerStop?.();
+  });
+
+  test("the default plugin factory still builds", () => {
+    expect(createPlugin(profile()).name).toBe("desk-x11");
+  });
+});
