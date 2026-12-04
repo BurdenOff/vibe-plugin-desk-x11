@@ -575,6 +575,21 @@ def system_shortcut(modifiers: List[int], main: int) -> Optional[str]:
     return None
 
 
+# Mod3 and Mod4 in the X modifier mapping: where XKB puts Super and Hyper.
+# A layout option can move them to another key (altwin:menu_win puts Menu
+# in Mod4), so the keycodes count, not only the keysym names.
+_SUPER_MOD_INDEXES = (5, 6)
+
+
+def super_keycodes(modmap: Any) -> frozenset:
+    """The keycodes that act as Super or Hyper in a get_modifier_mapping()."""
+    codes = set()
+    for index in _SUPER_MOD_INDEXES:
+        if index < len(modmap):
+            codes.update(c for c in modmap[index] if c)
+    return frozenset(codes)
+
+
 def _chord_reason(modifiers: List[int], main: int) -> Optional[str]:
     """The reason the desktop handles `main` pressed with `modifiers` held."""
     keys = list(modifiers) + [main]
@@ -1722,6 +1737,14 @@ class DeskServer:
                 if reason:
                     raise refused(
                         f"key combination {json.dumps(str(raw))[:66]} is {reason} that the system handles, not the app in front"
+                    )
+        if self.scope is not None:
+            supers = super_keycodes(self.d.get_modifier_mapping())
+            for raw, (modifiers, main) in zip(req["keys"], plans):
+                codes = [self.keymap[k][0] for k in modifiers + [main] if k in self.keymap]
+                if any(code in supers for code in codes):
+                    raise refused(
+                        f"key combination {json.dumps(str(raw))[:66]} is a Super key shortcut that the system handles, not the app in front"
                     )
         front: App = None
         for modifiers, main in plans:

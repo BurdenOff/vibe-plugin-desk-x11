@@ -162,6 +162,13 @@ class SystemShortcutTest(unittest.TestCase):
         with self.assertRaises(h.OpError):
             h.name_keysym("XF86Terminal")
 
+    def test_super_keycodes_reads_mod3_and_mod4(self):
+        modmap = [[50, 62], [66], [37, 105], [64, 108], [77], [], [133, 134, 135], [92]]
+        self.assertEqual(h.super_keycodes(modmap), frozenset({133, 134, 135}))
+        modmap[5] = [0, 191]
+        self.assertEqual(h.super_keycodes(modmap), frozenset({133, 134, 135, 191}))
+        self.assertEqual(h.super_keycodes([[50]]), frozenset())
+
     def test_allows_app_local_keys(self):
         for text in [
             "Enter",
