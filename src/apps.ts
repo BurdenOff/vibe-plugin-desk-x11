@@ -40,7 +40,7 @@ const APP_NAME = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 
 /** Programs that would run whatever an argument says: never given arguments. */
 const INTERPRETERS =
-  /^(sh|bash|dash|zsh|ksh|mksh|fish|csh|tcsh|env|sudo|pkexec|su|doas|xargs|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|node|nodejs|bun|deno|php[0-9.]*|lua[0-9.]*|tclsh|wish|osascript|xterm|x-terminal-emulator|gnome-terminal|konsole|xfce4-terminal|lxterminal|mate-terminal|tilix|kitty|alacritty|wezterm|terminator|urxvt|st)$/;
+  /^(sh|bash|dash|zsh|ksh|mksh|fish|csh|tcsh|env|sudo|pkexec|su|doas|xargs|nice|ionice|nohup|setsid|timeout|stdbuf|chrt|taskset|systemd-run|dbus-launch|dbus-run-session|firejail|bwrap|flatpak-spawn|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|node|nodejs|bun|deno|php[0-9.]*|lua[0-9.]*|tclsh|wish|osascript|xterm|x-terminal-emulator|gnome-terminal|konsole|xfce4-terminal|lxterminal|mate-terminal|tilix|kitty|alacritty|wezterm|terminator|urxvt|st)$/;
 
 /** Characters the specification requires to be quoted in `Exec`. */
 const RESERVED = new Set([
@@ -372,10 +372,11 @@ function checkArg(arg: unknown): string {
       `each argument must be 1 to ${APP_LIMITS.maxArgLength} characters`,
     );
   }
-  if (arg.startsWith("-")) {
+  // `+cmd` is an option too for some editors (vi, gvim, less).
+  if (arg.startsWith("-") || arg.startsWith("+")) {
     throw new AppRefusal(
       "TARGET_NOT_FOUND",
-      "an argument may not start with '-': open_app passes files and URLs, never options",
+      "an argument may not start with '-' or '+': open_app passes files and URLs, never options",
     );
   }
   return arg;

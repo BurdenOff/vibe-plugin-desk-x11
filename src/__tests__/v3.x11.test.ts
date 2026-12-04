@@ -517,8 +517,23 @@ describe.skipIf(!DISPLAY)("X11 desk contract v3 on a real display", () => {
     );
     expect(read.error).toMatchObject({
       code: "LOCAL_CONSENT_OFF",
-      message: "app 'DeskV3Test (desk-v3-test)' is not on the allow list",
+      message: "app 'DeskV3Test' is not on the allow list",
     });
+    // Refused before any window is looked up, so no title is confirmed.
+    for (const action of [
+      { type: "close_app", app: "DeskV3Test", title: "no such title" },
+      { type: "window_state", app: "DeskV3Test", state: "maximized" },
+      { type: "snapshot", scope: { app: "DeskV3Test" } },
+    ] satisfies DeskAction[]) {
+      const r = await scoped(action, ["someotherapp"]);
+      expect(r.error?.code).toBe("LOCAL_CONSENT_OFF");
+    }
+    const byTitle = await scoped(
+      { type: "snapshot", scope: { title: "Desk V3" } },
+      ["someotherapp"],
+    );
+    expect(byTitle.ok).toBe(true);
+    expect((byTitle.snapshot as DeskTreeSnapshot).nodes).toHaveLength(0);
     const opened = await scoped({ type: "open_app", app: "DeskOpenTest" }, [
       "someotherapp",
     ]);

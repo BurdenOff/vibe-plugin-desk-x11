@@ -320,6 +320,9 @@ describe("buildArgv", () => {
     expect(refusal(() => buildArgv(e, ["-x"])).message).toContain(
       "may not start with '-'",
     );
+    expect(refusal(() => buildArgv(e, ["+:!id"])).message).toContain(
+      "'-' or '+'",
+    );
     expect(refusal(() => buildArgv(e, [""])).message).toContain("1 to 1024");
     expect(refusal(() => buildArgv(e, ["a\0b"])).message).toContain(
       "1 to 1024",
@@ -354,6 +357,9 @@ describe("buildArgv", () => {
       "env",
       "xterm",
       "sudo",
+      "nice",
+      "setsid",
+      "firejail",
     ]) {
       expect(
         refusal(() => buildArgv(entry([program, "%F"]), ["a"])).message,

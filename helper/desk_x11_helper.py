@@ -1385,12 +1385,16 @@ class DeskServer:
         status = self.root.get_full_property(self.atom("_SCREENSAVER_STATUS"), X.AnyPropertyType)
         if status is not None and len(status.value) and int(status.value[0]) == self.atom("LOCK"):
             return "xscreensaver"
+        looked = 0
         for window in reversed(self.root.query_tree().children):
             if window.id in self.own_windows:
                 continue
             try:
                 if window.get_attributes().map_state != X.IsViewable:
                     continue
+                looked += 1
+                if looked > MAX_TOPLEVELS:
+                    return None  # bounded: a locker sits near the top anyway
                 geometry = window.get_geometry()
                 client = self._client_of(window)
                 wm_class = client.get_wm_class() if client is not None else None
@@ -1535,6 +1539,13 @@ class DeskServer:
             info["pid"] = pid
         return info
 
+    def _require_app_in_scope(self, app: str) -> None:
+        """With a scope, refuse an `app` argument outside it before any window
+        is looked up, so the answer never tells whether another app has a
+        window with a given title."""
+        if self.scope is not None and app.strip().lower() not in self.scope:
+            raise refused(f"app '{clip(app, MAX_NAME)}' is not on the allow list")
+
     def _require_window_in_scope(self, window: Any) -> None:
         if self.scope is None:
             return
@@ -1593,6 +1604,7 @@ class DeskServer:
     def op_close_app(self, req: Dict[str, Any]) -> Dict[str, Any]:
         app = str(req["app"])
         title = req.get("title")
+        self._require_app_in_scope(app)
         windows = self._matching_windows(app, None if title is None else str(title))
         if not windows:
             raise not_found(
@@ -1653,6 +1665,7 @@ class DeskServer:
         if state not in WINDOW_STATES:
             raise not_found("state must be normal, minimized or maximized")
         title = req.get("title")
+        self._require_app_in_scope(str(req["app"]))
         window = self._find_window(str(req["app"]), None if title is None else str(title))
         self._require_window_in_scope(window)
         self._set_state(window, state)
@@ -1712,6 +1725,7 @@ class DeskServer:
             return "acc", acc
         if kind == "window":
             title = target.get("title")
+            self._require_app_in_scope(str(target["app"]))
             window = self._find_window(str(target["app"]), None if title is None else str(title))
             self._require_window_in_scope(window)
             return "window", window
@@ -2012,9 +2026,16 @@ class DeskServer:
         title = scope_arg.get("title") if isinstance(scope_arg, dict) else None
         if app is not None or title is not None:
             if app is not None:
+                self._require_app_in_scope(str(app))
                 windows = self._matching_windows(str(app), None if title is None else str(title))
             else:
-                windows = [w for w in self._client_windows() if str(title).lower() in self._title(w).lower()]
+                # Only approved apps' windows are searched by title.
+                windows = [
+                    w
+                    for w in self._client_windows()
+                    if (self.scope is None or scope_allows(self.scope, app_from_wm_class(w.get_wm_class())))
+                    and str(title).lower() in self._title(w).lower()
+                ]
             for window in windows:
                 self._require_window_in_scope(window)
             roots: List[Tuple[Any, Optional[int]]] = []
