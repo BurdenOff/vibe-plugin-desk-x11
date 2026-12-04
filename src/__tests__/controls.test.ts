@@ -256,3 +256,90 @@ describe("the kill hotkey in the plugin", () => {
     expect(createPlugin(profile()).name).toBe("desk-x11");
   });
 });
+
+describe("an aborted input action stops at once (S-16567)", () => {
+  test("the helper is stopped right away instead of after the grace period", async () => {
+    const starts: number[] = [];
+    const backend = new X11DeskBackend({
+      display: ":99",
+      env: { PATH: process.env.PATH },
+      abortGraceMs: 10_000,
+      start: async (options) => {
+        starts.push(1);
+        return X11Helper.start({
+          ...options,
+          command: FAKE_HELPER,
+          env: { ...options.env, FAKE_MODE: "ready", FAKE_HANG_INPUT: "1" },
+        });
+      },
+    });
+    const helper = await helperOf(backend);
+    const abort = new AbortController();
+    const typing = backend.act(
+      { type: "type", text: "a long text" },
+      { deskId: "d", signal: abort.signal, paths: {} },
+    );
+    await Bun.sleep(50);
+    const aborted = Date.now();
+    abort.abort();
+    const result = await typing;
+    expect(result.ok).toBe(false);
+    expect(Date.now() - aborted).toBeLessThan(500);
+    expect((helper as unknown as X11Helper).alive).toBe(false);
+    // Nothing was showing: no restart until the next action.
+    await Bun.sleep(100);
+    expect(starts).toHaveLength(1);
+    expect(
+      (
+        await backend.act(
+          { type: "screenshot" },
+          { deskId: "d", signal: new AbortController().signal, paths: {} },
+        )
+      ).ok,
+    ).toBe(true);
+    expect(starts).toHaveLength(2);
+    await backend.close();
+  });
+
+  test("a non-input request keeps the grace period", async () => {
+    const backend = new X11DeskBackend({
+      display: ":99",
+      env: { PATH: process.env.PATH },
+      abortGraceMs: 10_000,
+      start: fakeStarter(),
+    });
+    const helper = (await helperOf(backend)) as unknown as X11Helper;
+    const abort = new AbortController();
+    const hung = helper
+      .request("hang", {}, abort.signal)
+      .catch((e: unknown) => e);
+    abort.abort();
+    expect(await hung).toBeInstanceOf(Error);
+    await Bun.sleep(100);
+    expect(helper.alive).toBe(true);
+    await backend.close();
+  });
+
+  test("while the indicator is up, a helper that exits is restarted at once, at most every 5 s", async () => {
+    const sent: Array<[string, unknown]> = [];
+    const starts: number[] = [];
+    const backend = new X11DeskBackend({
+      display: ":99",
+      env: { PATH: process.env.PATH },
+      start: recordingStarter(sent, starts),
+    });
+    backend.showIndicator({ stewardId: "s", stewardName: "Ops", since: "now" });
+    await Bun.sleep(100);
+    expect(starts).toHaveLength(1);
+    await (await helperOf(backend)).request("die").catch(() => undefined);
+    await Bun.sleep(200);
+    // Restarted without an action, and the indicator is shown again.
+    expect(starts).toHaveLength(2);
+    expect(sent.filter(([op]) => op === "indicator")).toHaveLength(2);
+    // A second exit right away is not restarted (rate limit).
+    await (await helperOf(backend)).request("die").catch(() => undefined);
+    await Bun.sleep(200);
+    expect(starts).toHaveLength(2);
+    await backend.close();
+  });
+});
