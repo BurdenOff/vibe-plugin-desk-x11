@@ -157,9 +157,6 @@ class ContractV3Test(unittest.TestCase):
         self.assertIn("xfce4-screensaver", h.LOCKER_CLASSES)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class FakeStates:
     def __init__(self, names):
@@ -369,6 +366,7 @@ def fake_server(active=None, focus=0, windows=()):
     server = h.DeskServer.__new__(h.DeskServer)
     server.own_windows = set()
     server.hidden = {}
+    server.window_refs = {}
     server.root = FakeRoot(active)
     server.atom = lambda _name: 0
     server.d = FakeDisplay({w.id: w for w in windows}, focus)
@@ -834,3 +832,60 @@ class WalkPidTest(unittest.TestCase):
         h.walk_showing(lambda _n, _r, _name, app, _t, pid: pids.append((app, pid)) or True)
         self.assertIn(("app", 4242), pids)
         self.assertIn(("broken", None), pids)
+
+
+class WindowRefTest(unittest.TestCase):
+    """A `w<id>` ref resolves only once a reply handed it out (BOFF-18577):
+    a version 2 caller never receives one, so it keeps today's refusal."""
+
+    def server_with(self, *windows):
+        server = fake_server(windows=windows)
+        server._client_windows = lambda: list(windows)
+        return server
+
+    def test_a_window_ref_nobody_handed_out_is_unknown(self):
+        editor = FakeWindow(4194305, ("mousepad", "Mousepad"))
+        server = self.server_with(editor)
+        for resolve in (server._window_of_ref, server._ref_point):
+            with self.assertRaises(h.OpError) as caught:
+                resolve("w4194305")
+            self.assertEqual(caught.exception.code, "TARGET_NOT_FOUND")
+            # The version 2 message, word for word.
+            self.assertEqual(caught.exception.message, "ref w4194305 is unknown; take a snapshot first")
+            self.assertEqual(caught.exception.detail, {"matches": 0})
+
+    def test_a_handed_out_window_ref_resolves_until_the_window_goes(self):
+        editor = FakeWindow(4194305, ("mousepad", "Mousepad"))
+        server = self.server_with(editor)
+        server._issue_window_ref(editor)
+        self.assertIs(server._window_of_ref("w4194305"), editor)
+        server._client_windows = lambda: []
+        with self.assertRaises(h.OpError) as caught:
+            server._window_of_ref("w4194305")
+        self.assertEqual(caught.exception.message, "ref w4194305 is no longer a window on this desk")
+
+    def test_the_resolver_refuses_an_unissued_window_ref(self):
+        editor = FakeWindow(77, ("mousepad", "Mousepad"))
+        server = self.server_with(editor)
+        server.scope = None
+        with self.assertRaises(h.OpError) as caught:
+            server._resolve({"by": "ref", "ref": "w77"})
+        self.assertEqual(caught.exception.message, "ref w77 is unknown; take a snapshot first")
+
+    def test_only_the_newest_window_refs_are_kept(self):
+        server = self.server_with()
+        for wid in range(1, h.MAX_WINDOW_REFS + 3):
+            server._issue_window_ref(FakeWindow(wid))
+        self.assertEqual(len(server.window_refs), h.MAX_WINDOW_REFS)
+        self.assertNotIn(1, server.window_refs)
+        self.assertNotIn(2, server.window_refs)
+        self.assertIn(h.MAX_WINDOW_REFS + 2, server.window_refs)
+        # Handing a ref out again makes it the newest.
+        server._issue_window_ref(FakeWindow(3))
+        server._issue_window_ref(FakeWindow(h.MAX_WINDOW_REFS + 3))
+        self.assertIn(3, server.window_refs)
+        self.assertNotIn(4, server.window_refs)
+
+
+if __name__ == "__main__":
+    unittest.main()

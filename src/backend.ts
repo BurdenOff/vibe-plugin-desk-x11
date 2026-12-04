@@ -48,7 +48,9 @@
  *   element's or a window's name, text, value, state, bounds or attributes,
  *   never a secret field's value; `highlight` outlines a target on the screen
  *   and never acts; `snapshot` with options answers the `desk-tree-v1`
- *   format. A window is also a ref, `w<window id>`.
+ *   format. A window is also a ref, `w<window id>`, once a `highlight`
+ *   window match handed it out; any other `w<id>` stays unknown, as it
+ *   always was for a version 2 caller.
  * - `open_app` starts only a registered desktop entry (`apps.ts`), never a
  *   path or a command line, and with an app scope only an approved app.
  * - `sessions()` reports the one X session: display, size, scale and whether
