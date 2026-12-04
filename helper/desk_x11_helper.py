@@ -562,7 +562,21 @@ _XF86_FIRST, _XF86_LAST = 0x1008FF00, 0x1008FFFF
 
 
 def system_shortcut(modifiers: List[int], main: int) -> Optional[str]:
-    """If the desktop handles this combination, a short reason; else None."""
+    """If the desktop handles this combination, a short reason; else None.
+
+    `op_key` holds every key of `modifiers` down in order and then taps
+    `main`, and a shortcut fires on the key-down that completes it, so each
+    prefix counts: Control+Escape+a opens the menu before `a` is pressed."""
+    keys = list(modifiers) + [main]
+    for i in range(len(keys)):
+        reason = _chord_reason(keys[:i], keys[i])
+        if reason:
+            return reason
+    return None
+
+
+def _chord_reason(modifiers: List[int], main: int) -> Optional[str]:
+    """The reason the desktop handles `main` pressed with `modifiers` held."""
     keys = list(modifiers) + [main]
     if _XF86_FIRST <= main <= _XF86_LAST:
         return "a launcher or system key"

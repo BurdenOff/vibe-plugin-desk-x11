@@ -141,6 +141,8 @@ class SystemShortcutTest(unittest.TestCase):
             "Alt+grave",
             "Control+Escape",
             "Control+Shift+Escape",
+            "Control+Escape+a",
+            "Alt+Tab+x",
             "Alt+F1",
             "Alt+F2",
             "Alt+F3",
