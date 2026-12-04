@@ -247,6 +247,48 @@ describe.skipIf(!RUN)("own-machine safety on a real X server (Xvnc)", () => {
     await Bun.sleep(300);
     expect(inputs).toContain("keyboard");
 
+    // Another client holds a pointer and keyboard grab (an open menu, a
+    // drag): the person's input is still seen (XI 2.1 raw events).
+    const grabber = spawn(
+      "python3",
+      [
+        "-c",
+        [
+          "import sys, time",
+          "from Xlib import X, display",
+          "d = display.Display()",
+          "w = d.screen().root",
+          "p = w.grab_pointer(False, X.PointerMotionMask | X.ButtonPressMask, X.GrabModeAsync, X.GrabModeAsync, X.NONE, X.NONE, X.CurrentTime)",
+          "k = w.grab_keyboard(False, X.GrabModeAsync, X.GrabModeAsync, X.CurrentTime)",
+          "d.sync()",
+          "print(p, k, flush=True)",
+          "time.sleep(30)",
+        ].join("\n"),
+      ],
+      {
+        env: { ...process.env, DISPLAY: display },
+        stdio: ["ignore", "pipe", "inherit"],
+      },
+    );
+    try {
+      const grabbed = await new Promise<string>((resolve) => {
+        grabber.stdout?.once("data", (chunk: Buffer) =>
+          resolve(chunk.toString("utf8").trim()),
+        );
+      });
+      expect(grabbed).toBe("0 0"); // GrabSuccess for both
+      inputs.length = 0;
+      rfb.pointer(150, 150);
+      rfb.key(KEYSYM.a, true);
+      rfb.key(KEYSYM.a, false);
+      await Bun.sleep(400);
+      expect(inputs).toContain("pointer");
+      expect(inputs).toContain("keyboard");
+    } finally {
+      grabber.kill("SIGTERM");
+    }
+    await Bun.sleep(200);
+
     // Nobody listens any more: the watch stops.
     stop();
     await Bun.sleep(300);

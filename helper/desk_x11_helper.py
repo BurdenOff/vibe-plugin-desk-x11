@@ -1038,10 +1038,21 @@ class Controls(threading.Thread):
         if on:
             if not self.d.has_extension("XInputExtension"):
                 raise offline("the X server has no XInput extension, so the person's input cannot be seen")
-            version = self.d.xinput_query_version()
+            self.xi_opcode = self.d.query_extension("XInputExtension").major_opcode
+            # Announce XI 2.2 (python-xlib's own query asks for 2.0): from 2.1
+            # the server sends raw events also while another client grabs the
+            # pointer or keyboard (an open menu, a drag), which the person's
+            # input during a grab must not escape.
+            version = xinput.XIQueryVersion(
+                display=self.d.display, opcode=self.xi_opcode, major_version=2, minor_version=2
+            )
             if version.major_version < 2:
                 raise offline("the X server's XInput is older than 2.0, so the person's input cannot be seen")
-            self.xi_opcode = self.d.query_extension("XInputExtension").major_opcode
+            if version.major_version == 2 and version.minor_version < 1:
+                emit(
+                    "notice",
+                    message="the X server's XInput is 2.0: the person's input while a menu or drag holds a grab is not seen",
+                )
             self.xtest_devices = self._xtest_devices()
             mask = xinput.RawKeyPressMask | xinput.RawButtonPressMask | xinput.RawMotionMask
         else:

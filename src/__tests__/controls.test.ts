@@ -186,6 +186,27 @@ describe("X11DeskBackend own-machine safety", () => {
     await backend.close();
   });
 
+  test("a watch that cannot start is a notice, so the person can see it", async () => {
+    const events: HelperEvent[] = [];
+    const backend = new X11DeskBackend({
+      display: ":99",
+      env: { PATH: process.env.PATH },
+      start: fakeStarter("fatal"),
+      onEvent: (event) => void events.push(event),
+    });
+    const stop = backend.onUserInput(() => undefined);
+    await Bun.sleep(150);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ event: "notice" });
+    expect((events[0] as { message: string }).message).toStartWith(
+      "pause on input is not working:",
+    );
+    stop(); // turning it off fails quietly
+    await Bun.sleep(150);
+    expect(events).toHaveLength(1);
+    await backend.close();
+  });
+
   test("indicator and input calls do not throw when the helper cannot start", async () => {
     const backend = new X11DeskBackend({
       display: ":99",

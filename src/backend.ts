@@ -605,8 +605,19 @@ export class X11DeskBackend implements DeskBackend {
     const on = this.inputListeners.size > 0;
     void this.ensureHelper()
       .then((helper) => helper.request("watch_input", { on }))
-      .catch(() => {
-        /* the helper is down; a restarted one is told again */
+      .catch((err: unknown) => {
+        // A restarted helper is told again; until then the person should
+        // know that their input does not pause anything.
+        if (on && !this.closed) {
+          this.options.onEvent?.({
+            event: "notice",
+            message:
+              `pause on input is not working: ${err instanceof Error ? err.message : String(err)}`.slice(
+                0,
+                500,
+              ),
+          });
+        }
       });
   }
 
