@@ -8,6 +8,10 @@
  * connection, the keyboard map and the AT-SPI registry open between actions,
  * so a click costs about a millisecond.
  *
+ * The helper also sends event lines of its own, without an id (S-16567):
+ * the kill hotkey, the person's own input while `watch_input` is on, and
+ * notices (see {@link HelperEvent}).
+ *
  * Requests run one at a time, in order. A request whose signal aborts is
  * answered at once with an error; if the helper has not answered it within
  * `abortGraceMs` either, the helper is presumed stuck and is killed, and the
@@ -96,6 +100,46 @@ export interface HelperInfo {
 
 export type HelperReply = Record<string, unknown>;
 
+/** A line the helper sends on its own, not as an answer (S-16567). */
+export type HelperEvent =
+  | {
+      /** The person pressed the kill hotkey Ctrl+Alt+Shift+K. */
+      event: "kill";
+      source: "hotkey";
+    }
+  | {
+      /**
+       * The person's own input while `watch_input` is on. Input from the
+       * XTEST devices (every injected event, this helper's own included) is
+       * never reported.
+       */
+      event: "input";
+      kind: "pointer" | "keyboard";
+    }
+  | {
+      /** Something the person should know, for example a taken kill hotkey. */
+      event: "notice";
+      message: string;
+    };
+
+/** The event in a protocol line, or null when the line is not one. */
+export function parseHelperEvent(
+  line: Record<string, unknown>,
+): HelperEvent | null {
+  if ("id" in line) return null;
+  if (line["event"] === "kill") return { event: "kill", source: "hotkey" };
+  if (
+    line["event"] === "input" &&
+    (line["kind"] === "pointer" || line["kind"] === "keyboard")
+  ) {
+    return { event: "input", kind: line["kind"] };
+  }
+  if (line["event"] === "notice" && typeof line["message"] === "string") {
+    return { event: "notice", message: line["message"].slice(0, 500) };
+  }
+  return null;
+}
+
 export interface HelperOptions {
   /** The command that starts the helper, e.g. ["/usr/bin/python3", "-I", "<script>"]. */
   command: readonly string[];
@@ -105,6 +149,8 @@ export interface HelperOptions {
   startTimeoutMs?: number;
   /** After an abort, how long to wait for the late answer before killing the helper. */
   abortGraceMs?: number;
+  /** Called for every event line (kill hotkey, the person's input, notices). */
+  onEvent?: (event: HelperEvent) => void;
 }
 
 export const HELPER_LIMITS = {
@@ -296,6 +342,17 @@ export class X11Helper {
       return; // not protocol output; ignored
     }
     if (!isRecord(parsed)) return;
+    // Events can come before the ready line too (a notice that the kill
+    // hotkey is taken, from the controls thread).
+    const event = parseHelperEvent(parsed);
+    if (event) {
+      try {
+        this.options.onEvent?.(event);
+      } catch {
+        // A listener's failure must not stop the helper's replies.
+      }
+      return;
+    }
     if (this.onReady) {
       this.onReady(parsed);
       return;

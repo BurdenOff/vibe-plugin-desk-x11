@@ -33,6 +33,30 @@ backend, which starts only a registered desktop entry (src/apps.ts).
 Contract v3 operations refuse with DESK_UNAVAILABLE while the screen is
 locked. A failed target lookup carries "detail": {"matches": 0}.
 
+Own-machine safety (BOFF-16567, S-16567), on a second X connection of its
+own (the controls thread, `Controls`), so it works while a request runs:
+  indicator    {"state": {"stewardName", "since"} | null}: an orange,
+               click-through border around the screen and a label at the
+               top, "Steward <name> is in control. Stop: Ctrl+Alt+Shift+K";
+               null takes it down
+  watch_input  {"on": bool}: while on, the person's own mouse and keyboard
+               input is reported as events (below)
+and the kill hotkey Ctrl+Alt+Shift+K, held for as long as the helper runs.
+
+Events, sent at any time without an id:
+  {"event": "kill", "source": "hotkey"}    the person pressed the kill hotkey
+  {"event": "input", "kind": "pointer" | "keyboard"}
+                                           the person's own input while
+                                           watch_input is on: XInput2 raw
+                                           events, leaving out the XTEST
+                                           devices that every injected event
+                                           (this helper's own included)
+                                           comes from; at most one per kind
+                                           every 100 ms
+  {"event": "notice", "message": "..."}    something the person should know,
+                                           for example a kill hotkey that
+                                           another program holds
+
 Dependencies: python3-xlib (X protocol, XTEST) and, for snapshots, refs and
 secret masking, the AT-SPI GObject bindings (python3-gi, gir1.2-atspi-2.0)
 with a session D-Bus. Without AT-SPI the server still starts: point and
@@ -46,8 +70,10 @@ import json
 import os
 import re
 import selectors
+import queue
 import struct
 import sys
+import threading
 import time
 import zlib
 from contextlib import contextmanager
@@ -57,7 +83,7 @@ try:
     from Xlib import X, XK, Xatom
     from Xlib import display as xdisplay
     from Xlib import error as xerror
-    from Xlib.ext import xtest
+    from Xlib.ext import xinput, xtest
     from Xlib.protocol import event as xevent
 
     XLIB_ERROR: Optional[str] = None
@@ -118,6 +144,32 @@ HIGHLIGHT_BORDER = 3
 HIGHLIGHT_COLOUR = "orange red"
 # window_state waits this long for the window manager to apply a state.
 STATE_SETTLE_S = 1.0
+
+# Own-machine safety (BOFF-16567, S-16567).
+INDICATOR_BORDER = 4
+INDICATOR_RGB = (255, 140, 0)
+INDICATOR_MAX_NAME = 60
+# The indicator is raised above other windows this often.
+INDICATOR_RAISE_S = 1.0
+KILL_HOTKEY_LABEL = "Ctrl+Alt+Shift+K"
+# A held hotkey repeats; one kill per this many seconds is enough.
+KILL_REPEAT_S = 0.5
+# At most one input event per kind in this many seconds.
+INPUT_REPORT_S = 0.1
+# How long a request waits for the controls thread.
+CONTROLS_TIMEOUT_S = 5.0
+LABEL_FONTS = (
+    "-misc-fixed-bold-r-normal--13-*-*-*-*-*-iso8859-1",
+    "-*-helvetica-bold-r-normal--14-*-*-*-*-*-iso8859-1",
+    "fixed",
+)
+# XInput2 raw event types and the bytes after the generic event header:
+# deviceid (CARD16), time (CARD32), detail (CARD32), sourceid (CARD16).
+GENERIC_EVENT = 35  # X.GenericEvent; older python-xlib lacks the name
+XI_RAW_KEY_PRESS = 13
+XI_RAW_BUTTON_PRESS = 15
+XI_RAW_MOTION = 17
+RAW_EVENT_HEAD = struct.Struct("=HIIH")
 GET_WHATS = ("text", "value", "name", "state", "bounds", "attributes")
 WINDOW_STATES = ("normal", "minimized", "maximized")
 # Screen lockers that draw a window over the whole screen, by WM_CLASS.
@@ -305,6 +357,61 @@ def element_in_scope(
 # ---------------------------------------------------------------------------
 # Pure helpers (unit tested in test_desk_x11_helper.py)
 # ---------------------------------------------------------------------------
+
+
+def indicator_text(name: Any) -> str:
+    """The label: printable ASCII only (the core font has no more), clipped."""
+    raw = name.strip() if isinstance(name, str) else ""
+    clean = "".join(c if 32 <= ord(c) < 127 else "?" for c in raw)[:INDICATOR_MAX_NAME]
+    return f"Steward {clean or 'A Steward'} is in control. Stop: {KILL_HOTKEY_LABEL}"
+
+
+def indicator_strips(width: int, height: int, border: int = INDICATOR_BORDER) -> List[Tuple[int, int, int, int]]:
+    """The four border strips (x, y, w, h) around a screen."""
+    return [
+        (0, 0, width, border),
+        (0, height - border, width, border),
+        (0, 0, border, height),
+        (width - border, 0, border, height),
+    ]
+
+
+def raw_input_kind(evtype: int, data: Any, xtest_devices: frozenset) -> Optional[str]:
+    """The kind of the person's own input in an XInput2 raw event, or None.
+
+    None for other event types, for a body too short to read, and for input
+    from an XTEST device: XTEST is how a program injects input, so that is
+    this helper's own clicks and keys, a live-view takeover, or another
+    program, never the person."""
+    if evtype == XI_RAW_KEY_PRESS:
+        kind = "keyboard"
+    elif evtype in (XI_RAW_BUTTON_PRESS, XI_RAW_MOTION):
+        kind = "pointer"
+    else:
+        return None
+    if not isinstance(data, (bytes, bytearray)) or len(data) < RAW_EVENT_HEAD.size:
+        return None
+    _device, _time, _detail, source = RAW_EVENT_HEAD.unpack_from(bytes(data))
+    if source in xtest_devices:
+        return None
+    return kind
+
+
+class Throttle:
+    """At most one report per key every `every` seconds."""
+
+    def __init__(self, every: float, clock: Callable[[], float] = time.monotonic) -> None:
+        self.every = every
+        self.clock = clock
+        self.last: Dict[str, float] = {}
+
+    def due(self, key: str) -> bool:
+        now = self.clock()
+        last = self.last.get(key)
+        if last is not None and now - last < self.every:
+            return False
+        self.last[key] = now
+        return True
 
 
 def encode_png(width: int, height: int, rgb: bytes) -> bytes:
@@ -679,6 +786,271 @@ def secret_rects() -> Tuple[List[Tuple[int, int, int, int]], bool]:
 # ---------------------------------------------------------------------------
 
 
+class Controls(threading.Thread):
+    """The indicator, the kill hotkey and the input watch (BOFF-16567,
+    S-16567) on their own X connection and thread, so the hotkey and the
+    person's input are seen while a request runs on the main connection.
+
+    Requests reach the thread through a queue and a wake-up pipe and wait for
+    it (`call`). The windows it creates are reported through `own`, so the
+    main connection leaves them out of window layers, lock checks and app
+    lookups, as it does the highlight outline."""
+
+    def __init__(self, own: Callable[[int, bool], None]) -> None:
+        super().__init__(name="desk-controls", daemon=True)
+        self.own = own
+        self.d = xdisplay.Display()
+        self.screen = self.d.screen()
+        self.root = self.screen.root
+        self.width = self.screen.width_in_pixels
+        self.height = self.screen.height_in_pixels
+        self.commands: "queue.SimpleQueue[Tuple[Callable[[], Any], queue.SimpleQueue]]" = queue.SimpleQueue()
+        self.wake_r, self.wake_w = os.pipe()
+        self.windows: List[Any] = []
+        self.label: Optional[Any] = None
+        self.label_text = ""
+        self.font: Optional[Any] = None
+        self.gc: Optional[Any] = None
+        self.next_raise = 0.0
+        self.watching = False
+        self.xi_opcode: Optional[int] = None
+        self.xtest_devices: frozenset = frozenset()
+        self.throttle = Throttle(INPUT_REPORT_S)
+        self.last_kill = 0.0
+        self.kill_code = 0
+        self.orange = self._colour(INDICATOR_RGB)
+
+    # -- requests from the main thread -------------------------------------
+
+    def call(self, fn: Callable[[], Any]) -> Any:
+        """Run `fn` on the controls thread and return its result."""
+        done: "queue.SimpleQueue[Tuple[bool, Any]]" = queue.SimpleQueue()
+        self.commands.put((fn, done))
+        os.write(self.wake_w, b"x")
+        try:
+            ok, value = done.get(timeout=CONTROLS_TIMEOUT_S)
+        except queue.Empty:
+            raise offline("the Steward indicator did not answer") from None
+        if not ok:
+            raise value
+        return value
+
+    def show(self, state: Optional[Dict[str, Any]]) -> None:
+        if state is None:
+            self.call(self._hide)
+        else:
+            text = indicator_text(state.get("stewardName"))
+            self.call(lambda: self._show(text))
+
+    def watch(self, on: bool) -> None:
+        self.call(lambda: self._watch(on))
+
+    # -- the thread ----------------------------------------------------------
+
+    def run(self) -> None:
+        # Grabbed here, not in __init__: a notice that the hotkey is taken
+        # must not come before the main thread's ready line.
+        try:
+            self._grab_hotkey()
+        except Exception as exc:  # noqa: BLE001 - the rest still works
+            emit("notice", message=f"the kill hotkey could not be set up: {str(exc)[:160]}")
+        sel = selectors.DefaultSelector()
+        sel.register(self.d.fileno(), selectors.EVENT_READ, "x")
+        sel.register(self.wake_r, selectors.EVENT_READ, "wake")
+        while True:
+            try:
+                self._events()
+                timeout = None
+                if self.windows:
+                    now = time.monotonic()
+                    if now >= self.next_raise:
+                        self._raise()
+                        self.next_raise = now + INDICATOR_RAISE_S
+                    timeout = max(0.0, self.next_raise - time.monotonic())
+                for key, _ in sel.select(timeout):
+                    if key.data == "wake":
+                        os.read(self.wake_r, 4096)
+                self._commands()
+            except (xerror.ConnectionClosedError, BrokenPipeError, ConnectionError):
+                return  # the X server went away; the main connection reports it
+            except Exception as exc:  # noqa: BLE001 - keep the kill hotkey alive
+                emit("notice", message=f"the Steward controls hit an error: {str(exc)[:160]}")
+
+    def _commands(self) -> None:
+        while True:
+            try:
+                fn, done = self.commands.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                done.put((True, fn()))
+            except Exception as exc:  # noqa: BLE001 - handed back to the caller
+                done.put((False, exc if isinstance(exc, OpError) else offline(str(exc)[:200])))
+
+    def _events(self) -> None:
+        while self.d.pending_events():
+            ev = self.d.next_event()
+            if ev.type == X.KeyPress and ev.detail == self.kill_code and self.kill_code:
+                now = time.monotonic()
+                if now - self.last_kill >= KILL_REPEAT_S:
+                    self.last_kill = now
+                    emit("kill", source="hotkey")
+            elif ev.type == X.Expose and self.label is not None and ev.window.id == self.label.id:
+                self._draw_label()
+            elif ev.type == GENERIC_EVENT and self.watching and getattr(ev, "extension", None) == self.xi_opcode:
+                kind = raw_input_kind(getattr(ev, "evtype", -1), getattr(ev, "data", None), self.xtest_devices)
+                if kind is not None and self.throttle.due(kind):
+                    emit("input", kind=kind)
+
+    # -- the kill hotkey -----------------------------------------------------
+
+    def _grab_hotkey(self) -> None:
+        code = self.d.keysym_to_keycode(XK.string_to_keysym("k"))
+        if not code:
+            emit("notice", message="the kill hotkey has no key on this keyboard; stop with `vibe desk kill`")
+            return
+        base = X.ControlMask | X.Mod1Mask | X.ShiftMask
+        catch = xerror.CatchError(xerror.BadAccess)
+        # NumLock (Mod2) and CapsLock (Lock) must not stop the hotkey.
+        for extra in (0, X.LockMask, X.Mod2Mask, X.LockMask | X.Mod2Mask):
+            self.root.grab_key(code, base | extra, False, X.GrabModeAsync, X.GrabModeAsync, onerror=catch)
+        self.d.sync()
+        if catch.get_error():
+            emit(
+                "notice",
+                message=f"the kill hotkey {KILL_HOTKEY_LABEL} is taken by another program; stop with `vibe desk kill`",
+            )
+            return
+        self.kill_code = code
+
+    # -- the indicator -------------------------------------------------------
+
+    def _colour(self, rgb: Tuple[int, int, int]) -> int:
+        try:
+            r, g, b = rgb
+            return self.screen.default_colormap.alloc_color(r * 257, g * 257, b * 257).pixel
+        except Exception:  # noqa: BLE001 - a read-only colour map
+            return self.screen.white_pixel
+
+    def _overlay(self, x: int, y: int, w: int, h: int, events: int = 0) -> Any:
+        window = self.root.create_window(
+            x, y, max(1, w), max(1, h), 0, self.screen.root_depth,
+            X.InputOutput, X.CopyFromParent,
+            background_pixel=self.orange, override_redirect=1, event_mask=events,
+        )
+        try:
+            from Xlib.ext import shape
+
+            # An empty input region: clicks go through to the app below.
+            window.shape_rectangles(shape.SO.Set, shape.SK.Input, X.Unsorted, 0, 0, [])
+        except Exception:  # noqa: BLE001 - no SHAPE: the strips are thin, the label small
+            pass
+        self.own(window.id, True)
+        self.windows.append(window)
+        return window
+
+    def _load_font(self) -> Any:
+        if self.font is None:
+            for name in LABEL_FONTS:
+                if self.d.list_fonts(name, 1):
+                    self.font = self.d.open_font(name)
+                    break
+        return self.font
+
+    def _show(self, text: str) -> None:
+        if self.windows and text == self.label_text:
+            self._raise()
+            return
+        self._hide()
+        for x, y, w, h in indicator_strips(self.width, self.height):
+            self._overlay(x, y, w, h)
+        font = self._load_font()
+        if font is not None:
+            extents = font.query_text_extents(text.encode("ascii"))
+            text_w = extents.overall_width
+            text_h = extents.font_ascent + extents.font_descent
+        else:
+            text_w, text_h = 7 * len(text), 13
+        w, h = min(self.width, text_w + 24), text_h + 10
+        self.label = self._overlay((self.width - w) // 2, INDICATOR_BORDER, w, h, X.ExposureMask)
+        self.label_text = text
+        self.gc = self.label.create_gc(
+            foreground=self.screen.black_pixel,
+            background=self.orange,
+            **({"font": font} if font is not None else {}),
+        )
+        for window in self.windows:
+            window.map()
+        self._raise()
+        self.d.sync()
+        self._draw_label()
+
+    def _draw_label(self) -> None:
+        if self.label is None or self.gc is None:
+            return
+        font = self.font
+        ascent = font.query().font_ascent if font is not None else 10
+        try:
+            self.label.draw_text(self.gc, 12, 5 + ascent, self.label_text.encode("ascii"))
+            self.d.flush()
+        except xerror.XError:
+            pass
+
+    def _raise(self) -> None:
+        for window in self.windows:
+            try:
+                window.configure(stack_mode=X.Above)
+            except xerror.XError:
+                pass
+        self.d.flush()
+
+    def _hide(self) -> None:
+        for window in self.windows:
+            self.own(window.id, False)
+            try:
+                window.destroy()
+            except xerror.XError:
+                pass
+        self.windows = []
+        self.label = None
+        self.label_text = ""
+        if self.gc is not None:
+            try:
+                self.gc.free()
+            except xerror.XError:
+                pass
+            self.gc = None
+        self.d.flush()
+
+    # -- the input watch -----------------------------------------------------
+
+    def _xtest_devices(self) -> frozenset:
+        info = self.d.xinput_query_device(xinput.AllDevices)
+        return frozenset(
+            dev.deviceid
+            for dev in info.devices
+            if "XTEST" in (dev.name.decode("utf-8", "replace") if isinstance(dev.name, bytes) else str(dev.name))
+        )
+
+    def _watch(self, on: bool) -> None:
+        if on == self.watching:
+            return
+        if on:
+            if not self.d.has_extension("XInputExtension"):
+                raise offline("the X server has no XInput extension, so the person's input cannot be seen")
+            version = self.d.xinput_query_version()
+            if version.major_version < 2:
+                raise offline("the X server's XInput is older than 2.0, so the person's input cannot be seen")
+            self.xi_opcode = self.d.query_extension("XInputExtension").major_opcode
+            self.xtest_devices = self._xtest_devices()
+            mask = xinput.RawKeyPressMask | xinput.RawButtonPressMask | xinput.RawMotionMask
+        else:
+            mask = 0
+        self.root.xinput_select_events([(xinput.AllMasterDevices, mask)])
+        self.d.sync()
+        self.watching = on
+
+
 class DeskServer:
     def __init__(self) -> None:
         self.d = xdisplay.Display()
@@ -715,6 +1087,41 @@ class DeskServer:
         # section 2).
         self.window_refs: Dict[int, None] = {}
         self._load_keymap()
+        # The indicator, kill hotkey and input watch (S-16567). Without a
+        # second connection the desk still works; those operations refuse.
+        self.controls: Optional[Controls] = None
+        self.controls_error: Optional[str] = None
+        try:
+            self.controls = Controls(self._own_window)
+            self.controls.start()
+        except Exception as exc:  # noqa: BLE001 - reported per request
+            self.controls_error = f"the Steward controls could not start: {str(exc)[:160]}"
+
+    def _own_window(self, wid: int, mine: bool) -> None:
+        """The controls thread's windows (indicator): left out like the outline."""
+        if mine:
+            self.own_windows.add(wid)
+        else:
+            self.own_windows.discard(wid)
+
+    def _controls(self) -> "Controls":
+        if self.controls is None:
+            raise offline(self.controls_error or "the Steward controls are not running")
+        return self.controls
+
+    def op_indicator(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        state = req.get("state")
+        if state is not None and not isinstance(state, dict):
+            raise not_found("state must be an object or null")
+        self._controls().show(state)
+        return {}
+
+    def op_watch_input(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        on = req.get("on")
+        if not isinstance(on, bool):
+            raise not_found("on must be true or false")
+        self._controls().watch(on)
+        return {"watching": on}
 
     # -- keyboard ---------------------------------------------------------
 
@@ -2287,6 +2694,8 @@ class DeskServer:
         "get": op_get,
         "highlight": op_highlight,
         "tree": op_tree,
+        "indicator": op_indicator,
+        "watch_input": op_watch_input,
     }
 
     # Contract v3 operations: refused while the screen is locked (section 9).
@@ -2309,12 +2718,25 @@ class DeskServer:
             self.scope = None
 
 
+# Replies (main thread) and events (controls thread) share stdout.
+WRITE_LOCK = threading.Lock()
+
+
 def write_line(payload: Dict[str, Any]) -> None:
     data = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
     view = memoryview(data)
-    while view:
-        written = os.write(1, view)
-        view = view[written:]
+    with WRITE_LOCK:
+        while view:
+            written = os.write(1, view)
+            view = view[written:]
+
+
+def emit(event: str, **fields: Any) -> None:
+    """Send an event line (no id). Never raises: stdout may be gone."""
+    try:
+        write_line({"event": event, **fields})
+    except OSError:
+        pass
 
 
 def fatal(message: str) -> None:

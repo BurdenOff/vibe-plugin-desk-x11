@@ -34,9 +34,15 @@ import { createLifecycleHooks } from "@vibecontrols/plugin-sdk/lifecycle";
 import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 
 import { type HelperStarter, X11DeskBackend } from "./backend.js";
+import type { HelperEvent } from "./helper.js";
 import { resolveDisplay } from "./display.js";
 
 const PLUGIN_NAME = "desk-x11";
+
+/** The desk meta's `desk`/`kill` service (vibe-plugin-desk, BOFF-16567). */
+interface DeskKillService {
+  kill(source: string): void;
+}
 const PLUGIN_PACKAGE_NAME = "@vibecontrols/vibe-plugin-desk-x11";
 const PLUGIN_VERSION = getPluginVersion();
 
@@ -112,7 +118,28 @@ export function createDeskX11Plugin(
           await read(DESK_X11_CONFIG.display),
           env,
         );
+        // The kill hotkey presses the desk meta's kill switch. Only pressing
+        // is offered: releasing it stays with the person (`vibe desk resume`).
+        const onEvent = (event: Exclude<HelperEvent, { event: "input" }>) => {
+          if (event.event === "notice") {
+            log.warn(event.message);
+            return;
+          }
+          const kill = host.serviceRegistry?.getService?.<DeskKillService>(
+            "desk",
+            "kill",
+          );
+          if (!kill) {
+            log.error(
+              "the kill hotkey was pressed but the desk plugin is not loaded; run `vibe desk kill`",
+            );
+            return;
+          }
+          log.warn("kill switch pressed on this machine (hotkey)");
+          kill.kill("x11-hotkey");
+        };
         const candidate = new X11DeskBackend({
+          onEvent,
           display,
           python: (await read(DESK_X11_CONFIG.python)) ?? defaultPython(),
           env,
@@ -181,6 +208,8 @@ export {
   UNMASKED_WARNING,
   X11_ACTIONS,
   type X11AppInfo,
+  type X11IndicatorState,
+  type X11UserInput,
   X11_LIMITS,
   X11_TARGET_KINDS,
   X11DeskBackend,
@@ -194,7 +223,9 @@ export {
 } from "./display.js";
 export {
   HelperError,
+  type HelperEvent,
   type HelperInfo,
+  parseHelperEvent,
   X11Helper,
   X11UnavailableError,
 } from "./helper.js";

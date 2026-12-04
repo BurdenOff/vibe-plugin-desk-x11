@@ -12,10 +12,12 @@
 #      desk guard against a real GTK window on that display;
 #   3. src/__tests__/meta.x11.test.ts, the desk meta's app allow list
 #      (vibe-plugin-desk safety layer) on top of the real backend;
-#   4. src/__tests__/v3.x11.test.ts, the desk contract v3 actions (P2-05x).
+#   4. src/__tests__/v3.x11.test.ts, the desk contract v3 actions (P2-05x);
+#   5. src/__tests__/controls.x11.test.ts, the indicator, the person's input
+#      and the kill hotkey (S-16567) on its own Xvnc (skipped without Xvnc).
 # Extra arguments go to `bun test`.
 #
-# Packages (Ubuntu/Debian): xvfb dbus at-spi2-core python3-xlib python3-gi
+# Packages (Ubuntu/Debian): xvfb tigervnc-standalone-server dbus at-spi2-core python3-xlib python3-gi
 # gir1.2-atspi-2.0 gir1.2-gtk-3.0. CI installs the same set
 # (.github/workflows/pr-check.yml, job `x11`); --docker uses
 # scripts/x11-test.Dockerfile, which lists them too.
@@ -86,4 +88,4 @@ python3 -m unittest discover -s helper -p 'test_*.py'
 export DESK_X11_TEST_DISPLAY="$DISPLAY"
 export NO_AT_BRIDGE=0
 export GTK_A11Y=atspi
-dbus-run-session -- bun test src/__tests__/x11.test.ts src/__tests__/meta.x11.test.ts src/__tests__/v3.x11.test.ts --timeout 60000 "$@"
+dbus-run-session -- bun test src/__tests__/x11.test.ts src/__tests__/meta.x11.test.ts src/__tests__/v3.x11.test.ts src/__tests__/controls.x11.test.ts --timeout 60000 "$@"

@@ -90,6 +90,14 @@ The check and the click (or wheel) run under one X server grab, and so do the wi
 
 **Limit: WM_CLASS is not a verified identity.** Every X client sets its own WM_CLASS, and any program connected to the display can claim any name, for example `Mousepad`. The allow list therefore keeps a well-behaved Steward to the apps the person approved, and stops it from acting in an app by mistake. It does not tell apart two programs that claim the same WM_CLASS, and it cannot stop a program that is already running as the person from posing as an approved app. `_NET_WM_PID` does not help, because the client sets that property too. X11 has no isolation between clients of the same user: any of them can read the screen and send input to any window. Approve only apps on a machine whose other programs you trust, and use a cloud desk or a separate user session for anything you would not let every program on the machine see.
 
+### Indicator, kill hotkey and pause on input (BOFF-16567, S-16567)
+
+These run on a second X connection and thread inside the helper, so they work while an action runs.
+
+- **Indicator.** While a Steward is in control, an orange border around the screen and a label at the top, "Steward <name> is in control. Stop: Ctrl+Alt+Shift+K". They are override-redirect windows with an empty input region (SHAPE), so clicks go through them, the window manager never moves or focuses them, and the app allow list, lock check and app lookups never see them. They are raised again every second, and come back if the helper restarts. The name is shown in printable ASCII (the X core font has no more).
+- **Kill hotkey.** Ctrl+Alt+Shift+K (also with Caps Lock or Num Lock on) presses the desk meta's kill switch (source `x11-hotkey`) for as long as the agent runs, also while an action is running. Releasing it stays with the person (`vibe desk resume`). If another program already holds the key, the agent log says so and `vibe desk kill` still works.
+- **Pause on your input.** While a session is active and the person's `vibe desk pause-on-input` setting is on for its kind (off for Steward sessions by default, on for FluidGrids sessions), the helper selects XInput2 raw events on the root window and reports the person's own mouse and keyboard input to the desk meta, which pauses the session at once (`desk.session` `ended`, reason `preempted`). Input from the XTEST devices ("Virtual core XTEST pointer" and "keyboard") is left out: XTEST is how this desk, a live-view takeover and any other program inject input. Input through a VNC server that is its own X server (TigerVNC `Xvnc`, as on the Ubuntu test desk) or through Xorg's input drivers is the person's. A VNC server that injects through XTEST into another X server (`x11vnc`) looks like a program, so a person working through it does not pause anything. Needs XInput 2.0 or later; without it the meta's subscription fails and the agent log says why.
+
 ### Desk contract v3
 
 Since P2-05x the provider implements its part of desk contract v3 (fluidgrids-specs `product/specs/rpa/contracts/desk-contract-v3.md`, `@vibecontrols/plugin-sdk` 2026.1203.4 or later). These actions reach it only through a desk meta whose guard speaks v3; a version 2 caller sees none of them.
@@ -135,7 +143,7 @@ Starting `import` and `xdotool` for every action costs 194 to 372 ms (spike 1, B
 ## Requirements
 
 - Linux with an X display: Xvfb, Xorg or XWayland. Pure Wayland is not supported.
-- Python 3 with python3-xlib, and the XTEST extension on the X server.
+- Python 3 with python3-xlib, and the XTEST extension on the X server. Pause on input needs XInput 2.0 (every current X server has it); the indicator uses SHAPE when the server has it.
 - For snapshots, refs and secret masking: python3-gi, gir1.2-atspi-2.0, at-spi2-core and a session D-Bus.
 
 On Ubuntu or Debian:
@@ -163,10 +171,10 @@ Set with `vibe config --set <key>=<value>`, for example `vibe config --set desk-
 bun install
 bun run sanity            # format, lint, type check, build, unit tests
 bun run test:x11          # the common desk API against a fresh Xvfb
-bun run test:x11 --docker # the same in an Ubuntu 24.04 container
+bun run test:x11 --docker # the same in an Ubuntu 24.04 container (mounts the host's bun binary; pass the real binary, not a shim)
 ```
 
-`bun run test:x11` starts Xvfb on a free display and a private session D-Bus, runs the helper's Python unit tests, then drives a GTK test window through the desk guard: snapshot refs, clicks, typing, keys, scrolling, the clipboard, masking, files, shell and the refusal to start without a display. It then runs the desk meta's own-machine safety layer (`vibe-plugin-desk`, a dev dependency) on top of the real backend with two plain X windows, and checks that an action runs in the approved app, is refused in another app, and is refused when no app is in front. Without `DESK_X11_TEST_DISPLAY`, as in `bun run sanity`, those tests are skipped. CI runs them in the `X11 desk tests (Xvfb)` job.
+`bun run test:x11` starts Xvfb on a free display and a private session D-Bus, runs the helper's Python unit tests, then drives a GTK test window through the desk guard: snapshot refs, clicks, typing, keys, scrolling, the clipboard, masking, files, shell and the refusal to start without a display. It then runs the desk meta's own-machine safety layer (`vibe-plugin-desk`, a dev dependency) on top of the real backend with two plain X windows, and checks that an action runs in the approved app, is refused in another app, and is refused when no app is in front. Last, `controls.x11.test.ts` starts its own TigerVNC `Xvnc` and drives it with a minimal RFB client, as a person reaches the Ubuntu test desk: the indicator's pixels, input over VNC reported within 500 ms while the desk's own XTEST clicks and typing are not, and the kill hotkey (skipped without `Xvnc`, package `tigervnc-standalone-server`). Without `DESK_X11_TEST_DISPLAY`, as in `bun run sanity`, those tests are skipped. CI runs them in the `X11 desk tests (Xvfb)` job.
 
 ## License
 
