@@ -150,6 +150,14 @@ process.stdin.on("data", (chunk: Buffer) => {
       });
       continue;
     }
+    // FAKE_HANG_INPUT=1: input operations never answer, like a long typing
+    // action that is still running (S-16567).
+    if (
+      process.env.FAKE_HANG_INPUT === "1" &&
+      ["click", "type", "key", "scroll"].includes(String(req.op))
+    ) {
+      continue;
+    }
     switch (req.op) {
       case "session":
         write({

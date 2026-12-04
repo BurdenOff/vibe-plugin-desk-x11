@@ -397,6 +397,9 @@ function unmaskedWarning(reason: string): string {
   return `${UNMASKED_WARNING}: ${text || "the accessibility tree (AT-SPI) is unavailable"}`;
 }
 
+/** Least time between two restarts of a helper that exited on its own (S-16567). */
+const RESTART_EVERY_MS = 5_000;
+
 export class X11DeskBackend implements DeskBackend {
   readonly kind = "x11";
   readonly actions: readonly DeskActionType[] = X11_ACTIONS;
@@ -410,6 +413,8 @@ export class X11DeskBackend implements DeskBackend {
   private closed = false;
   private readonly env: Record<string, string>;
   private helperStarts = 0;
+  /** When a helper was last restarted by {@link onHelperExit}. */
+  private lastRestart = 0;
   /** The indicator the meta last asked for; a restarted helper shows it again. */
   private indicator: X11IndicatorState | null = null;
   /** The desk meta's `onUserInput` listeners (S-16567). */
@@ -621,6 +626,25 @@ export class X11DeskBackend implements DeskBackend {
       });
   }
 
+  /**
+   * A helper that ran exited (stopped after an aborted input action, or it
+   * crashed). While the indicator is up or someone watches the person's
+   * input, start a new one now: the indicator, the kill hotkey and the input
+   * watch live in the helper and must not wait for the next action. At most
+   * one restart per {@link RESTART_EVERY_MS}, so a helper that keeps dying
+   * cannot spin.
+   */
+  private onHelperExit(): void {
+    if (this.closed) return;
+    if (!this.indicator && this.inputListeners.size === 0) return;
+    const now = Date.now();
+    if (now - this.lastRestart < RESTART_EVERY_MS) return;
+    this.lastRestart = now;
+    void this.ensureHelper().catch(() => {
+      /* reported by the next action */
+    });
+  }
+
   private onHelperEvent(event: HelperEvent): void {
     if (event.event === "input") {
       for (const listener of [...this.inputListeners]) {
@@ -692,6 +716,7 @@ export class X11DeskBackend implements DeskBackend {
           ? { abortGraceMs: this.options.abortGraceMs }
           : {}),
         onEvent: (event) => this.onHelperEvent(event),
+        onExit: () => this.onHelperExit(),
       })
         .then((helper) => {
           if (this.closed) {
