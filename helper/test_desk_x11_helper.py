@@ -584,9 +584,11 @@ class ScopeParsingTest(unittest.TestCase):
     def test_parses_and_lower_cases_the_apps(self):
         self.assertEqual(h.parse_scope({"apps": [" Mousepad ", "", "gedit"]}), {"mousepad", "gedit"})
         self.assertEqual(h.parse_scope({"apps": []}), frozenset())
+        # The desk meta keeps names of up to 256 characters.
+        self.assertEqual(h.parse_scope({"apps": ["a" * 256]}), {"a" * 256})
 
     def test_refuses_a_malformed_scope(self):
-        for bad in (None, [], "x", {}, {"apps": "x"}, {"apps": [1]}, {"apps": ["a" * 201]},
+        for bad in (None, [], "x", {}, {"apps": "x"}, {"apps": [1]}, {"apps": ["a" * 257]},
                     {"apps": ["a"] * (h.MAX_SCOPE_APPS + 1)}):
             with self.assertRaises(h.OpError) as caught:
                 h.parse_scope(bad)
@@ -594,6 +596,42 @@ class ScopeParsingTest(unittest.TestCase):
 
 
 class AppNamesTest(unittest.TestCase):
+    def test_window_selectors_match_the_exact_class(self):
+        long_class = "C" * 256
+        self.assertTrue(h.wm_class_matches(long_class.lower(), ("inst", long_class)))
+        self.assertTrue(h.wm_class_matches("Mousepad", ("mousepad", "Mousepad")))
+        # Whitespace-distinct classes stay separately selectable.
+        self.assertFalse(h.wm_class_matches("Editor", ("x", "Editor ")))
+        self.assertFalse(h.wm_class_matches("a b", ("a  b", "A  B")))
+        self.assertTrue(h.wm_class_matches("a  b", ("a  b", "A  B")))
+        self.assertFalse(h.wm_class_matches("x", ()))
+        # Blank selectors name nothing, not an empty instance.
+        self.assertFalse(h.wm_class_matches("  ", ("", "Editor")))
+        # Over-limit classes match only in full, never by a shared prefix.
+        a_class, b_class = "E" * 300 + "a", "E" * 300 + "b"
+        self.assertTrue(h.wm_class_matches(a_class, ("i", a_class)))
+        self.assertFalse(h.wm_class_matches(a_class, ("i", b_class)))
+
+    def test_long_wm_class_names_match_the_scope(self):
+        # Names up to the 256-character scope limit keep their full identity,
+        # so a scope that names them allows their windows (BOFF-18648).
+        long_class = "C" * 256
+        long_instance = "i" * 201
+        app = h.app_from_wm_class((long_instance, long_class))
+        self.assertEqual(app, {"name": long_class, "instance": long_instance})
+        self.assertTrue(h.scope_allows(h.parse_scope({"apps": [long_class]}), app))
+        self.assertTrue(h.scope_allows(h.parse_scope({"apps": [long_instance]}), app))
+        self.assertFalse(h.scope_allows(h.parse_scope({"apps": ["c" * 255]}), app))
+        # Inner whitespace is kept, so two classes never compare equal.
+        spaced = h.app_from_wm_class(("a  b", "A  B"))
+        self.assertEqual(spaced, {"name": "A  B", "instance": "a  b"})
+        self.assertTrue(h.scope_allows(h.parse_scope({"apps": ["a  b"]}), spaced))
+        self.assertFalse(h.scope_allows(h.parse_scope({"apps": ["a b"]}), spaced))
+        # A class over the limit can never match an approved name.
+        over = h.app_from_wm_class(("x", "D" * 300))
+        self.assertEqual(len(over["name"]), h.MAX_SCOPE_APP + 1)
+        self.assertFalse(h.scope_allows(h.parse_scope({"apps": ["d" * 256]}), over))
+
     def test_app_from_wm_class(self):
         self.assertEqual(h.app_from_wm_class(("mousepad", "Mousepad")), MOUSEPAD)
         self.assertEqual(h.app_from_wm_class(("XTerm", "XTerm")), XTERM)

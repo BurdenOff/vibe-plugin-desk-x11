@@ -118,7 +118,8 @@ MAX_FRAME_DEPTH = 3
 MAX_FRAME_WINDOWS = 64
 # App scope (BOFF-18156).
 MAX_SCOPE_APPS = 64
-MAX_SCOPE_APP = 200
+# The desk meta accepts app names of up to 256 characters.
+MAX_SCOPE_APP = 256
 # `type` checks the app in front again before every this many keystrokes.
 FRONT_CHECK_EVERY = 16
 # A window target is raised through the window manager, which takes a moment:
@@ -263,13 +264,39 @@ def app_from_wm_class(wm_class: Any) -> App:
     if not wm_class:
         return None
     instance, klass = (list(wm_class) + ["", ""])[:2]
-    name = clip(klass or instance, MAX_NAME)
+    name = app_identity(klass or instance)
     if not name:
         return None
     app: Dict[str, str] = {"name": name}
     if instance and instance != klass:
-        app["instance"] = clip(instance, MAX_NAME)
+        app["instance"] = app_identity(instance)
     return app
+
+
+def wm_class_matches(wanted: str, wm_class: Any) -> bool:
+    """Does an `app` selector (list_windows, window targets, focus_window,
+    close_app, window_state) name this WM_CLASS? The full class or instance,
+    exactly as the window sets it, case-insensitive: never a clipped or
+    trimmed label, so two classes that differ only in a prefix past the
+    limit or in whitespace are never both selected. A blank selector names
+    nothing."""
+    if not wanted.strip():
+        return False
+    target = wanted.lower()
+    return any(c.lower() == target for c in (wm_class or ()) if isinstance(c, str))
+
+
+def app_identity(value: Optional[str]) -> str:
+    """A WM_CLASS value as the allow list compares it.
+
+    Only trimmed: the allow list and the desk meta's in-front check compare
+    it, lower-cased, with approved names of up to MAX_SCOPE_APP characters,
+    so it is neither clipped to MAX_NAME nor has its inner whitespace
+    collapsed (two different classes must never compare equal). A longer
+    value is cut to MAX_SCOPE_APP characters plus an ellipsis: one character
+    over the limit, so it can never match an approved name (BOFF-18648)."""
+    text = (value or "").strip()
+    return text if len(text) <= MAX_SCOPE_APP else text[:MAX_SCOPE_APP] + "…"
 
 
 def describe_app(app: App) -> str:
@@ -1353,7 +1380,7 @@ class DeskServer:
         for window in self._client_windows():
             try:
                 wm_class = window.get_wm_class() or ()
-                if wanted not in (c.lower() for c in wm_class):
+                if not wm_class_matches(wanted, wm_class):
                     continue
                 if title is not None and title.lower() not in self._title(window).lower():
                     continue
@@ -1986,7 +2013,7 @@ class DeskServer:
         for window in self._client_windows():
             try:
                 wm_class = window.get_wm_class() or ()
-                if wanted not in (c.lower() for c in wm_class):
+                if not wm_class_matches(wanted, wm_class):
                     continue
                 if title is not None and title.lower() not in self._title(window).lower():
                     continue
@@ -2079,15 +2106,15 @@ class DeskServer:
 
     def op_list_windows(self, req: Dict[str, Any]) -> Dict[str, Any]:
         wanted = req.get("app")
-        if wanted is not None and (not isinstance(wanted, str) or not wanted or len(wanted) > MAX_SCOPE_APP):
-            raise not_found("app must be a WM_CLASS name of 1 to 200 characters")
+        if wanted is not None and (not isinstance(wanted, str) or not wanted.strip() or len(wanted) > MAX_SCOPE_APP):
+            raise not_found(f"app must be a WM_CLASS name of 1 to {MAX_SCOPE_APP} characters")
         front = self._front_client_id()
         windows: List[Dict[str, Any]] = []
         truncated = False
         for window in self._client_windows():
             try:
                 wm_class = window.get_wm_class() or ()
-                if wanted is not None and wanted.lower() not in (c.lower() for c in wm_class):
+                if wanted is not None and not wm_class_matches(wanted, wm_class):
                     continue
                 info = self._window_info(window, front)
             except xerror.XError:

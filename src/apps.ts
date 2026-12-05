@@ -32,8 +32,8 @@ export const APP_LIMITS = {
   /** Arguments of one `open_app` (contract v3 section 13). */
   maxArgs: 16,
   maxArgLength: 1_024,
-  /** Longest app name accepted. */
-  maxAppLength: 200,
+  /** Longest app name accepted (the desk meta accepts 256). */
+  maxAppLength: 256,
   /** Desktop entries read while looking for an app. */
   maxEntries: 5_000,
   /** Largest desktop entry read. */
