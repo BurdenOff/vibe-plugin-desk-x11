@@ -331,7 +331,11 @@ describe("X11DeskBackend screen actions", () => {
         appScope: { apps: Array.from({ length: 65 }, () => "a") },
       }),
     ).toBeNull();
-    expect(readAppScope({ appScope: { apps: ["a".repeat(201)] } })).toBeNull();
+    expect(readAppScope({ appScope: { apps: ["a".repeat(257)] } })).toBeNull();
+    // The desk meta keeps names of up to 256 characters.
+    expect(readAppScope({ appScope: { apps: ["a".repeat(256)] } })).toEqual({
+      apps: ["a".repeat(256)],
+    });
   });
 
   test("helper refusals become desk errors", async () => {

@@ -584,9 +584,11 @@ class ScopeParsingTest(unittest.TestCase):
     def test_parses_and_lower_cases_the_apps(self):
         self.assertEqual(h.parse_scope({"apps": [" Mousepad ", "", "gedit"]}), {"mousepad", "gedit"})
         self.assertEqual(h.parse_scope({"apps": []}), frozenset())
+        # The desk meta keeps names of up to 256 characters.
+        self.assertEqual(h.parse_scope({"apps": ["a" * 256]}), {"a" * 256})
 
     def test_refuses_a_malformed_scope(self):
-        for bad in (None, [], "x", {}, {"apps": "x"}, {"apps": [1]}, {"apps": ["a" * 201]},
+        for bad in (None, [], "x", {}, {"apps": "x"}, {"apps": [1]}, {"apps": ["a" * 257]},
                     {"apps": ["a"] * (h.MAX_SCOPE_APPS + 1)}):
             with self.assertRaises(h.OpError) as caught:
                 h.parse_scope(bad)

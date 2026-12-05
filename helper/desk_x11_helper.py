@@ -118,7 +118,8 @@ MAX_FRAME_DEPTH = 3
 MAX_FRAME_WINDOWS = 64
 # App scope (BOFF-18156).
 MAX_SCOPE_APPS = 64
-MAX_SCOPE_APP = 200
+# The desk meta accepts app names of up to 256 characters.
+MAX_SCOPE_APP = 256
 # `type` checks the app in front again before every this many keystrokes.
 FRONT_CHECK_EVERY = 16
 # A window target is raised through the window manager, which takes a moment:
@@ -2080,7 +2081,7 @@ class DeskServer:
     def op_list_windows(self, req: Dict[str, Any]) -> Dict[str, Any]:
         wanted = req.get("app")
         if wanted is not None and (not isinstance(wanted, str) or not wanted or len(wanted) > MAX_SCOPE_APP):
-            raise not_found("app must be a WM_CLASS name of 1 to 200 characters")
+            raise not_found(f"app must be a WM_CLASS name of 1 to {MAX_SCOPE_APP} characters")
         front = self._front_client_id()
         windows: List[Dict[str, Any]] = []
         truncated = False

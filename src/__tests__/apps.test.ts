@@ -302,7 +302,7 @@ describe("findApp", () => {
       "",
       ".desktop",
       "-ed",
-      "a".repeat(201),
+      "a".repeat(257),
     ]) {
       const err = await refused(findApp(bad, [], PATH));
       expect(err.detail).toEqual({ matches: 0 });
