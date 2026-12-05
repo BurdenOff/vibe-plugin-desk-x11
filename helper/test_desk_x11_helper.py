@@ -1521,6 +1521,107 @@ class ControlsPureTest(unittest.TestCase):
         finally:
             h.emit = real_emit
 
+    def test_a_failed_keymap_read_is_tried_again(self):
+        # Codex review of BOFF-18819: until a read succeeds after a device
+        # change, raw input is ignored, so a failed read must not be the last.
+        import threading
+
+        delivered = []
+        got = threading.Event()
+
+        class FlakyDisplay:
+            class display:
+                class info:
+                    min_keycode = 8
+                    max_keycode = 9
+
+            def __init__(self):
+                self.calls = 0
+
+            def get_keyboard_mapping(self, first, count):
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("connection hiccup")
+                return [[0], [XK.string_to_keysym("k")]]
+
+            def get_modifier_mapping(self):
+                return [[50], [], [37], [64], [], [], [], []]
+
+            def xinput_query_device(self, _which):
+                class Info:
+                    devices = []
+
+                return Info()
+
+            def pending_events(self):
+                return 0
+
+        def deliver(read):
+            delivered.append(read)
+            got.set()
+
+        real_emit, real_retry = h.emit, h.KEYMAP_RETRY_S
+        h.emit = lambda kind, **fields: None
+        h.KEYMAP_RETRY_S = 0.01
+        try:
+            reader = h.KeymapReader(deliver)
+            reader.d = FlakyDisplay()
+            reader.start()
+            ticket = reader.request()
+            self.assertTrue(got.wait(5), "the failed read was not tried again")
+            self.assertEqual(delivered[0][:2], (ticket, 9))
+        finally:
+            h.emit, h.KEYMAP_RETRY_S = real_emit, real_retry
+
+    def test_keys_queued_before_the_watch_starts_are_not_its_input(self):
+        # Codex review of BOFF-18819: raw keys stay selected for the kill
+        # chord while the watch is off; those already queued when the watch
+        # starts must not pause the session.
+        emitted = []
+
+        class Ev:
+            type = h.GENERIC_EVENT
+            extension = 131
+            evtype = h.XI_RAW_KEY_PRESS
+            data = h.RAW_EVENT_HEAD.pack(3, 1, 38, 9) + bytes(8)
+
+        class Display:
+            def __init__(self):
+                self.events = [Ev()]
+
+            def pending_events(self):
+                return len(self.events)
+
+            def next_event(self):
+                return self.events.pop(0)
+
+        controls = h.Controls.__new__(h.Controls)
+        controls.d = Display()
+        controls.kill_code = 0
+        controls.label = None
+        controls.xi_opcode = 131
+        controls.xi_version = (2, 2)
+        controls.watching = False
+        controls.devices_pending = 0
+        controls.keymap = None
+        controls.chord = h.KillChord(45, [[50], [], [37], [64], [], [], [], []])
+        controls.throttle = h.Throttle(0.0)
+        controls._query_xi = lambda: None
+        controls._xtest_devices = lambda: frozenset({4})
+        controls._select_raw = lambda: None
+        real_emit = h.emit
+        h.emit = lambda event, **fields: emitted.append(event)
+        try:
+            controls._watch(True)
+            self.assertTrue(controls.watching)
+            self.assertEqual(emitted, [])
+            # A key pressed after the watch started is reported.
+            controls.d.events = [Ev()]
+            controls._events()
+            self.assertEqual(emitted, ["input"])
+        finally:
+            h.emit = real_emit
+
     def test_kill_keycode_picks_the_lowest_index_then_keycode(self):
         k = XK.string_to_keysym("k")
         upper = XK.string_to_keysym("K")

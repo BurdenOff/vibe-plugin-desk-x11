@@ -129,6 +129,32 @@ function pixel(png: Uint8Array, x: number, y: number): number[] {
 
 const ORANGE = [255, 140, 0];
 
+/**
+ * The grab status a keyboard grabber prints once it holds the keyboard.
+ * Bounded: a grabber that fails or stalls fails the test instead of hanging
+ * it, and the caller's finally block still ends the child.
+ */
+function grabberReady(grabber: ChildProcess): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error("the keyboard grabber did not start")),
+      10_000,
+    );
+    grabber.stdout?.once("data", (chunk: Buffer) => {
+      clearTimeout(timer);
+      resolve(chunk.toString("utf8").trim());
+    });
+    grabber.once("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    grabber.once("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`the keyboard grabber exited early (${code})`));
+    });
+  });
+}
+
 describe.skipIf(!RUN)("own-machine safety on a real X server (Xvnc)", () => {
   let xvnc: ChildProcess;
   let display = "";
@@ -271,11 +297,7 @@ describe.skipIf(!RUN)("own-machine safety on a real X server (Xvnc)", () => {
       },
     );
     try {
-      const grabbed = await new Promise<string>((resolve) => {
-        grabber.stdout?.once("data", (chunk: Buffer) =>
-          resolve(chunk.toString("utf8").trim()),
-        );
-      });
+      const grabbed = await grabberReady(grabber);
       expect(grabbed).toBe("0 0"); // GrabSuccess for both
       inputs.length = 0;
       rfb.pointer(150, 150);
@@ -342,11 +364,7 @@ describe.skipIf(!RUN)("own-machine safety on a real X server (Xvnc)", () => {
       },
     );
     try {
-      const grabbed = await new Promise<string>((resolve) => {
-        grabber.stdout?.once("data", (chunk: Buffer) =>
-          resolve(chunk.toString("utf8").trim()),
-        );
-      });
+      const grabbed = await grabberReady(grabber);
       expect(grabbed).toBe("0"); // GrabSuccess
       await Bun.sleep(600); // past KILL_REPEAT_S of the previous test
       events.length = 0;

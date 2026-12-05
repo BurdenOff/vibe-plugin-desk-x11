@@ -1120,6 +1120,9 @@ def xtest_devices_of(d: Any) -> frozenset:
     )
 
 
+# Wait before reading the maps again after a failed read.
+KEYMAP_RETRY_S = 1.0
+
 # What a keymap read hands back: the newest request it covers, K's keycode,
 # the modifier map and the XTEST devices.
 KeymapRead = Tuple[int, int, Sequence[Sequence[int]], frozenset]
@@ -1179,6 +1182,10 @@ class KeymapReader(threading.Thread):
                 return  # the X server went away; the main connection reports it
             except Exception as exc:  # noqa: BLE001 - the chord keeps the old maps
                 emit("notice", message=f"the kill hotkey could not follow a keyboard change: {str(exc)[:160]}")
+                # Read again shortly: until a read succeeds after a device
+                # change, the controls thread ignores raw input.
+                time.sleep(KEYMAP_RETRY_S)
+                self.wanted.set()
 
 
 class Controls(threading.Thread):
@@ -1558,6 +1565,10 @@ class Controls(threading.Thread):
                     message="the X server's XInput is 2.0: the person's input while a menu or drag holds a grab is not seen",
                 )
             self.xtest_devices = self._xtest_devices()
+            # Events already queued came before the watch: hand them to the
+            # kill chord now, with the watch still off, so none of them is
+            # reported as input of the new watch.
+            self._events()
         self.watching = on
         try:
             self._select_raw()
