@@ -910,6 +910,11 @@ class ServerScopeTest(unittest.TestCase):
         with self.assertRaises(h.OpError):
             server._layer_app(64, 64)
         self.assertEqual(server._layer_app(20, 20)["name"], "XTerm")
+        # Two windows of one app in doubt: the app is known, so typing goes on.
+        same = LayerWindow(30, ("xterm", "XTerm"), (0, 0, 100, 100), pid=201)
+        server = scoped_server([same, plain], apps=frozenset({"xterm"}))
+        server.shape_version = (1, 1)
+        self.assertEqual(server._layer_app(64, 64)["name"], "XTerm")
         # Only the input region set: the bounding region stays the box.
         partial = LayerWindow(
             19, ("xterm", "XTerm"), (10, 10, 50, 50), pid=200, border=3,
@@ -918,13 +923,6 @@ class ServerScopeTest(unittest.TestCase):
         server = scoped_server([self.editor, partial])
         server.shape_version = (1, 1)
         self.assertEqual(server._layers()[0][7:], (None, ((13, 13, 5, 5),)))
-
-    def test_pressed_keycodes(self):
-        keymap = [0] * 32
-        keymap[4] = 0b00100001  # keycodes 32 and 37
-        keymap[31] = 0b10000000  # keycode 255
-        self.assertEqual(h.pressed_keycodes(keymap), [32, 37, 255])
-        self.assertEqual(h.pressed_keycodes([0] * 32), [])
 
     def test_pointer_apps_walks_down_every_doubtful_window(self):
         doubtful = h.DoubtfulRegion(((0, 0, 5, 5),))
@@ -1328,7 +1326,7 @@ class ControlsPureTest(unittest.TestCase):
         remapped = two.remap(45, rows)
         self.assertTrue(remapped.feed(press, key(45), xtest))
         no_shift = two.remap(45, [[], [66], [37, 105], [64]])
-        self.assertEqual(no_shift.held, {(6, 37), (6, 64)})
+        self.assertEqual(no_shift.held, {(3, 6, 37), (3, 6, 64)})
         self.assertFalse(no_shift.feed(press, key(45), xtest))
         # Super (Mod4) held as well makes it another shortcut, as for the grab;
         # NumLock (Mod2) and CapsLock (Lock) do not.
@@ -1344,22 +1342,18 @@ class ControlsPureTest(unittest.TestCase):
         # A key on both a required and a forbidden row stays required.
         shared = h.KillChord(45, [[50], [], [37], [64], [], [], [64], []])
         self.assertEqual(shared.forbidden, frozenset())
-        # Modifiers already down when the watch starts count, until released
-        # by any device.
-        seeded = h.KillChord(45, rows)
-        seeded.seed([37, 64, 50, 45, 200])
-        self.assertEqual(seeded.held, {(None, 37), (None, 64), (None, 50)})
-        self.assertTrue(seeded.feed(press, key(45), xtest))
-        seeded.feed(release, key(50, source=8), xtest)
-        self.assertFalse(seeded.feed(press, key(45), xtest))
-        # An XTEST release ends a seeded key as well (it may have held it).
-        xseed = h.KillChord(45, rows)
-        xseed.seed([37, 64, 50])
-        xseed.feed(release, key(64, source=9), xtest)
-        self.assertEqual(xseed.held, {(None, 37), (None, 50)})
-        self.assertFalse(xseed.feed(press, key(45), xtest))
-        # A remap keeps seeded keys too.
-        self.assertIn((None, 37), seeded.remap(45, rows).held)
+        # Modifiers held on another master keyboard do not count.
+        def on(master, code):
+            return h.RAW_EVENT_HEAD.pack(master, 1, code, 6) + bytes(8)
+
+        masters = h.KillChord(45, rows)
+        masters.feed(press, on(3, 37), xtest)
+        for code in (64, 50):
+            masters.feed(press, on(11, code), xtest)
+        self.assertFalse(masters.feed(press, on(11, 45), xtest))
+        masters.feed(press, on(11, 37), xtest)
+        self.assertTrue(masters.feed(press, on(11, 45), xtest))
+        self.assertFalse(masters.feed(press, on(3, 45), xtest))
         # A keyboard map without an Alt key never completes the chord.
         no_alt = h.KillChord(45, [[50], [], [37]])
         for code in (37, 50):
@@ -1404,7 +1398,9 @@ class PoliteCloseTest(unittest.TestCase):
             self.assertFalse(server._closable(bare, via_wm))
 
 
-@unittest.skipUnless(os.environ.get("DISPLAY"), "needs an X server (bun run test:x11)")
+@unittest.skipUnless(
+    os.environ.get("DESK_X11_TEST_DISPLAY"), "needs the dedicated test X server (bun run test:x11)"
+)
 class RealShapeTest(unittest.TestCase):
     """XShape regions read from a real X server (Codex review of BOFF-18819):
     Xorg and Xvfb report an unset region without the right and bottom

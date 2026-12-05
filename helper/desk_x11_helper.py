@@ -534,11 +534,6 @@ KILL_MODIFIER_ROWS = (2, 3, 0)
 KILL_FORBIDDEN_ROWS = (5, 6, 7)
 
 
-def pressed_keycodes(keymap: Sequence[int]) -> List[int]:
-    """The keycodes down in a QueryKeymap reply (32 bytes, one bit a key)."""
-    return [byte * 8 + bit for byte, bits in enumerate(keymap) for bit in range(8) if bits >> bit & 1]
-
-
 class KillChord:
     """The kill hotkey seen in XInput2 raw key events (BOFF-18819).
 
@@ -568,21 +563,13 @@ class KillChord:
             if code and code not in required
         )
         self.modifiers = required | self.forbidden
-        # Held modifier keys as (source device, keycode): with two keyboards,
-        # releasing a key on one leaves it held on the other. A source of
-        # None is a key already down when the chord was set up (seed).
+        # Held modifier keys as (master device, source device, keycode). With
+        # two keyboards on one master, releasing a key on one leaves it held
+        # on the other; keys held on another master never count towards this
+        # master's chord. Keys already down when the watch starts are not
+        # counted: their device cannot be told, and an XTEST client may hold
+        # them, so the chord needs a fresh press of each modifier.
         self.held: set = set()
-
-    def seed(self, pressed: Sequence[int]) -> None:
-        """Mark the modifier keys already down when the watch starts, so a
-        modifier pressed before a (re)start still counts. The core keymap
-        cannot tell which device holds a key, so these are released by a
-        release of that keycode from any device, XTEST ones included: a
-        modifier an XTEST client held at the start counts only until that
-        client lets it go."""
-        for code in pressed:
-            if code in self.modifiers:
-                self.held.add((None, code))
 
     def remap(self, k_code: int, modifier_rows: Sequence[Sequence[int]]) -> "KillChord":
         """The chord for a new keyboard or modifier map, keeping the keys
@@ -590,7 +577,7 @@ class KillChord:
         spare keycodes, and that must not drop a modifier the person holds
         while another client grabs the keyboard."""
         chord = KillChord(k_code, modifier_rows)
-        chord.held = {(source, code) for source, code in self.held if code in chord.modifiers}
+        chord.held = {(master, source, code) for master, source, code in self.held if code in chord.modifiers}
         return chord
 
     def feed(self, evtype: int, data: Any, xtest_devices: frozenset) -> bool:
@@ -599,22 +586,18 @@ class KillChord:
             return False
         if not isinstance(data, (bytes, bytearray)) or len(data) < RAW_EVENT_HEAD.size:
             return False
-        _device, _time, detail, source = RAW_EVENT_HEAD.unpack_from(bytes(data))
-        if evtype == XI_RAW_KEY_RELEASE:
-            # A seeded key has no known device, and an XTEST client may be
-            # the one holding it: any release of the keycode ends it.
-            self.held.discard((None, detail))
+        master, _time, detail, source = RAW_EVENT_HEAD.unpack_from(bytes(data))
         if source in xtest_devices:
             return False
         if evtype == XI_RAW_KEY_RELEASE:
-            self.held.discard((source, detail))
+            self.held.discard((master, source, detail))
             return False
         if detail in self.modifiers:
-            self.held.add((source, detail))
+            self.held.add((master, source, detail))
             return False
         if not self.k_code or detail != self.k_code:
             return False
-        held = frozenset(code for _source, code in self.held)
+        held = frozenset(code for on, _source, code in self.held if on == master)
         if not self.forbidden.isdisjoint(held):
             return False
         return all(row and not row.isdisjoint(held) for row in self.rows)
@@ -1258,12 +1241,8 @@ class Controls(threading.Thread):
         if self.xi_version < (2, 1):
             raise RuntimeError(f"the X server's XInput is {self.xi_version[0]}.{self.xi_version[1]}, older than 2.1")
         self.xtest_devices = self._xtest_devices()
-        chord = self._kill_chord()
-        # Select first, then read the keys already down: a key pressed in
-        # between shows in both, and held is a set.
-        self.chord = chord
+        self.chord = self._kill_chord()
         self._select_raw()
-        chord.seed(pressed_keycodes(self.d.query_keymap()))
 
     def _query_xi(self) -> None:
         """Find XInput and announce XI 2.2 once on this connection
@@ -2056,7 +2035,9 @@ class DeskServer:
         told for certain (a doubtful input region, BOFF-18819): the focus
         check after the click must know which app it expects."""
         apps = pointer_apps(self._layers(), x, y)
-        if len(apps) > 1:
+        # The focus check after the click compares apps, so windows of one
+        # app are not in doubt.
+        if any(app != apps[0] for app in apps[1:]):
             raise refused("the window that gets a click at the target cannot be told for certain; aim inside the window")
         return apps[0]
 

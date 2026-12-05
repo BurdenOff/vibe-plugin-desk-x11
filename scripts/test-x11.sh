@@ -81,7 +81,8 @@ export DISPLAY=":${DISPLAY_NUM}"
 echo "test-x11: Xvfb on ${DISPLAY}"
 
 cd "$ROOT"
-python3 -m unittest discover -s helper -p 'test_*.py'
+# The Python suite maps real windows only on this dedicated display.
+DESK_X11_TEST_DISPLAY="$DISPLAY" python3 -m unittest discover -s helper -p 'test_*.py'
 
 # A private session bus: the AT-SPI bus launcher is activated on it, and the
 # GTK window and the helper both find the accessibility bus through it.
