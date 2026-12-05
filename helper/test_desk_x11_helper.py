@@ -401,9 +401,14 @@ class FakeRoot(FakeWindow):
     def __init__(self, active=None):
         super().__init__(1)
         self.active = active
+        # Another client's active pointer grab (BOFF-18393).
+        self.pointer_grabbed = False
 
     def get_full_property(self, _atom, _type):
         return None if self.active is None else FakeProp(self.active)
+
+    def grab_pointer(self, *_args):
+        return h.X.AlreadyGrabbed if self.pointer_grabbed else h.X.GrabSuccess
 
 
 class FakeDisplay:
@@ -419,6 +424,9 @@ class FakeDisplay:
         self.grabs -= 1
 
     def sync(self):
+        pass
+
+    def ungrab_pointer(self, _time):
         pass
 
     def create_resource_object(self, _kind, wid):
@@ -879,6 +887,14 @@ class ServerScopeTest(unittest.TestCase):
         server._require_at(10, 10, settle=True)
         self.assertGreater(calls["n"], 2)
 
+    def test_require_at_refuses_while_another_client_holds_the_pointer(self):
+        server = scoped_server([self.editor])
+        server._require_at(10, 10)
+        server.root.pointer_grabbed = True
+        with self.assertRaises(h.OpError) as caught:
+            server._require_at(10, 10)
+        self.assertIn("another app holds the pointer", caught.exception.message)
+
     def test_require_at_without_a_scope_does_nothing(self):
         server = scoped_server([self.term], apps=None)
         server._require_at(10, 10)
@@ -1087,3 +1103,29 @@ class ControlsPureTest(unittest.TestCase):
         self.assertFalse(t.due("pointer"))
         now[0] += 0.06
         self.assertTrue(t.due("pointer"))
+
+
+class PoliteCloseTest(unittest.TestCase):
+    """BOFF-18393: only a client that takes WM_DELETE_WINDOW is closed, whoever sends the close."""
+
+    def _server(self):
+        server = h.DeskServer.__new__(h.DeskServer)
+        server.atom = lambda name: name
+        return server
+
+    def test_needs_wm_delete_window_even_through_the_window_manager(self):
+        class Window:
+            def __init__(self, protocols):
+                self.protocols = protocols
+
+            def get_full_property(self, _atom, _type):
+                return FakeProp(self.protocols) if self.protocols is not None else None
+
+        server = self._server()
+        polite = Window(["WM_DELETE_WINDOW", "WM_TAKE_FOCUS"])
+        rude = Window(["WM_TAKE_FOCUS"])
+        bare = Window(None)
+        for via_wm in (True, False):
+            self.assertTrue(server._closable(polite, via_wm))
+            self.assertFalse(server._closable(rude, via_wm))
+            self.assertFalse(server._closable(bare, via_wm))
