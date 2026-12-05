@@ -179,6 +179,9 @@ XI_RAW_KEY_PRESS = 13
 XI_RAW_KEY_RELEASE = 14
 XI_RAW_BUTTON_PRESS = 15
 XI_RAW_MOTION = 17
+# XI_HierarchyChanged: a device was added, removed, enabled, disabled or
+# moved to another master.
+XI_HIERARCHY_CHANGED = 11
 RAW_EVENT_HEAD = struct.Struct("=HIIH")
 GET_WHATS = ("text", "value", "name", "state", "bounds", "attributes")
 WINDOW_STATES = ("normal", "minimized", "maximized")
@@ -591,6 +594,13 @@ class KillChord:
         chord = KillChord(k_code, modifier_rows)
         chord.held = {(master, source, code) for master, source, code in self.held if code in chord.modifiers}
         return chord
+
+    def forget(self) -> None:
+        """Drop every held key after a device change (BOFF-18819): a keyboard
+        unplugged or moved to another master sends no release for the keys it
+        held, and a stale Super would block the chord. The person presses
+        the modifiers again."""
+        self.held.clear()
 
     def feed(self, evtype: int, data: Any, xtest_devices: frozenset) -> bool:
         """Take one raw key event; True when it completes the kill chord."""
@@ -1090,14 +1100,26 @@ def kill_keycode(first: int, keysyms: Sequence[Sequence[int]]) -> int:
     return best[1] if best is not None else 0
 
 
+def xtest_devices_of(d: Any) -> frozenset:
+    """The XTEST devices (one per master) on `d`'s server: input from them is
+    synthetic, never the person's."""
+    info = d.xinput_query_device(xinput.AllDevices)
+    return frozenset(
+        dev.deviceid
+        for dev in info.devices
+        if "XTEST" in (dev.name.decode("utf-8", "replace") if isinstance(dev.name, bytes) else str(dev.name))
+    )
+
+
 class KeymapReader(threading.Thread):
-    """Reads the keyboard and modifier maps after a MappingNotify on a
+    """Reads the keyboard and modifier maps, and the XTEST devices, after a
+    MappingNotify or an XInput hierarchy change on a
     connection and thread of its own (BOFF-18819). The replies wait while
     another connection holds the server, and the controls thread must keep
     reading the person's keys meanwhile, so it only asks for a read here and
     takes the result through `deliver` when it comes."""
 
-    def __init__(self, deliver: Callable[[Tuple[int, Sequence[Sequence[int]]]], None]) -> None:
+    def __init__(self, deliver: Callable[[Tuple[int, Sequence[Sequence[int]], frozenset]], None]) -> None:
         super().__init__(name="desk-keymap", daemon=True)
         self.deliver = deliver
         self.wanted = threading.Event()
@@ -1106,13 +1128,17 @@ class KeymapReader(threading.Thread):
     def request(self) -> None:
         self.wanted.set()
 
-    def read(self) -> Tuple[int, Sequence[Sequence[int]]]:
+    def read(self) -> Tuple[int, Sequence[Sequence[int]], frozenset]:
         if self.d is None:
-            self.d = xdisplay.Display()
+            d = xdisplay.Display()
+            # XI2 requests need the client's XI version announced first.
+            opcode = d.query_extension("XInputExtension").major_opcode
+            xinput.XIQueryVersion(display=d.display, opcode=opcode, major_version=2, minor_version=2)
+            self.d = d
         info = self.d.display.info
         first = int(info.min_keycode)
         keysyms = self.d.get_keyboard_mapping(first, int(info.max_keycode) - first + 1)
-        maps = kill_keycode(first, keysyms), self.d.get_modifier_mapping()
+        maps = kill_keycode(first, keysyms), self.d.get_modifier_mapping(), xtest_devices_of(self.d)
         # This connection selects nothing, but X still sends it every
         # MappingNotify (the helper's own typing makes them); drop what came
         # in so the queue stays empty over a long session.
@@ -1168,7 +1194,7 @@ class Controls(threading.Thread):
         self.chord: Optional[KillChord] = None
         # Reads changed keyboard and modifier maps off this thread.
         self.keymap: Optional["KeymapReader"] = None
-        self.keymaps: "queue.SimpleQueue[Tuple[int, Sequence[Sequence[int]]]]" = queue.SimpleQueue()
+        self.keymaps: "queue.SimpleQueue[Tuple[int, Sequence[Sequence[int]], frozenset]]" = queue.SimpleQueue()
         self.throttle = Throttle(INPUT_REPORT_S)
         self.last_kill = 0.0
         self.kill_code = 0
@@ -1266,6 +1292,15 @@ class Controls(threading.Thread):
                     self.keymap.request()
             elif ev.type == GENERIC_EVENT and self.xi_opcode is not None and getattr(ev, "extension", None) == self.xi_opcode:
                 evtype, data = getattr(ev, "evtype", -1), getattr(ev, "data", None)
+                if evtype == XI_HIERARCHY_CHANGED:
+                    # A new master brings its own XTEST device, and a
+                    # keyboard that left sends no release: forget held keys
+                    # and re-read the devices off this thread.
+                    if self.chord is not None:
+                        self.chord.forget()
+                    if self.keymap is not None:
+                        self.keymap.request()
+                    continue
                 # The passive grab sees the hotkey unless another client
                 # holds the keyboard; the raw events see it in both cases,
                 # and _kill drops the second report of one press.
@@ -1278,16 +1313,20 @@ class Controls(threading.Thread):
 
     def _apply_keymaps(self) -> None:
         """Take the newest maps the keymap reader has read, if any."""
-        latest: Optional[Tuple[int, Sequence[Sequence[int]]]] = None
+        latest: Optional[Tuple[int, Sequence[Sequence[int]], frozenset]] = None
         while True:
             try:
                 latest = self.keymaps.get_nowait()
             except queue.Empty:
                 break
-        if latest is not None and self.chord is not None:
-            self.chord = self.chord.remap(*latest)
+        if latest is None:
+            return
+        code, rows, xtest = latest
+        self.xtest_devices = xtest
+        if self.chord is not None:
+            self.chord = self.chord.remap(code, rows)
 
-    def _keymap_read(self, maps: Tuple[int, Sequence[Sequence[int]]]) -> None:
+    def _keymap_read(self, maps: Tuple[int, Sequence[Sequence[int]], frozenset]) -> None:
         """From the keymap reader's thread: hand new maps to this one."""
         self.keymaps.put(maps)
         os.write(self.wake_w, b"k")
@@ -1356,7 +1395,10 @@ class Controls(threading.Thread):
             mask |= xinput.RawKeyPressMask | xinput.RawKeyReleaseMask
         if self.watching:
             mask |= xinput.RawKeyPressMask | xinput.RawButtonPressMask | xinput.RawMotionMask
-        self.root.xinput_select_events([(xinput.AllMasterDevices, mask)])
+        selections = [(xinput.AllMasterDevices, mask)]
+        if self.chord is not None:
+            selections.append((xinput.AllDevices, 1 << XI_HIERARCHY_CHANGED))
+        self.root.xinput_select_events(selections)
         self.d.sync()
 
     # -- the indicator -------------------------------------------------------
@@ -1461,12 +1503,7 @@ class Controls(threading.Thread):
     # -- the input watch -----------------------------------------------------
 
     def _xtest_devices(self) -> frozenset:
-        info = self.d.xinput_query_device(xinput.AllDevices)
-        return frozenset(
-            dev.deviceid
-            for dev in info.devices
-            if "XTEST" in (dev.name.decode("utf-8", "replace") if isinstance(dev.name, bytes) else str(dev.name))
-        )
+        return xtest_devices_of(self.d)
 
     def _watch(self, on: bool) -> None:
         if on == self.watching:

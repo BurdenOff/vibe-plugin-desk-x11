@@ -1368,6 +1368,16 @@ class ControlsPureTest(unittest.TestCase):
             def get_modifier_mapping(self):
                 return [[50], [], [37], [64], [], [], [], []]
 
+            def xinput_query_device(self, _which):
+                class Dev:
+                    def __init__(self, deviceid, name):
+                        self.deviceid, self.name = deviceid, name
+
+                class Info:
+                    devices = [Dev(4, b"Virtual core XTEST keyboard"), Dev(9, b"AT keyboard"), Dev(12, "XTEST pointer 2")]
+
+                return Info()
+
             def __init__(self):
                 # A MappingNotify that came in during the read is dropped.
                 self.events = ["mapping-notify"]
@@ -1388,6 +1398,7 @@ class ControlsPureTest(unittest.TestCase):
         controls.keymaps = h.queue.SimpleQueue()
         controls.wake_r, controls.wake_w = os.pipe()
         controls.chord = h.KillChord(45, [[50], [], [37], [64], [], [], [], []])
+        controls.xtest_devices = frozenset()
         controls.keymap = h.KeymapReader(controls._keymap_read)
         controls.keymap.d = BlockedDisplay()
         controls.keymap.start()
@@ -1412,12 +1423,52 @@ class ControlsPureTest(unittest.TestCase):
             os.read(controls.wake_r, 1)
             controls._apply_keymaps()
             self.assertEqual(controls.chord.k_code, 9)
+            self.assertEqual(controls.xtest_devices, frozenset({4, 12}))
             self.assertEqual(controls.keymap.d.events, [])
         finally:
             release.set()
             h.emit = real_emit
             os.close(controls.wake_r)
             os.close(controls.wake_w)
+
+    def test_a_device_change_forgets_held_keys_and_rereads_devices(self):
+        # Codex review of BOFF-18819: a keyboard that leaves its master sends
+        # no release, and a new master brings its own XTEST device.
+        requested = []
+
+        class Ev:
+            type = h.GENERIC_EVENT
+            extension = 131
+            evtype = h.XI_HIERARCHY_CHANGED
+            data = b""
+
+        class Display:
+            def __init__(self):
+                self.events = [Ev()]
+
+            def pending_events(self):
+                return len(self.events)
+
+            def next_event(self):
+                return self.events.pop(0)
+
+        class Reader:
+            def request(self):
+                requested.append(True)
+
+        controls = h.Controls.__new__(h.Controls)
+        controls.d = Display()
+        controls.kill_code = 0
+        controls.label = None
+        controls.xi_opcode = 131
+        controls.watching = False
+        controls.xtest_devices = frozenset()
+        controls.keymap = Reader()
+        controls.chord = h.KillChord(45, [[50], [], [37], [64], [], [], [133], []])
+        controls.chord.held = {(3, 9, 133)}  # Super held on a keyboard that left
+        controls._events()
+        self.assertEqual(controls.chord.held, set())
+        self.assertEqual(requested, [True])
 
     def test_kill_keycode_picks_the_lowest_index_then_keycode(self):
         k = XK.string_to_keysym("k")
