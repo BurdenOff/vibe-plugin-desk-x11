@@ -1513,6 +1513,16 @@ class ControlsPureTest(unittest.TestCase):
             self.assertEqual(emitted, ["kill"])
             emitted.clear()
             controls.last_kill = -1e9
+            # Modifiers held on a known keyboard survive the read completing.
+            controls.chord.held = {(3, 9, 37), (3, 20, 64)}
+            controls.keymaps.put((1, 45, [[50], [], [37], [64], [], [], [133], []], frozenset({20}), frozenset({9, 20})))
+            controls._apply_keymaps()
+            self.assertEqual(controls.chord.held, {(3, 9, 37)})
+            # Back to a pending read with device 20 not yet known.
+            controls.devices_pending = 1
+            controls.known_devices = frozenset({9})
+            controls.xtest_devices = frozenset()
+            controls.chord.forget()
             # With the watch on, input from the new device pauses the
             # session (the safe reading) but never kills.
             controls.watching = True

@@ -1384,10 +1384,10 @@ class Controls(threading.Thread):
             self.chord = self.chord.remap(code, rows)
         if self.devices_pending and ticket >= self.devices_pending:
             self.devices_pending = 0
-            # Keys seen while the devices were unknown were dropped; start the
-            # chord afresh.
+            # Keys held on known keyboards during the read stay held; any held
+            # on a device now known to be an XTEST device are dropped.
             if self.chord is not None:
-                self.chord.forget()
+                self.chord.held = {key for key in self.chord.held if key[1] not in xtest}
 
     def _keymap_read(self, maps: KeymapRead) -> None:
         """From the keymap reader's thread: hand new maps to this one."""
