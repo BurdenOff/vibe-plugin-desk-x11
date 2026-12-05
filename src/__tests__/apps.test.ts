@@ -330,8 +330,15 @@ describe("findApp", () => {
 });
 
 describe("buildArgv", () => {
+  test("keeps a literal percent sign in a fixed program path", () => {
+    expect(buildArgv(entry(["/opt/100%%/bin/ed", "%F"]), ["a.txt"])).toEqual([
+      "/opt/100%/bin/ed",
+      "a.txt",
+    ]);
+  });
+
   test("refuses an entry whose program is a field code (BOFF-18393)", () => {
-    for (const exec of [["%f"], ["%U", "--new"], ["%k"], ["%%x"]]) {
+    for (const exec of [["%f"], ["%U", "--new"], ["%k"], ["/opt/%u/bin"]]) {
       expect(() => buildArgv(entry(exec), ["/tmp/evil"])).toThrow(
         "has no fixed program",
       );

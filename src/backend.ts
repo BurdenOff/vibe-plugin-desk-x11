@@ -670,7 +670,8 @@ export class X11DeskBackend implements DeskBackend {
     const wait = Math.max(0, this.lastRestart + every - Date.now());
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null;
-      if (!this.helperNeeded()) return;
+      // A desk action may have brought the helper back meanwhile: no restart, no cooldown.
+      if (!this.helperNeeded() || this.helper?.alive) return;
       this.lastRestart = Date.now();
       this.ensureHelper().catch(() => this.scheduleRestart());
     }, wait);

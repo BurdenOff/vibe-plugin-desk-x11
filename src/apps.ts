@@ -540,7 +540,11 @@ export function buildArgv(
   // executable position would let a caller's file or URL become the program
   // that runs (BOFF-18393).
   const executable = entry.exec[0];
-  if (executable === undefined || /%[A-Za-z%]/.test(executable)) {
+  // `%%` is the escape for a literal percent sign; any other field code is refused.
+  if (
+    executable === undefined ||
+    /%[A-Za-z]/.test(executable.replace(/%%/g, ""))
+  ) {
     throw new AppRefusal(
       "TARGET_NOT_FOUND",
       `${entry.id} has no fixed program to start`,
