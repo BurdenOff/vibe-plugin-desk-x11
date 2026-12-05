@@ -276,13 +276,14 @@ def app_from_wm_class(wm_class: Any) -> App:
 def wm_class_matches(wanted: str, wm_class: Any) -> bool:
     """Does an `app` selector (list_windows, window targets, focus_window,
     close_app, window_state) name this WM_CLASS? The full class or instance,
-    trimmed and case-insensitive, with inner whitespace kept: never a clipped
-    label, so two classes that share a prefix are never both selected. A
-    blank selector names nothing."""
-    target = wanted.strip().lower()
-    if not target:
+    exactly as the window sets it, case-insensitive: never a clipped or
+    trimmed label, so two classes that differ only in a prefix past the
+    limit or in whitespace are never both selected. A blank selector names
+    nothing."""
+    if not wanted.strip():
         return False
-    return any(c.strip().lower() == target for c in (wm_class or ()) if isinstance(c, str))
+    target = wanted.lower()
+    return any(c.lower() == target for c in (wm_class or ()) if isinstance(c, str))
 
 
 def app_identity(value: Optional[str]) -> str:
@@ -2105,11 +2106,8 @@ class DeskServer:
 
     def op_list_windows(self, req: Dict[str, Any]) -> Dict[str, Any]:
         wanted = req.get("app")
-        if wanted is not None:
-            # Trimmed like the identity list_windows reports (app_identity).
-            wanted = wanted.strip() if isinstance(wanted, str) else None
-            if not wanted or len(wanted) > MAX_SCOPE_APP:
-                raise not_found(f"app must be a WM_CLASS name of 1 to {MAX_SCOPE_APP} characters")
+        if wanted is not None and (not isinstance(wanted, str) or not wanted.strip() or len(wanted) > MAX_SCOPE_APP):
+            raise not_found(f"app must be a WM_CLASS name of 1 to {MAX_SCOPE_APP} characters")
         front = self._front_client_id()
         windows: List[Dict[str, Any]] = []
         truncated = False

@@ -596,10 +596,12 @@ class ScopeParsingTest(unittest.TestCase):
 
 
 class AppNamesTest(unittest.TestCase):
-    def test_list_windows_filter_matches_the_reported_identity(self):
+    def test_window_selectors_match_the_exact_class(self):
         long_class = "C" * 256
-        self.assertTrue(h.wm_class_matches(long_class, ("inst", " " + long_class)))
-        self.assertTrue(h.wm_class_matches(" mousepad ", ("mousepad", "Mousepad")))
+        self.assertTrue(h.wm_class_matches(long_class.lower(), ("inst", long_class)))
+        self.assertTrue(h.wm_class_matches("Mousepad", ("mousepad", "Mousepad")))
+        # Whitespace-distinct classes stay separately selectable.
+        self.assertFalse(h.wm_class_matches("Editor", ("x", "Editor ")))
         self.assertFalse(h.wm_class_matches("a b", ("a  b", "A  B")))
         self.assertTrue(h.wm_class_matches("a  b", ("a  b", "A  B")))
         self.assertFalse(h.wm_class_matches("x", ()))
