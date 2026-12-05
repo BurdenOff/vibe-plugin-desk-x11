@@ -596,6 +596,14 @@ class ScopeParsingTest(unittest.TestCase):
 
 
 class AppNamesTest(unittest.TestCase):
+    def test_list_windows_filter_matches_the_reported_identity(self):
+        long_class = "C" * 256
+        self.assertTrue(h.wm_class_matches(long_class, ("inst", " " + long_class)))
+        self.assertTrue(h.wm_class_matches(" mousepad ", ("mousepad", "Mousepad")))
+        self.assertFalse(h.wm_class_matches("a b", ("a  b", "A  B")))
+        self.assertTrue(h.wm_class_matches("a  b", ("a  b", "A  B")))
+        self.assertFalse(h.wm_class_matches("x", ()))
+
     def test_long_wm_class_names_match_the_scope(self):
         # Names up to the 256-character scope limit keep their full identity,
         # so a scope that names them allows their windows (BOFF-18648).

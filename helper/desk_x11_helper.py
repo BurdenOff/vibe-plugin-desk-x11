@@ -273,6 +273,13 @@ def app_from_wm_class(wm_class: Any) -> App:
     return app
 
 
+def wm_class_matches(wanted: str, wm_class: Any) -> bool:
+    """Does a list_windows `app` filter name this WM_CLASS? Compared like the
+    allow list: the trimmed identity, case-insensitively, inner whitespace kept."""
+    target = wanted.strip().lower()
+    return any(app_identity(c).lower() == target for c in (wm_class or ()) if isinstance(c, str))
+
+
 def app_identity(value: Optional[str]) -> str:
     """A WM_CLASS value as the allow list compares it.
 
@@ -2093,15 +2100,18 @@ class DeskServer:
 
     def op_list_windows(self, req: Dict[str, Any]) -> Dict[str, Any]:
         wanted = req.get("app")
-        if wanted is not None and (not isinstance(wanted, str) or not wanted or len(wanted) > MAX_SCOPE_APP):
-            raise not_found(f"app must be a WM_CLASS name of 1 to {MAX_SCOPE_APP} characters")
+        if wanted is not None:
+            # Trimmed like the identity list_windows reports (app_identity).
+            wanted = wanted.strip() if isinstance(wanted, str) else None
+            if not wanted or len(wanted) > MAX_SCOPE_APP:
+                raise not_found(f"app must be a WM_CLASS name of 1 to {MAX_SCOPE_APP} characters")
         front = self._front_client_id()
         windows: List[Dict[str, Any]] = []
         truncated = False
         for window in self._client_windows():
             try:
                 wm_class = window.get_wm_class() or ()
-                if wanted is not None and wanted.lower() not in (c.lower() for c in wm_class):
+                if wanted is not None and not wm_class_matches(wanted, wm_class):
                     continue
                 info = self._window_info(window, front)
             except xerror.XError:
