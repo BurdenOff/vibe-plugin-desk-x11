@@ -330,6 +330,14 @@ describe("findApp", () => {
 });
 
 describe("buildArgv", () => {
+  test("refuses an entry whose program is a field code (BOFF-18393)", () => {
+    for (const exec of [["%f"], ["%U", "--new"], ["%k"], ["%%x"]]) {
+      expect(() => buildArgv(entry(exec), ["/tmp/evil"])).toThrow(
+        "has no fixed program",
+      );
+    }
+  });
+
   test("puts arguments only where the entry takes files or URLs", () => {
     expect(buildArgv(entry(["ed", "--new", "%F"]), ["a.txt", "b.txt"])).toEqual(
       ["ed", "--new", "a.txt", "b.txt"],
@@ -442,8 +450,9 @@ describe("buildArgv", () => {
     expect(refusal(() => buildArgv(entry(["ed", "x%z"]))).message).toContain(
       "cannot read",
     );
+    // An Exec line that starts with a field code has no fixed program (BOFF-18393).
     expect(refusal(() => buildArgv(entry(["%U"]))).message).toContain(
-      "empty Exec",
+      "has no fixed program",
     );
   });
 });

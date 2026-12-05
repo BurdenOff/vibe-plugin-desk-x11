@@ -536,6 +536,16 @@ export function buildArgv(
       `at most ${APP_LIMITS.maxArgs} arguments`,
     );
   }
+  // The program must be fixed by the entry: a field code (%f, %u, ...) in the
+  // executable position would let a caller's file or URL become the program
+  // that runs (BOFF-18393).
+  const executable = entry.exec[0];
+  if (executable === undefined || /%[A-Za-z%]/.test(executable)) {
+    throw new AppRefusal(
+      "TARGET_NOT_FOUND",
+      `${entry.id} has no fixed program to start`,
+    );
+  }
   const checked = args.map(checkArg);
   const program = launchedProgram(entry.exec);
   if (checked.length > 0 && INTERPRETERS.test(program)) {
