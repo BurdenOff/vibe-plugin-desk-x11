@@ -449,6 +449,8 @@ def fake_server(active=None, focus=0, windows=()):
     server.root = FakeRoot(active)
     server.atom = lambda _name: 0
     server.d = FakeDisplay({w.id: w for w in windows}, focus)
+    # No SHAPE extension unless a test gives the version (BOFF-18819).
+    server.shape_version = ()
     return server
 
 
@@ -666,8 +668,8 @@ class AppNamesTest(unittest.TestCase):
 
 # Top first: a terminal over the left half of an editor.
 LAYERS = [
-    (0, 0, 50, 100, XTERM, 200, True),
-    (0, 0, 100, 100, MOUSEPAD, 100, True),
+    (0, 0, 50, 100, XTERM, 200, True, None, None),
+    (0, 0, 100, 100, MOUSEPAD, 100, True, None, None),
 ]
 
 
@@ -691,7 +693,7 @@ class LayersTest(unittest.TestCase):
         self.assertFalse(h.element_in_scope(LAYERS, APPROVED, (60, 10, 20, 10), None))
         self.assertFalse(h.element_in_scope(LAYERS, APPROVED, (200, 10, 20, 10), 100))
         # An InputOnly window over the element does not hide it.
-        glass = [(50, 0, 50, 100, XTERM, 200, False)] + LAYERS
+        glass = [(50, 0, 50, 100, XTERM, 200, False, None, None)] + LAYERS
         self.assertTrue(h.element_in_scope(glass, APPROVED, (60, 10, 20, 10), 100))
         self.assertEqual(h.layer_at(glass, 60, 10)[4], XTERM)
 
@@ -701,11 +703,11 @@ class LayersTest(unittest.TestCase):
         # Bottom: an approved window over the whole screen; top: a terminal
         # over column 1; an off-screen window is ignored.
         layers = [
-            (1, 0, 1, 2, XTERM, 2, True),
-            (50, 50, 5, 5, XTERM, 2, True),
+            (1, 0, 1, 2, XTERM, 2, True, None, None),
+            (50, 50, 5, 5, XTERM, 2, True, None, None),
             # An InputOnly window draws nothing, so it hides nothing.
-            (2, 0, 1, 2, XTERM, 2, False),
-            (0, 0, 3, 2, MOUSEPAD, 1, True),
+            (2, 0, 1, 2, XTERM, 2, False, None, None),
+            (0, 0, 3, 2, MOUSEPAD, 1, True, None, None),
         ]
         out = h.compose_scoped(rgb, width, height, layers, APPROVED)
 
@@ -720,8 +722,52 @@ class LayersTest(unittest.TestCase):
             # The desktop behind every window.
             self.assertEqual(px(out, 3, y), b"\x00\x00\x00")
 
+    def test_a_shaped_window_counts_only_inside_its_regions(self):
+        # XTerm is an L of two rectangles over Mousepad; its input region is
+        # the top rectangle only (BOFF-18819).
+        bounding = ((0, 0, 50, 10), (0, 10, 10, 90))
+        pointer = ((0, 0, 50, 10),)
+        layers = [(0, 0, 50, 100, XTERM, 200, True, bounding, pointer)] + LAYERS[1:]
+        self.assertEqual(h.layer_at(layers, 5, 5)[4], XTERM)
+        self.assertEqual(h.layer_at(layers, 5, 50)[4], XTERM)
+        # Outside the bounding region the editor below shows.
+        self.assertEqual(h.layer_at(layers, 30, 50)[4], MOUSEPAD)
+        # A click at (5, 50) passes through to the editor: outside the input region.
+        self.assertEqual(h.layer_at(layers, 5, 50, pointer=True)[4], MOUSEPAD)
+        self.assertEqual(h.layer_at(layers, 5, 5, pointer=True)[4], XTERM)
+        # An element of the editor in the transparent part is in scope.
+        self.assertTrue(h.element_in_scope(layers, APPROVED, (20, 40, 20, 20), 100))
+        self.assertFalse(h.element_in_scope(layers, APPROVED, (2, 40, 5, 5), 100))
+        # An empty bounding region draws nothing anywhere.
+        empty = [(0, 0, 50, 100, XTERM, 200, True, (), None)] + LAYERS[1:]
+        self.assertEqual(h.layer_at(empty, 5, 5)[4], MOUSEPAD)
+
+    def test_compose_paints_a_shaped_window_only_inside_its_bounding_region(self):
+        width, height = 3, 2
+        rgb = bytes(range(1, 1 + width * height * 3))
+        layers = [
+            # A terminal shaped to the pixel (0, 0) only, over an approved editor.
+            (0, 0, 3, 2, XTERM, 2, True, ((0, 0, 1, 1),), None),
+            (0, 0, 3, 2, MOUSEPAD, 1, True, None, None),
+        ]
+        out = h.compose_scoped(rgb, width, height, layers, APPROVED)
+        self.assertEqual(bytes(out[0:3]), b"\x00\x00\x00")
+        self.assertEqual(bytes(out[3:]), rgb[3:])
+
+    def test_shape_region_on_the_root_window(self):
+        box = (10, 20, 30, 40)
+        self.assertIsNone(h.shape_region([FakeRect(0, 0, 30, 40)], 10, 20, box))
+        self.assertEqual(
+            h.shape_region([FakeRect(0, 0, 5, 5), FakeRect(5, 5, 0, 3)], 10, 20, box),
+            ((10, 20, 5, 5),),
+        )
+        self.assertEqual(h.shape_region([], 10, 20, box), ())
+        with self.assertRaises(h.OpError) as caught:
+            h.shape_region([FakeRect(0, 0, 1, 1)] * (h.MAX_SHAPE_RECTS + 1), 10, 20, box)
+        self.assertEqual(caught.exception.code, "LOCAL_CONSENT_OFF")
+
     def test_compose_with_nothing_approved_is_black(self):
-        out = h.compose_scoped(b"\xff" * 12, 2, 2, [(0, 0, 2, 2, XTERM, 1, True)], APPROVED)
+        out = h.compose_scoped(b"\xff" * 12, 2, 2, [(0, 0, 2, 2, XTERM, 1, True, None, None)], APPROVED)
         self.assertEqual(bytes(out), b"\x00" * 12)
 
 
@@ -739,10 +785,23 @@ class FakeAttrs:
 class LayerWindow(FakeWindow):
     """A top-level window with a box, a WM_CLASS and a _NET_WM_PID."""
 
-    def __init__(self, wid, wm_class, box, pid=None, viewable=True, input_only=False, border=0):
+    def __init__(self, wid, wm_class, box, pid=None, viewable=True, input_only=False, border=0, shapes=None):
         super().__init__(wid, wm_class)
         self.box, self.pid, self.border = box, pid, border
         self.viewable, self.input_only = viewable, input_only
+        # XShape rectangles by kind, relative to the window origin inside
+        # the border; a missing kind is the unshaped default (BOFF-18819).
+        self.shapes = shapes or {}
+
+    def shape_get_rectangles(self, kind):
+        class Reply:
+            pass
+
+        reply = Reply()
+        x, y, w, hgt = self.box
+        b = self.border
+        reply.rectangles = self.shapes.get(kind, [FakeRect(-b, -b, w + 2 * b, hgt + 2 * b)])
+        return reply
 
     def get_attributes(self):
         if self.gone:
@@ -782,11 +841,52 @@ class ServerScopeTest(unittest.TestCase):
         self.assertEqual(
             server._layers(),
             [
-                (0, 0, 52, 102, {"name": "XTerm", "instance": "xterm"}, 200, True),
-                (0, 0, 10, 10, {"name": "Y", "instance": "y"}, None, False),
-                (0, 0, 100, 100, MOUSEPAD, 100, True),
+                (0, 0, 52, 102, {"name": "XTerm", "instance": "xterm"}, 200, True, None, None),
+                (0, 0, 10, 10, {"name": "Y", "instance": "y"}, None, False, None, None),
+                (0, 0, 100, 100, MOUSEPAD, 100, True, None, None),
             ],
         )
+
+    def test_layers_carry_shape_regions_when_the_server_has_shape(self):
+        shaped = LayerWindow(
+            16,
+            ("xterm", "XTerm"),
+            (10, 10, 50, 50),
+            pid=200,
+            border=1,
+            shapes={h.shape.SK.Bounding: [FakeRect(0, 0, 10, 10)], h.shape.SK.Input: [FakeRect(0, 0, 5, 5)]},
+        )
+        server = scoped_server([self.editor, shaped])
+        server.shape_version = (1, 1)
+        top = server._layers()[0]
+        self.assertEqual(top[:4], (10, 10, 52, 52))
+        self.assertEqual(top[7], ((11, 11, 10, 10),))
+        self.assertEqual(top[8], ((11, 11, 5, 5),))
+        # Unshaped windows read back as their box: None.
+        self.assertEqual(server._layers()[1][7:], (None, None))
+        # SHAPE 1.0 has no input region.
+        server.shape_version = (1, 0)
+        self.assertEqual(server._layers()[0][8], None)
+
+    def test_a_click_through_a_shaped_window_reaches_the_window_below(self):
+        # BOFF-18819: the terminal's box covers the point, but its input
+        # region does not, so the X server sends the click to the editor.
+        term = LayerWindow(
+            17,
+            ("xterm", "XTerm"),
+            (0, 0, 100, 100),
+            pid=200,
+            shapes={h.shape.SK.Input: [FakeRect(0, 0, 10, 10)]},
+        )
+        server = scoped_server([self.editor, term])
+        server.shape_version = (1, 1)
+        server._require_at(50, 50)
+        with self.assertRaises(h.OpError):
+            server._require_at(5, 5)
+        # Without SHAPE the whole box counts, as before.
+        server.shape_version = ()
+        with self.assertRaises(h.OpError):
+            server._require_at(50, 50)
 
     def test_a_frame_shows_the_client_inside_it(self):
         frame = LayerWindow(20, None, (5, 5, 30, 30))
@@ -794,9 +894,9 @@ class ServerScopeTest(unittest.TestCase):
         client.wm_state = True
         frame.children = [client]
         server = scoped_server([frame])
-        self.assertEqual(server._layers(), [(5, 5, 30, 30, MOUSEPAD, 7, True)])
+        self.assertEqual(server._layers(), [(5, 5, 30, 30, MOUSEPAD, 7, True, None, None)])
         empty = LayerWindow(22, None, (0, 0, 9, 9))
-        self.assertEqual(scoped_server([empty])._layers(), [(0, 0, 9, 9, None, None, True)])
+        self.assertEqual(scoped_server([empty])._layers(), [(0, 0, 9, 9, None, None, True, None, None)])
 
     def test_too_many_windows_on_screen_is_refused(self):
         many = [LayerWindow(100 + i, ("a", "A"), (0, 0, 1, 1)) for i in range(h.MAX_TOPLEVELS + 1)]
@@ -1092,6 +1192,51 @@ class ControlsPureTest(unittest.TestCase):
         self.assertIsNone(h.raw_input_kind(h.XI_RAW_MOTION, b"\x00" * 4, xtest))
         self.assertIsNone(h.raw_input_kind(h.XI_RAW_MOTION, None, xtest))
         self.assertEqual(h.raw_input_kind(h.XI_RAW_MOTION, bytearray(self.raw(6)), xtest), "pointer")
+
+    def test_kill_chord_from_raw_key_events(self):
+        # BOFF-18819. Keycodes: Shift 50, Control 37, Alt 64, K 45.
+        rows = [[50, 62], [66], [37, 105], [64, 0], [], [], [], []]
+        xtest = frozenset({9})
+        press, release = h.XI_RAW_KEY_PRESS, h.XI_RAW_KEY_RELEASE
+
+        def key(code, source=6):
+            return h.RAW_EVENT_HEAD.pack(3, 1, code, source) + bytes(8)
+
+        chord = h.KillChord(45, rows)
+        self.assertFalse(chord.feed(press, key(45), xtest))  # K alone
+        for code in (37, 64, 50):
+            self.assertFalse(chord.feed(press, key(code), xtest))
+        self.assertTrue(chord.feed(press, key(45), xtest))
+        # A released modifier breaks the chord.
+        self.assertFalse(chord.feed(release, key(50), xtest))
+        self.assertFalse(chord.feed(press, key(45), xtest))
+        # The right-hand Shift works as well.
+        chord.feed(press, key(62), xtest)
+        self.assertTrue(chord.feed(press, key(45), xtest))
+
+        # XTEST input (the helper's own typing) neither holds nor presses.
+        injected = h.KillChord(45, rows)
+        for code in (37, 64, 50):
+            injected.feed(press, key(code, source=9), xtest)
+        self.assertFalse(injected.feed(press, key(45), xtest))
+        for code in (37, 64, 50):
+            injected.feed(press, key(code), xtest)
+        self.assertFalse(injected.feed(press, key(45, source=9), xtest))
+        self.assertTrue(injected.feed(press, key(45), xtest))
+
+        # Other event types, short bodies and no K keycode are ignored.
+        self.assertFalse(chord.feed(h.XI_RAW_MOTION, key(45), xtest))
+        self.assertFalse(chord.feed(press, b"\x00" * 4, xtest))
+        self.assertFalse(chord.feed(press, None, xtest))
+        nokey = h.KillChord(0, rows)
+        for code in (37, 64, 50):
+            nokey.feed(press, key(code), xtest)
+        self.assertFalse(nokey.feed(press, key(0), xtest))
+        # A keyboard map without an Alt key never completes the chord.
+        no_alt = h.KillChord(45, [[50], [], [37]])
+        for code in (37, 50):
+            no_alt.feed(press, key(code), xtest)
+        self.assertFalse(no_alt.feed(press, key(45), xtest))
 
     def test_throttle_reports_once_per_kind_per_interval(self):
         now = [10.0]

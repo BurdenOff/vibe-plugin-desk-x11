@@ -316,4 +316,72 @@ describe.skipIf(!RUN)("own-machine safety on a real X server (Xvnc)", () => {
     expect(events).toContainEqual({ event: "kill", source: "hotkey" });
     expect(Date.now() - pressed).toBeLessThan(1_000);
   }, 30_000);
+
+  test("the kill hotkey works while another client grabs the keyboard", async () => {
+    // BOFF-18819: an open menu or a full-screen program holds an active
+    // keyboard grab, so the passive hotkey grab never fires. The raw key
+    // events still reach the helper (XI 2.1).
+    const grabber = spawn(
+      "python3",
+      [
+        "-c",
+        [
+          "import time",
+          "from Xlib import X, display",
+          "d = display.Display()",
+          "w = d.screen().root",
+          "k = w.grab_keyboard(False, X.GrabModeAsync, X.GrabModeAsync, X.CurrentTime)",
+          "d.sync()",
+          "print(k, flush=True)",
+          "time.sleep(30)",
+        ].join("\n"),
+      ],
+      {
+        env: { ...process.env, DISPLAY: display },
+        stdio: ["ignore", "pipe", "inherit"],
+      },
+    );
+    try {
+      const grabbed = await new Promise<string>((resolve) => {
+        grabber.stdout?.once("data", (chunk: Buffer) =>
+          resolve(chunk.toString("utf8").trim()),
+        );
+      });
+      expect(grabbed).toBe("0"); // GrabSuccess
+      await Bun.sleep(600); // past KILL_REPEAT_S of the previous test
+      events.length = 0;
+      const pressed = Date.now();
+      for (const sym of [KEYSYM.control, KEYSYM.alt, KEYSYM.shift, KEYSYM.k]) {
+        rfb.key(sym, true);
+      }
+      for (const sym of [KEYSYM.k, KEYSYM.shift, KEYSYM.alt, KEYSYM.control]) {
+        rfb.key(sym, false);
+      }
+      while (
+        !events.some((e) => e.event === "kill") &&
+        Date.now() - pressed < 2_000
+      ) {
+        await Bun.sleep(10);
+      }
+      expect(events).toContainEqual({ event: "kill", source: "hotkey" });
+      expect(Date.now() - pressed).toBeLessThan(1_000);
+      // One press, one kill.
+      await Bun.sleep(300);
+      expect(events.filter((e) => e.event === "kill")).toHaveLength(1);
+
+      // Ctrl+Alt+K without Shift is not the hotkey.
+      await Bun.sleep(600);
+      events.length = 0;
+      for (const sym of [KEYSYM.control, KEYSYM.alt, KEYSYM.k]) {
+        rfb.key(sym, true);
+      }
+      for (const sym of [KEYSYM.k, KEYSYM.alt, KEYSYM.control]) {
+        rfb.key(sym, false);
+      }
+      await Bun.sleep(400);
+      expect(events.some((e) => e.event === "kill")).toBe(false);
+    } finally {
+      grabber.kill("SIGTERM");
+    }
+  }, 30_000);
 });
