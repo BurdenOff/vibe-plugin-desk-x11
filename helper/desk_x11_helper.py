@@ -274,10 +274,15 @@ def app_from_wm_class(wm_class: Any) -> App:
 
 
 def wm_class_matches(wanted: str, wm_class: Any) -> bool:
-    """Does a list_windows `app` filter name this WM_CLASS? Compared like the
-    allow list: the trimmed identity, case-insensitively, inner whitespace kept."""
+    """Does an `app` selector (list_windows, window targets, focus_window,
+    close_app, window_state) name this WM_CLASS? The full class or instance,
+    trimmed and case-insensitive, with inner whitespace kept: never a clipped
+    label, so two classes that share a prefix are never both selected. A
+    blank selector names nothing."""
     target = wanted.strip().lower()
-    return any(app_identity(c).lower() == target for c in (wm_class or ()) if isinstance(c, str))
+    if not target:
+        return False
+    return any(c.strip().lower() == target for c in (wm_class or ()) if isinstance(c, str))
 
 
 def app_identity(value: Optional[str]) -> str:

@@ -603,6 +603,12 @@ class AppNamesTest(unittest.TestCase):
         self.assertFalse(h.wm_class_matches("a b", ("a  b", "A  B")))
         self.assertTrue(h.wm_class_matches("a  b", ("a  b", "A  B")))
         self.assertFalse(h.wm_class_matches("x", ()))
+        # Blank selectors name nothing, not an empty instance.
+        self.assertFalse(h.wm_class_matches("  ", ("", "Editor")))
+        # Over-limit classes match only in full, never by a shared prefix.
+        a_class, b_class = "E" * 300 + "a", "E" * 300 + "b"
+        self.assertTrue(h.wm_class_matches(a_class, ("i", a_class)))
+        self.assertFalse(h.wm_class_matches(a_class, ("i", b_class)))
 
     def test_long_wm_class_names_match_the_scope(self):
         # Names up to the 256-character scope limit keep their full identity,
