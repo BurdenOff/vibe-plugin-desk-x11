@@ -1109,23 +1109,24 @@ def kill_keycode(first: int, keysyms: Sequence[Sequence[int]]) -> int:
     return best[1] if best is not None else 0
 
 
-def xtest_devices_of(d: Any) -> frozenset:
-    """The XTEST devices (one per master) on `d`'s server: input from them is
-    synthetic, never the person's."""
+def input_devices_of(d: Any) -> Tuple[frozenset, frozenset]:
+    """The XTEST devices (one per master) on `d`'s server, whose input is
+    synthetic and never the person's, and every device id it has."""
     info = d.xinput_query_device(xinput.AllDevices)
-    return frozenset(
+    xtest = frozenset(
         dev.deviceid
         for dev in info.devices
         if "XTEST" in (dev.name.decode("utf-8", "replace") if isinstance(dev.name, bytes) else str(dev.name))
     )
+    return xtest, frozenset(dev.deviceid for dev in info.devices)
 
 
 # Wait before reading the maps again after a failed read.
 KEYMAP_RETRY_S = 1.0
 
 # What a keymap read hands back: the newest request it covers, K's keycode,
-# the modifier map and the XTEST devices.
-KeymapRead = Tuple[int, int, Sequence[Sequence[int]], frozenset]
+# the modifier map, the XTEST devices and every device id.
+KeymapRead = Tuple[int, int, Sequence[Sequence[int]], frozenset, frozenset]
 
 
 class KeymapReader(threading.Thread):
@@ -1151,7 +1152,7 @@ class KeymapReader(threading.Thread):
         self.wanted.set()
         return self.asked
 
-    def read(self) -> Tuple[int, Sequence[Sequence[int]], frozenset]:
+    def read(self) -> Tuple[int, Sequence[Sequence[int]], frozenset, frozenset]:
         if self.d is None:
             d = xdisplay.Display()
             # XI2 requests need the client's XI version announced first.
@@ -1161,7 +1162,8 @@ class KeymapReader(threading.Thread):
         info = self.d.display.info
         first = int(info.min_keycode)
         keysyms = self.d.get_keyboard_mapping(first, int(info.max_keycode) - first + 1)
-        maps = kill_keycode(first, keysyms), self.d.get_modifier_mapping(), xtest_devices_of(self.d)
+        xtest, known = input_devices_of(self.d)
+        maps = kill_keycode(first, keysyms), self.d.get_modifier_mapping(), xtest, known
         # This connection selects nothing, but X still sends it every
         # MappingNotify (the helper's own typing makes them); drop what came
         # in so the queue stays empty over a long session.
@@ -1176,8 +1178,8 @@ class KeymapReader(threading.Thread):
             self.wanted.clear()
             ticket = self.asked
             try:
-                code, rows, xtest = self.read()
-                self.deliver((ticket, code, rows, xtest))
+                code, rows, xtest, known = self.read()
+                self.deliver((ticket, code, rows, xtest, known))
             except (xerror.ConnectionClosedError, BrokenPipeError, ConnectionError):
                 return  # the X server went away; the main connection reports it
             except Exception as exc:  # noqa: BLE001 - the chord keeps the old maps
@@ -1229,6 +1231,9 @@ class Controls(threading.Thread):
         # master's XTEST device is not known before that. The number of that
         # request, or 0.
         self.devices_pending = 0
+        # Every device id at the last read: during a pending read, input
+        # from these is still classified as before.
+        self.known_devices: frozenset = frozenset()
         self.throttle = Throttle(INPUT_REPORT_S)
         self.last_kill = 0.0
         self.kill_code = 0
@@ -1335,10 +1340,15 @@ class Controls(threading.Thread):
                     if self.keymap is not None:
                         self.devices_pending = self.keymap.request()
                     continue
-                if self.devices_pending:
-                    # A source may be a new master's XTEST device: neither a
-                    # kill nor the person's input until the devices are read.
-                    # The passive grab still sees the hotkey.
+                if self.devices_pending and not self._known_source(data):
+                    # A device that came with the change may be a new
+                    # master's XTEST device, so it never makes a kill (the
+                    # passive grab still sees the hotkey). Its input still
+                    # pauses a watched session, the safe reading.
+                    if self.watching and evtype in (XI_RAW_KEY_PRESS, XI_RAW_BUTTON_PRESS, XI_RAW_MOTION):
+                        kind = "keyboard" if evtype == XI_RAW_KEY_PRESS else "pointer"
+                        if self.throttle.due(kind):
+                            emit("input", kind=kind)
                     continue
                 # The passive grab sees the hotkey unless another client
                 # holds the keyboard; the raw events see it in both cases,
@@ -1350,6 +1360,13 @@ class Controls(threading.Thread):
                     if kind is not None and self.throttle.due(kind):
                         emit("input", kind=kind)
 
+    def _known_source(self, data: Any) -> bool:
+        """Is a raw event's source a device known before the pending read?"""
+        if not isinstance(data, (bytes, bytearray)) or len(data) < RAW_EVENT_HEAD.size:
+            return False
+        source = RAW_EVENT_HEAD.unpack_from(bytes(data))[3]
+        return source in self.known_devices
+
     def _apply_keymaps(self) -> None:
         """Take the newest maps the keymap reader has read, if any."""
         latest: Optional[KeymapRead] = None
@@ -1360,8 +1377,9 @@ class Controls(threading.Thread):
                 break
         if latest is None:
             return
-        ticket, code, rows, xtest = latest
+        ticket, code, rows, xtest, known = latest
         self.xtest_devices = xtest
+        self.known_devices = known
         if self.chord is not None:
             self.chord = self.chord.remap(code, rows)
         if self.devices_pending and ticket >= self.devices_pending:
@@ -1548,7 +1566,9 @@ class Controls(threading.Thread):
     # -- the input watch -----------------------------------------------------
 
     def _xtest_devices(self) -> frozenset:
-        return xtest_devices_of(self.d)
+        xtest, known = input_devices_of(self.d)
+        self.known_devices = known
+        return xtest
 
     def _watch(self, on: bool) -> None:
         if on == self.watching:

@@ -1386,6 +1386,7 @@ class ControlsPureTest(unittest.TestCase):
                 class Info:
                     devices = [Dev(4, b"Virtual core XTEST keyboard"), Dev(9, b"AT keyboard"), Dev(12, "XTEST pointer 2")]
 
+
                 return Info()
 
             def __init__(self):
@@ -1410,6 +1411,7 @@ class ControlsPureTest(unittest.TestCase):
         controls.chord = h.KillChord(45, [[50], [], [37], [64], [], [], [], []])
         controls.xtest_devices = frozenset()
         controls.devices_pending = 0
+        controls.known_devices = frozenset()
         controls.keymap = h.KeymapReader(controls._keymap_read)
         controls.keymap.d = BlockedDisplay()
         controls.keymap.start()
@@ -1435,6 +1437,7 @@ class ControlsPureTest(unittest.TestCase):
             controls._apply_keymaps()
             self.assertEqual(controls.chord.k_code, 9)
             self.assertEqual(controls.xtest_devices, frozenset({4, 12}))
+            self.assertEqual(controls.known_devices, frozenset({4, 9, 12}))
             self.assertEqual(controls.keymap.d.events, [])
         finally:
             release.set()
@@ -1479,6 +1482,7 @@ class ControlsPureTest(unittest.TestCase):
         controls.chord = h.KillChord(45, [[50], [], [37], [64], [], [], [133], []])
         controls.chord.held = {(3, 9, 133)}  # Super held on a keyboard that left
         controls.devices_pending = 0
+        controls.known_devices = frozenset({9})
         controls.keymaps = h.queue.SimpleQueue()
         controls._events()
         self.assertEqual(controls.chord.held, set())
@@ -1495,19 +1499,36 @@ class ControlsPureTest(unittest.TestCase):
 
         emitted = []
         real_emit = h.emit
-        h.emit = lambda kind, **fields: emitted.append(kind)
+        h.emit = lambda event, **fields: emitted.append(event)
         try:
             controls.last_kill = -1e9
             controls.d.events = [raw(37, 20), raw(64, 20), raw(50, 20), raw(45, 20)]
             controls._events()
             self.assertEqual(emitted, [])
             self.assertEqual(controls.chord.held, set())
+            # The person's keyboard 9, known before the change, still stops
+            # the desk while the read is pending.
+            controls.d.events = [raw(37, 9), raw(64, 9), raw(50, 9), raw(45, 9)]
+            controls._events()
+            self.assertEqual(emitted, ["kill"])
+            emitted.clear()
+            controls.last_kill = -1e9
+            # With the watch on, input from the new device pauses the
+            # session (the safe reading) but never kills.
+            controls.watching = True
+            controls.throttle = h.Throttle(0.0)
+            controls.d.events = [raw(37, 20)]
+            controls._events()
+            self.assertEqual(emitted, ["input"])
+            emitted.clear()
+            controls.watching = False
+            controls.chord.forget()
             # A read older than the hierarchy change does not end the wait.
-            controls.keymaps.put((0, 45, [[50], [], [37], [64], [], [], [133], []], frozenset({20})))
+            controls.keymaps.put((0, 45, [[50], [], [37], [64], [], [], [133], []], frozenset({20}), frozenset({9, 20})))
             controls._apply_keymaps()
             self.assertEqual(controls.devices_pending, 1)
             # The read covering it does; the new master's XTEST device 20 is known.
-            controls.keymaps.put((1, 45, [[50], [], [37], [64], [], [], [133], []], frozenset({20})))
+            controls.keymaps.put((1, 45, [[50], [], [37], [64], [], [], [133], []], frozenset({20}), frozenset({9, 20})))
             controls._apply_keymaps()
             self.assertEqual(controls.devices_pending, 0)
             self.assertEqual(controls.xtest_devices, frozenset({20}))
