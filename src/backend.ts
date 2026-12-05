@@ -189,6 +189,8 @@ export interface X11DeskOptions {
   applicationDirs?: readonly string[];
   /** The kill hotkey and notices from the helper (S-16567). */
   onEvent?: (event: Exclude<HelperEvent, { event: "input" }>) => void;
+  /** Least time between two helper restarts (default 5 s). Tests only. */
+  restartEveryMs?: number;
 }
 
 /** What the desk meta asks the indicator to show; null hides it. */
@@ -419,6 +421,8 @@ export class X11DeskBackend implements DeskBackend {
   private helperStarts = 0;
   /** When a helper was last restarted by {@link onHelperExit}. */
   private lastRestart = 0;
+  /** The pending restart, while one waits out the rate limit (BOFF-18393). */
+  private restartTimer: ReturnType<typeof setTimeout> | null = null;
   /** The indicator the meta last asked for; a restarted helper shows it again. */
   private indicator: X11IndicatorState | null = null;
   /** The desk meta's `onUserInput` listeners (S-16567). */
@@ -644,14 +648,34 @@ export class X11DeskBackend implements DeskBackend {
    * cannot spin.
    */
   private onHelperExit(): void {
-    if (this.closed) return;
-    if (!this.indicator && this.inputListeners.size === 0) return;
-    const now = Date.now();
-    if (now - this.lastRestart < RESTART_EVERY_MS) return;
-    this.lastRestart = now;
-    void this.ensureHelper().catch(() => {
-      /* reported by the next action */
-    });
+    this.scheduleRestart();
+  }
+
+  /** Whether the helper must run without an action: the indicator or the input watch lives there. */
+  private helperNeeded(): boolean {
+    return (
+      !this.closed && (this.indicator !== null || this.inputListeners.size > 0)
+    );
+  }
+
+  /**
+   * Start a new helper once the rate limit allows, and try again after it
+   * when the start fails, for as long as the helper is needed (BOFF-18393).
+   * A restart inside the rate limit waits instead of being dropped, so the
+   * indicator, the kill hotkey and the input watch always come back.
+   */
+  private scheduleRestart(): void {
+    if (this.restartTimer || !this.helperNeeded()) return;
+    const every = this.options.restartEveryMs ?? RESTART_EVERY_MS;
+    const wait = Math.max(0, this.lastRestart + every - Date.now());
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = null;
+      // A desk action may have brought the helper back meanwhile: no restart, no cooldown.
+      if (!this.helperNeeded() || this.helper?.alive) return;
+      this.lastRestart = Date.now();
+      this.ensureHelper().catch(() => this.scheduleRestart());
+    }, wait);
+    this.restartTimer.unref?.();
   }
 
   private onHelperEvent(event: HelperEvent): void {
@@ -692,6 +716,10 @@ export class X11DeskBackend implements DeskBackend {
   /** Stop the helper. Safe to call twice; later actions are refused. */
   async close(): Promise<void> {
     this.closed = true;
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
     const starting = this.starting;
     this.starting = null;
     this.helper?.kill();

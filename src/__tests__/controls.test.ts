@@ -320,13 +320,14 @@ describe("an aborted input action stops at once (S-16567)", () => {
     await backend.close();
   });
 
-  test("while the indicator is up, a helper that exits is restarted at once, at most every 5 s", async () => {
+  test("while the indicator is up, a helper that exits is restarted at once, then after the rate limit", async () => {
     const sent: Array<[string, unknown]> = [];
     const starts: number[] = [];
     const backend = new X11DeskBackend({
       display: ":99",
       env: { PATH: process.env.PATH },
       start: recordingStarter(sent, starts),
+      restartEveryMs: 600,
     });
     backend.showIndicator({ stewardId: "s", stewardName: "Ops", since: "now" });
     await Bun.sleep(100);
@@ -336,10 +337,14 @@ describe("an aborted input action stops at once (S-16567)", () => {
     // Restarted without an action, and the indicator is shown again.
     expect(starts).toHaveLength(2);
     expect(sent.filter(([op]) => op === "indicator")).toHaveLength(2);
-    // A second exit right away is not restarted (rate limit).
+    // A second exit right away waits out the rate limit, then is restarted
+    // without another action (BOFF-18393).
     await (await helperOf(backend)).request("die").catch(() => undefined);
     await Bun.sleep(200);
     expect(starts).toHaveLength(2);
+    await Bun.sleep(700);
+    expect(starts).toHaveLength(3);
+    expect(sent.filter(([op]) => op === "indicator")).toHaveLength(3);
     await backend.close();
   });
 });
