@@ -1519,7 +1519,10 @@ class DeskServer:
         cannot raise anything."""
         if self.scope is None:
             return
-        self._require_no_pointer_grab()
+        # Only at the final, server-held check right before the input; a
+        # settling check runs without the server held, before it.
+        if not settle:
+            self._require_no_pointer_grab()
         deadline = time.monotonic() + (WINDOW_SETTLE_S if settle else 0.0)
         while True:
             layer = layer_at(self._layers(), x, y)
@@ -1536,8 +1539,10 @@ class DeskServer:
         grabbing client, whatever window is at the point (BOFF-18393). The
         test is a grab of our own, released at once; with the server held by
         the caller no other client can take the pointer in between."""
+        # Synchronous pointer mode: the person's own pointer events queue
+        # until the grab is released, never lost to the probe.
         status = self.root.grab_pointer(
-            False, 0, X.GrabModeAsync, X.GrabModeAsync, X.NONE, X.NONE, X.CurrentTime
+            False, 0, X.GrabModeSync, X.GrabModeAsync, X.NONE, X.NONE, X.CurrentTime
         )
         if status == X.GrabSuccess:
             self.d.ungrab_pointer(X.CurrentTime)
@@ -2191,12 +2196,19 @@ class DeskServer:
         # Every window is checked (scope, a polite way to close it) before any
         # is closed, so the action never stops half way.
         via_wm = self._supported("_NET_CLOSE_WINDOW")
+        survivors = []
         for window in windows:
             self._require_window_in_scope(window)
-            if not self._closable(window, via_wm):
+            try:
+                closable = self._closable(window, via_wm)
+            except xerror.XError:
+                continue  # it closed on its own meanwhile
+            if not closable:
                 raise unsupported(
                     "a window of the app does not accept a polite close, and there is no forced close"
                 )
+            survivors.append(window)
+        windows = survivors
         for window in windows:
             try:
                 self._close(window, via_wm)
