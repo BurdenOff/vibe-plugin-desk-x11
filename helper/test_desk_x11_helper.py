@@ -895,7 +895,7 @@ class ServerScopeTest(unittest.TestCase):
         # On the right border both readings count: the terminal (unset input
         # region) and the editor (input region set to the reported rectangle).
         apps = h.pointer_apps(server._layers(), 64, 64)
-        self.assertEqual([app["name"] for app in apps], ["Mousepad", "XTerm"])
+        self.assertEqual([app["name"] for app in apps], ["XTerm", "Mousepad"])
         with self.assertRaises(h.OpError):
             server._require_at(64, 64)
         # Inside the reported rectangle both readings agree on the terminal.
@@ -905,6 +905,11 @@ class ServerScopeTest(unittest.TestCase):
         # Both readings approved: allowed on the border too.
         server.scope = frozenset({"mousepad", "xterm"})
         server._require_at(64, 64)
+        # But typing there is refused before the click: which app gets the
+        # click, and so the focus, cannot be told.
+        with self.assertRaises(h.OpError):
+            server._layer_app(64, 64)
+        self.assertEqual(server._layer_app(20, 20)["name"], "XTerm")
         # Only the input region set: the bounding region stays the box.
         partial = LayerWindow(
             19, ("xterm", "XTerm"), (10, 10, 50, 50), pid=200, border=3,
@@ -921,13 +926,25 @@ class ServerScopeTest(unittest.TestCase):
         self.assertEqual(h.pressed_keycodes(keymap), [32, 37, 255])
         self.assertEqual(h.pressed_keycodes([0] * 32), [])
 
-    def test_certain_reads_doubtful_regions_as_the_whole_box(self):
+    def test_pointer_apps_walks_down_every_doubtful_window(self):
         doubtful = h.DoubtfulRegion(((0, 0, 5, 5),))
-        layers = [(0, 0, 10, 10, XTERM, 1, True, None, doubtful), (0, 0, 10, 10, MOUSEPAD, 2, True, None, None)]
-        self.assertEqual(h.certain(layers)[0][8], None)
-        self.assertIs(h.certain(layers)[1], layers[1])
-        self.assertEqual(h.pointer_apps(layers, 7, 7), [MOUSEPAD, XTERM])
+        other = {"name": "Other"}
+        layers = [
+            (0, 0, 10, 10, XTERM, 1, True, None, doubtful),
+            (0, 0, 10, 10, other, 3, True, None, doubtful),
+            # Input set away from the point: certainly not a recipient there.
+            (0, 0, 10, 10, XTERM, 4, True, None, ((0, 0, 1, 1),)),
+            (0, 0, 10, 10, MOUSEPAD, 2, True, None, None),
+        ]
+        # On the border strip each doubtful window may get it, then the editor.
+        self.assertEqual(h.pointer_apps(layers, 7, 7), [XTERM, other, MOUSEPAD])
+        # Inside the reported rectangle the top window certainly gets it.
+        self.assertEqual(h.pointer_apps(layers, 2, 2), [XTERM])
+        # Nothing there: the desktop.
         self.assertEqual(h.pointer_apps(layers, 20, 20), [None])
+        # A window not drawn there (bounding region) is skipped.
+        holed = [(0, 0, 10, 10, XTERM, 1, True, ((0, 0, 1, 1),), None)] + layers[3:]
+        self.assertEqual(h.pointer_apps(holed, 7, 7), [MOUSEPAD])
 
     def test_is_default_shape(self):
         self.assertTrue(h.is_default_shape([FakeRect(-2, -2, 12, 12)], 2, 10, 10))
@@ -1335,6 +1352,12 @@ class ControlsPureTest(unittest.TestCase):
         self.assertTrue(seeded.feed(press, key(45), xtest))
         seeded.feed(release, key(50, source=8), xtest)
         self.assertFalse(seeded.feed(press, key(45), xtest))
+        # An XTEST release ends a seeded key as well (it may have held it).
+        xseed = h.KillChord(45, rows)
+        xseed.seed([37, 64, 50])
+        xseed.feed(release, key(64, source=9), xtest)
+        self.assertEqual(xseed.held, {(None, 37), (None, 50)})
+        self.assertFalse(xseed.feed(press, key(45), xtest))
         # A remap keeps seeded keys too.
         self.assertIn((None, 37), seeded.remap(45, rows).held)
         # A keyboard map without an Alt key never completes the chord.

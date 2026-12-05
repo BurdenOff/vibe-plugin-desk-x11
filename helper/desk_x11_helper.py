@@ -396,24 +396,27 @@ class DoubtfulRegion(tuple):
     checks take both readings and must allow both (pointer_apps)."""
 
 
-def certain(layers: List[Layer]) -> List[Layer]:
-    """The layers with every doubtful input region read as the whole box."""
-    return [
-        layer[:8] + (None,) if isinstance(layer[8], DoubtfulRegion) else layer
-        for layer in layers
-    ]
-
-
 def pointer_apps(layers: List[Layer], x: int, y: int) -> List[App]:
-    """The app whose window gets pointer input at (x, y): one, or two when a
-    doubtful input region makes it either of two (BOFF-18819)."""
-    layer = layer_at(layers, x, y, pointer=True)
-    apps: List[App] = [layer[4] if layer is not None else None]
-    if any(isinstance(other[8], DoubtfulRegion) for other in layers):
-        alt = layer_at(certain(layers), x, y, pointer=True)
-        # Compare the windows, not the tuples: certain() copies the layers.
-        if (alt is None) != (layer is None) or (alt is not None and layer is not None and alt[:7] != layer[:7]):
-            apps.append(alt[4] if alt is not None else None)
+    """Every app whose window may get pointer input at (x, y), top first
+    (BOFF-18819). Walking down the stack, a window whose doubtful input
+    region may or may not hold the point is a possible recipient and the walk
+    goes on; it stops at the first window that certainly gets the input. None
+    stands for the desktop, when no window does."""
+    apps: List[App] = []
+    for layer in layers:
+        lx, ly, lw, lh = layer[0], layer[1], layer[2], layer[3]
+        if not (lx <= x < lx + lw and ly <= y < ly + lh) or not in_region(layer[7], x, y):
+            continue
+        region = layer[8]
+        if isinstance(region, DoubtfulRegion):
+            apps.append(layer[4])
+            if in_region(region, x, y):
+                return apps
+            continue
+        if in_region(region, x, y):
+            apps.append(layer[4])
+            return apps
+    apps.append(None)
     return apps
 
 
@@ -574,7 +577,9 @@ class KillChord:
         """Mark the modifier keys already down when the watch starts, so a
         modifier pressed before a (re)start still counts. The core keymap
         cannot tell which device holds a key, so these are released by a
-        release of that keycode from any device."""
+        release of that keycode from any device, XTEST ones included: a
+        modifier an XTEST client held at the start counts only until that
+        client lets it go."""
         for code in pressed:
             if code in self.modifiers:
                 self.held.add((None, code))
@@ -595,11 +600,14 @@ class KillChord:
         if not isinstance(data, (bytes, bytearray)) or len(data) < RAW_EVENT_HEAD.size:
             return False
         _device, _time, detail, source = RAW_EVENT_HEAD.unpack_from(bytes(data))
+        if evtype == XI_RAW_KEY_RELEASE:
+            # A seeded key has no known device, and an XTEST client may be
+            # the one holding it: any release of the keycode ends it.
+            self.held.discard((None, detail))
         if source in xtest_devices:
             return False
         if evtype == XI_RAW_KEY_RELEASE:
             self.held.discard((source, detail))
-            self.held.discard((None, detail))
             return False
         if detail in self.modifiers:
             self.held.add((source, detail))
@@ -2044,8 +2052,13 @@ class DeskServer:
         return x, y
 
     def _layer_app(self, x: int, y: int) -> App:
-        layer = layer_at(self._layers(), x, y, pointer=True)
-        return layer[4] if layer is not None else None
+        """The app that gets a click at (x, y). Refused when that cannot be
+        told for certain (a doubtful input region, BOFF-18819): the focus
+        check after the click must know which app it expects."""
+        apps = pointer_apps(self._layers(), x, y)
+        if len(apps) > 1:
+            raise refused("the window that gets a click at the target cannot be told for certain; aim inside the window")
+        return apps[0]
 
     def op_click(self, req: Dict[str, Any]) -> Dict[str, Any]:
         x, y = self._scoped_point(req["target"])
