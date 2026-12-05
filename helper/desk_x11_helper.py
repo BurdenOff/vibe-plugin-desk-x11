@@ -183,6 +183,10 @@ XI_RAW_MOTION = 17
 # moved to another master.
 XI_HIERARCHY_CHANGED = 11
 RAW_EVENT_HEAD = struct.Struct("=HIIH")
+# The raw event header with valuators_len and flags after it; XIKeyRepeat
+# marks a key press the keyboard's autorepeat made.
+RAW_EVENT_FLAGS = struct.Struct("=HIIHHI")
+XI_KEY_REPEAT = 1 << 16
 GET_WHATS = ("text", "value", "name", "state", "bounds", "attributes")
 WINDOW_STATES = ("normal", "minimized", "maximized")
 # Screen lockers that draw a window over the whole screen, by WM_CLASS.
@@ -464,10 +468,12 @@ def compose_scoped(
     for layer in reversed(drawn(layers)):
         x, y, w, h, app = layer[0], layer[1], layer[2], layer[3], layer[4]
         keep = scope_allows(apps, app)
-        # A shaped window paints only its bounding region; outside it the
-        # window below shows, so nothing there is copied or blacked out on
-        # this window's account (BOFF-18819).
-        parts = layer[7] if layer[7] is not None else ((x, y, w, h),)
+        # An approved shaped window copies only its bounding region; outside
+        # it the window below shows (BOFF-18819). A window that is not
+        # approved blacks out its whole box, shape or not: where it gave up
+        # part of its shape, the window below may not have redrawn yet, and
+        # the screen there can still hold this window's old pixels.
+        parts = layer[7] if keep and layer[7] is not None else ((x, y, w, h),)
         for px, py, pw, ph in parts:
             x0, y0 = max(0, x, px), max(0, y, py)
             x1, y1 = min(width, x + w, px + pw), min(height, y + h, py + ph)
@@ -618,6 +624,9 @@ class KillChord:
             self.held.add((master, source, detail))
             return False
         if not self.k_code or detail != self.k_code:
+            return False
+        # Holding the chord makes autorepeat presses of K: one kill per press.
+        if len(data) >= RAW_EVENT_FLAGS.size and RAW_EVENT_FLAGS.unpack_from(bytes(data))[5] & XI_KEY_REPEAT:
             return False
         held = frozenset(code for on, _source, code in self.held if on == master)
         if not self.forbidden.isdisjoint(held):
@@ -1111,6 +1120,11 @@ def xtest_devices_of(d: Any) -> frozenset:
     )
 
 
+# What a keymap read hands back: the newest request it covers, K's keycode,
+# the modifier map and the XTEST devices.
+KeymapRead = Tuple[int, int, Sequence[Sequence[int]], frozenset]
+
+
 class KeymapReader(threading.Thread):
     """Reads the keyboard and modifier maps, and the XTEST devices, after a
     MappingNotify or an XInput hierarchy change on a
@@ -1119,14 +1133,20 @@ class KeymapReader(threading.Thread):
     reading the person's keys meanwhile, so it only asks for a read here and
     takes the result through `deliver` when it comes."""
 
-    def __init__(self, deliver: Callable[[Tuple[int, Sequence[Sequence[int]], frozenset]], None]) -> None:
+    def __init__(self, deliver: Callable[["KeymapRead"], None]) -> None:
         super().__init__(name="desk-keymap", daemon=True)
         self.deliver = deliver
         self.wanted = threading.Event()
+        # Requests are numbered; each read says the newest it covers.
+        self.asked = 0
         self.d: Any = None
 
-    def request(self) -> None:
+    def request(self) -> int:
+        """Ask for a read; returns the number a read covering it carries.
+        Called on the controls thread only."""
+        self.asked += 1
         self.wanted.set()
+        return self.asked
 
     def read(self) -> Tuple[int, Sequence[Sequence[int]], frozenset]:
         if self.d is None:
@@ -1151,8 +1171,10 @@ class KeymapReader(threading.Thread):
             self.wanted.wait()
             # Changes that come while a read runs are covered by one more read.
             self.wanted.clear()
+            ticket = self.asked
             try:
-                self.deliver(self.read())
+                code, rows, xtest = self.read()
+                self.deliver((ticket, code, rows, xtest))
             except (xerror.ConnectionClosedError, BrokenPipeError, ConnectionError):
                 return  # the X server went away; the main connection reports it
             except Exception as exc:  # noqa: BLE001 - the chord keeps the old maps
@@ -1194,7 +1216,12 @@ class Controls(threading.Thread):
         self.chord: Optional[KillChord] = None
         # Reads changed keyboard and modifier maps off this thread.
         self.keymap: Optional["KeymapReader"] = None
-        self.keymaps: "queue.SimpleQueue[Tuple[int, Sequence[Sequence[int]], frozenset]]" = queue.SimpleQueue()
+        self.keymaps: "queue.SimpleQueue[KeymapRead]" = queue.SimpleQueue()
+        # After an XInput hierarchy change, raw key events are not trusted
+        # until a read covering it names the XTEST devices again: a new
+        # master's XTEST device is not known before that. The number of that
+        # request, or 0.
+        self.devices_pending = 0
         self.throttle = Throttle(INPUT_REPORT_S)
         self.last_kill = 0.0
         self.kill_code = 0
@@ -1299,7 +1326,12 @@ class Controls(threading.Thread):
                     if self.chord is not None:
                         self.chord.forget()
                     if self.keymap is not None:
-                        self.keymap.request()
+                        self.devices_pending = self.keymap.request()
+                    continue
+                if self.devices_pending:
+                    # A source may be a new master's XTEST device: neither a
+                    # kill nor the person's input until the devices are read.
+                    # The passive grab still sees the hotkey.
                     continue
                 # The passive grab sees the hotkey unless another client
                 # holds the keyboard; the raw events see it in both cases,
@@ -1313,7 +1345,7 @@ class Controls(threading.Thread):
 
     def _apply_keymaps(self) -> None:
         """Take the newest maps the keymap reader has read, if any."""
-        latest: Optional[Tuple[int, Sequence[Sequence[int]], frozenset]] = None
+        latest: Optional[KeymapRead] = None
         while True:
             try:
                 latest = self.keymaps.get_nowait()
@@ -1321,12 +1353,18 @@ class Controls(threading.Thread):
                 break
         if latest is None:
             return
-        code, rows, xtest = latest
+        ticket, code, rows, xtest = latest
         self.xtest_devices = xtest
         if self.chord is not None:
             self.chord = self.chord.remap(code, rows)
+        if self.devices_pending and ticket >= self.devices_pending:
+            self.devices_pending = 0
+            # Keys seen while the devices were unknown were dropped; start the
+            # chord afresh.
+            if self.chord is not None:
+                self.chord.forget()
 
-    def _keymap_read(self, maps: Tuple[int, Sequence[Sequence[int]], frozenset]) -> None:
+    def _keymap_read(self, maps: KeymapRead) -> None:
         """From the keymap reader's thread: hand new maps to this one."""
         self.keymaps.put(maps)
         os.write(self.wake_w, b"k")

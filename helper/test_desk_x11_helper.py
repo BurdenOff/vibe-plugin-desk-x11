@@ -761,8 +761,18 @@ class LayersTest(unittest.TestCase):
             (0, 0, 3, 2, MOUSEPAD, 1, True, None, None),
         ]
         out = h.compose_scoped(rgb, width, height, layers, APPROVED)
-        self.assertEqual(bytes(out[0:3]), b"\x00\x00\x00")
-        self.assertEqual(bytes(out[3:]), rgb[3:])
+        # A terminal that is not approved blacks out its whole box: where it
+        # gave up its shape the editor may not have redrawn yet (Codex
+        # review of BOFF-18819).
+        self.assertEqual(bytes(out), b"\x00" * len(rgb))
+        # An approved shaped window copies only its bounding region.
+        layers = [
+            (0, 0, 3, 2, MOUSEPAD, 1, True, ((0, 0, 1, 1),), None),
+            (0, 0, 3, 2, XTERM, 2, True, None, None),
+        ]
+        out = h.compose_scoped(rgb, width, height, layers, APPROVED)
+        self.assertEqual(bytes(out[0:3]), rgb[0:3])
+        self.assertEqual(bytes(out[3:]), b"\x00" * (len(rgb) - 3))
 
     def test_shape_region_on_the_root_window(self):
         box = (10, 20, 30, 40)
@@ -1399,6 +1409,7 @@ class ControlsPureTest(unittest.TestCase):
         controls.wake_r, controls.wake_w = os.pipe()
         controls.chord = h.KillChord(45, [[50], [], [37], [64], [], [], [], []])
         controls.xtest_devices = frozenset()
+        controls.devices_pending = 0
         controls.keymap = h.KeymapReader(controls._keymap_read)
         controls.keymap.d = BlockedDisplay()
         controls.keymap.start()
@@ -1455,6 +1466,7 @@ class ControlsPureTest(unittest.TestCase):
         class Reader:
             def request(self):
                 requested.append(True)
+                return len(requested)
 
         controls = h.Controls.__new__(h.Controls)
         controls.d = Display()
@@ -1466,9 +1478,48 @@ class ControlsPureTest(unittest.TestCase):
         controls.keymap = Reader()
         controls.chord = h.KillChord(45, [[50], [], [37], [64], [], [], [133], []])
         controls.chord.held = {(3, 9, 133)}  # Super held on a keyboard that left
+        controls.devices_pending = 0
+        controls.keymaps = h.queue.SimpleQueue()
         controls._events()
         self.assertEqual(controls.chord.held, set())
         self.assertEqual(requested, [True])
+        self.assertEqual(controls.devices_pending, 1)
+
+        # Until the devices are read again, raw keys from any source (a new
+        # master's XTEST device among them) neither hold a modifier nor kill.
+        def raw(code, source):
+            ev = Ev()
+            ev.evtype = h.XI_RAW_KEY_PRESS
+            ev.data = h.RAW_EVENT_HEAD.pack(3, 1, code, source) + bytes(8)
+            return ev
+
+        emitted = []
+        real_emit = h.emit
+        h.emit = lambda kind, **fields: emitted.append(kind)
+        try:
+            controls.last_kill = -1e9
+            controls.d.events = [raw(37, 20), raw(64, 20), raw(50, 20), raw(45, 20)]
+            controls._events()
+            self.assertEqual(emitted, [])
+            self.assertEqual(controls.chord.held, set())
+            # A read older than the hierarchy change does not end the wait.
+            controls.keymaps.put((0, 45, [[50], [], [37], [64], [], [], [133], []], frozenset({20})))
+            controls._apply_keymaps()
+            self.assertEqual(controls.devices_pending, 1)
+            # The read covering it does; the new master's XTEST device 20 is known.
+            controls.keymaps.put((1, 45, [[50], [], [37], [64], [], [], [133], []], frozenset({20})))
+            controls._apply_keymaps()
+            self.assertEqual(controls.devices_pending, 0)
+            self.assertEqual(controls.xtest_devices, frozenset({20}))
+            controls.d.events = [raw(37, 20), raw(64, 20), raw(50, 20), raw(45, 20)]
+            controls._events()
+            self.assertEqual(emitted, [])
+            # The person's own keyboard 9 still stops the desk.
+            controls.d.events = [raw(37, 9), raw(64, 9), raw(50, 9), raw(45, 9)]
+            controls._events()
+            self.assertEqual(emitted, ["kill"])
+        finally:
+            h.emit = real_emit
 
     def test_kill_keycode_picks_the_lowest_index_then_keycode(self):
         k = XK.string_to_keysym("k")
@@ -1488,6 +1539,14 @@ class ControlsPureTest(unittest.TestCase):
 
         chord = h.KillChord(45, rows)
         self.assertFalse(chord.feed(press, key(45), xtest))  # K alone
+        # An autorepeat press of K (XIKeyRepeat) never counts.
+        repeat = h.RAW_EVENT_FLAGS.pack(3, 1, 45, 6, 0, h.XI_KEY_REPEAT)
+        for code in (37, 64, 50):
+            chord.feed(press, key(code), xtest)
+        self.assertFalse(chord.feed(press, repeat, xtest))
+        self.assertTrue(chord.feed(press, key(45), xtest))
+        for code in (37, 64, 50):
+            chord.feed(release, key(code), xtest)
         for code in (37, 64, 50):
             self.assertFalse(chord.feed(press, key(code), xtest))
         self.assertTrue(chord.feed(press, key(45), xtest))
