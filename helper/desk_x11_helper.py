@@ -120,8 +120,6 @@ MAX_FRAME_WINDOWS = 64
 MAX_SCOPE_APPS = 64
 # The desk meta accepts app names of up to 256 characters.
 MAX_SCOPE_APP = 256
-# `type` checks the app in front again before every this many keystrokes.
-FRONT_CHECK_EVERY = 16
 # A window target is raised through the window manager, which takes a moment:
 # how long to wait for it to be on top at its centre before refusing.
 WINDOW_SETTLE_S = 0.5
@@ -1568,6 +1566,44 @@ class DeskServer:
             )
         return app
 
+    def _focus_app(self) -> App:
+        """The app that holds the X input focus, where XTEST key events go.
+
+        The window manager's _NET_ACTIVE_WINDOW (used to report the app in
+        front) can lag behind the real focus, for example while a transient
+        or utility window has it, so keys are authorised against the focus
+        itself (BOFF-18393). A focus on a window manager frame resolves to
+        the client inside it; no focus (None or PointerRoot) is no app.
+        """
+        focus = self.d.get_input_focus().focus
+        if isinstance(focus, int) or focus.id == self.root.id:
+            return None
+        try:
+            wm_class = self._wm_class_up(focus)
+            if wm_class is None:
+                client = self._client_in_frame(focus)
+                wm_class = client.get_wm_class() if client is not None else None
+        except xerror.XError:
+            return None  # a window went away
+        return app_from_wm_class(wm_class)
+
+    def _check_keys(self, first: App) -> App:
+        """With a scope, the app holding the input focus must be approved
+        and, after the first check of an action, still the same app. Called
+        with the server grabbed, right before each key or combination is
+        injected, so the focus cannot change between the check and the key."""
+        if self.scope is None:
+            return None
+        app = self._focus_app()
+        if not scope_allows(self.scope, app):
+            raise not_on_allow_list(app)
+        if first is not None and app != first:
+            raise refused(
+                f"the app with the keyboard focus changed from '{describe_app(first)}' to "
+                f"'{describe_app(app)}'; the action stopped"
+            )
+        return app
+
     # -- pointer ----------------------------------------------------------
 
     def _move(self, x: int, y: int) -> None:
@@ -1737,6 +1773,23 @@ class DeskServer:
             time.sleep(WINDOW_SETTLE_STEP_S)
         return self._check_front(None)
 
+    def _focus_after_click(self, clicked: App) -> App:
+        """The app with the input focus once a click had time to give it the
+        focus (the window manager does that asynchronously): it must be the
+        clicked app, checked against the scope. Typing then holds to it."""
+        if self.scope is None:
+            return None
+        deadline = time.monotonic() + WINDOW_SETTLE_S
+        while self._focus_app() != clicked and time.monotonic() < deadline:
+            time.sleep(WINDOW_SETTLE_STEP_S)
+        focus = self._check_keys(None)
+        if focus != clicked:
+            raise refused(
+                f"the keyboard focus went to '{describe_app(focus)}', not the clicked "
+                f"'{describe_app(clicked)}'; the action stopped"
+            )
+        return focus
+
     def op_type(self, req: Dict[str, Any]) -> Dict[str, Any]:
         text = str(req["text"])
         keysyms = [char_keysym(c) for c in text]
@@ -1749,20 +1802,24 @@ class DeskServer:
                 self._button(1)
             # The click may move the focus: the keys go to the app in front
             # then, which must be approved and must not change while typing.
-            front = self._front_after_click(clicked)
+            self._front_after_click(clicked)
+            focus = self._focus_after_click(clicked)
         else:
-            front = self._check_front(None)
-        typed = 0
+            self._check_front(None)
+            focus = self._check_keys(None)
+        # The recipient is fixed before any remap. Every character is then
+        # checked against it with the server held, after its keys were
+        # remapped, and injected before the server is let go: no focus change
+        # can slip between check and key.
         for segment in self._segments(keysyms):
             remapped = self._remap(list(dict.fromkeys(k for k in segment if k not in self.keymap)))
             try:
                 for keysym in segment:
-                    if typed and typed % FRONT_CHECK_EVERY == 0:
-                        self._check_front(front)
                     code, index = self._code_of(keysym, remapped)
-                    self._tap(code, index, shift_held=False)
-                    self.d.sync()
-                    typed += 1
+                    with self._grabbed():
+                        focus = self._check_keys(focus)
+                        self._tap(code, index, shift_held=False)
+                        self.d.sync()
             finally:
                 self._unmap(remapped)
         return {"typed": len(text)}
@@ -1797,21 +1854,28 @@ class DeskServer:
                     raise refused(
                         f"key combination {json.dumps(str(raw))[:66]} is a Super key shortcut that the system handles, not the app in front"
                     )
-        front: App = None
+        self._check_front(None)
+        # The recipient is fixed before any remap, and every combination holds to it.
+        focus = self._check_keys(None)
         for modifiers, main in plans:
-            front = self._check_front(front)
             codes = [self.keymap[m][0] for m in modifiers]
             shift_held = any(m in shift_syms for m in modifiers)
             remapped = self._remap([main] if main not in self.keymap else [])
             try:
-                for code in codes:
-                    self._fake_key(code, True)
-                code, index = self._code_of(main, remapped)
-                self._tap(code, index, shift_held)
+                # Checked against the input focus with the server held, and
+                # the whole combination injected before it is let go.
+                with self._grabbed():
+                    focus = self._check_keys(focus)
+                    try:
+                        for code in codes:
+                            self._fake_key(code, True)
+                        code, index = self._code_of(main, remapped)
+                        self._tap(code, index, shift_held)
+                    finally:
+                        for code in reversed(codes):
+                            self._fake_key(code, False)
+                        self.d.sync()
             finally:
-                for code in reversed(codes):
-                    self._fake_key(code, False)
-                self.d.sync()
                 self._unmap(remapped)
         return {"pressed": len(plans)}
 

@@ -917,6 +917,47 @@ class ServerScopeTest(unittest.TestCase):
         server.scope = None
         self.assertIsNone(server._check_front(None))
 
+    def test_check_keys_follows_the_input_focus_not_the_active_window(self):
+        # The window manager still reports the approved editor as active, but
+        # the input focus is on another app's window: keys would go there.
+        server = scoped_server([self.editor], front=self.editor)
+        other = LayerWindow(30, ("gedit", "Gedit"), (0, 0, 1, 1))
+        server.d.windows[30] = other
+        server.d.focus = other
+        self.assertEqual(server._check_front(None), MOUSEPAD)
+        with self.assertRaises(h.OpError) as caught:
+            server._check_keys(None)
+        self.assertEqual(caught.exception.message, "app 'Gedit (gedit)' is not on the allow list")
+        # Focus on the approved app: allowed, and it must stay the same app.
+        server.d.focus = self.editor
+        self.assertEqual(server._check_keys(None), MOUSEPAD)
+        server.scope = frozenset({"mousepad", "gedit"})
+        server.d.focus = other
+        with self.assertRaises(h.OpError) as caught:
+            server._check_keys(MOUSEPAD)
+        self.assertIn("keyboard focus changed from 'Mousepad (mousepad)' to 'Gedit (gedit)'", caught.exception.message)
+        # No focus is no app; without a scope nothing is checked.
+        server.scope = APPROVED
+        server.d.focus = 0
+        with self.assertRaises(h.OpError):
+            server._check_keys(None)
+        server.scope = None
+        self.assertIsNone(server._check_keys(None))
+
+    def test_focus_after_click_needs_the_clicked_app_to_hold_the_focus(self):
+        server = scoped_server([self.editor], front=self.editor)
+        server.d.focus = self.editor
+        self.assertEqual(server._focus_after_click(MOUSEPAD), MOUSEPAD)
+        other = LayerWindow(30, ("gedit", "Gedit"), (0, 0, 1, 1))
+        server.d.windows[30] = other
+        server.d.focus = other
+        server.scope = frozenset({"mousepad", "gedit"})
+        with self.assertRaises(h.OpError) as caught:
+            server._focus_after_click(MOUSEPAD)
+        self.assertIn("not the clicked 'Mousepad (mousepad)'", caught.exception.message)
+        server.scope = None
+        self.assertIsNone(server._focus_after_click(MOUSEPAD))
+
     def test_focus_window_refuses_an_unapproved_window(self):
         server = scoped_server([self.term])
         server._find_window = lambda _app, _title: self.term
