@@ -1749,6 +1749,23 @@ class DeskServer:
             time.sleep(WINDOW_SETTLE_STEP_S)
         return self._check_front(None)
 
+    def _focus_after_click(self, clicked: App) -> App:
+        """The app with the input focus once a click had time to give it the
+        focus (the window manager does that asynchronously): it must be the
+        clicked app, checked against the scope. Typing then holds to it."""
+        if self.scope is None:
+            return None
+        deadline = time.monotonic() + WINDOW_SETTLE_S
+        while self._focus_app() != clicked and time.monotonic() < deadline:
+            time.sleep(WINDOW_SETTLE_STEP_S)
+        focus = self._check_keys(None)
+        if focus != clicked:
+            raise refused(
+                f"the keyboard focus went to '{describe_app(focus)}', not the clicked "
+                f"'{describe_app(clicked)}'; the action stopped"
+            )
+        return focus
+
     def op_type(self, req: Dict[str, Any]) -> Dict[str, Any]:
         text = str(req["text"])
         keysyms = [char_keysym(c) for c in text]
@@ -1762,12 +1779,14 @@ class DeskServer:
             # The click may move the focus: the keys go to the app in front
             # then, which must be approved and must not change while typing.
             self._front_after_click(clicked)
+            focus = self._focus_after_click(clicked)
         else:
             self._check_front(None)
-        # Every character is checked against the input focus with the server
-        # held, after its keys were remapped, and injected before the server
-        # is let go: no focus change can slip between check and key.
-        focus: App = None
+            focus = self._check_keys(None)
+        # The recipient is fixed before any remap. Every character is then
+        # checked against it with the server held, after its keys were
+        # remapped, and injected before the server is let go: no focus change
+        # can slip between check and key.
         for segment in self._segments(keysyms):
             remapped = self._remap(list(dict.fromkeys(k for k in segment if k not in self.keymap)))
             try:
@@ -1812,7 +1831,8 @@ class DeskServer:
                         f"key combination {json.dumps(str(raw))[:66]} is a Super key shortcut that the system handles, not the app in front"
                     )
         self._check_front(None)
-        focus: App = None
+        # The recipient is fixed before any remap, and every combination holds to it.
+        focus = self._check_keys(None)
         for modifiers, main in plans:
             codes = [self.keymap[m][0] for m in modifiers]
             shift_held = any(m in shift_syms for m in modifiers)
