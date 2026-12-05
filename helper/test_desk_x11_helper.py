@@ -887,8 +887,24 @@ class ServerScopeTest(unittest.TestCase):
         server.shape_version = (1, 1)
         top = server._layers()[0]
         self.assertEqual(top[:4], (10, 10, 56, 56))
-        self.assertEqual(top[7:], (None, None))
-        self.assertEqual(h.layer_at(server._layers(), 64, 64, pointer=True)[4]["name"], "XTerm")
+        # The bounding region is unshaped (ShapeQueryExtents says so); the
+        # input reply is ambiguous, so it is kept as a doubtful region.
+        self.assertIsNone(top[7])
+        self.assertIsInstance(top[8], h.DoubtfulRegion)
+        self.assertEqual(tuple(top[8]), ((10, 10, 53, 53),))
+        # On the right border both readings count: the terminal (unset input
+        # region) and the editor (input region set to the reported rectangle).
+        apps = h.pointer_apps(server._layers(), 64, 64)
+        self.assertEqual([app["name"] for app in apps], ["Mousepad", "XTerm"])
+        with self.assertRaises(h.OpError):
+            server._require_at(64, 64)
+        # Inside the reported rectangle both readings agree on the terminal.
+        self.assertEqual([app["name"] for app in h.pointer_apps(server._layers(), 20, 20)], ["XTerm"])
+        # Outside the terminal's box only the editor is there.
+        server._require_at(80, 80)
+        # Both readings approved: allowed on the border too.
+        server.scope = frozenset({"mousepad", "xterm"})
+        server._require_at(64, 64)
         # Only the input region set: the bounding region stays the box.
         partial = LayerWindow(
             19, ("xterm", "XTerm"), (10, 10, 50, 50), pid=200, border=3,
@@ -897,6 +913,21 @@ class ServerScopeTest(unittest.TestCase):
         server = scoped_server([self.editor, partial])
         server.shape_version = (1, 1)
         self.assertEqual(server._layers()[0][7:], (None, ((13, 13, 5, 5),)))
+
+    def test_pressed_keycodes(self):
+        keymap = [0] * 32
+        keymap[4] = 0b00100001  # keycodes 32 and 37
+        keymap[31] = 0b10000000  # keycode 255
+        self.assertEqual(h.pressed_keycodes(keymap), [32, 37, 255])
+        self.assertEqual(h.pressed_keycodes([0] * 32), [])
+
+    def test_certain_reads_doubtful_regions_as_the_whole_box(self):
+        doubtful = h.DoubtfulRegion(((0, 0, 5, 5),))
+        layers = [(0, 0, 10, 10, XTERM, 1, True, None, doubtful), (0, 0, 10, 10, MOUSEPAD, 2, True, None, None)]
+        self.assertEqual(h.certain(layers)[0][8], None)
+        self.assertIs(h.certain(layers)[1], layers[1])
+        self.assertEqual(h.pointer_apps(layers, 7, 7), [MOUSEPAD, XTERM])
+        self.assertEqual(h.pointer_apps(layers, 20, 20), [None])
 
     def test_is_default_shape(self):
         self.assertTrue(h.is_default_shape([FakeRect(-2, -2, 12, 12)], 2, 10, 10))
@@ -1282,6 +1313,30 @@ class ControlsPureTest(unittest.TestCase):
         no_shift = two.remap(45, [[], [66], [37, 105], [64]])
         self.assertEqual(no_shift.held, {(6, 37), (6, 64)})
         self.assertFalse(no_shift.feed(press, key(45), xtest))
+        # Super (Mod4) held as well makes it another shortcut, as for the grab;
+        # NumLock (Mod2) and CapsLock (Lock) do not.
+        super_rows = [[50], [66], [37], [64], [77], [], [133], []]
+        extra = h.KillChord(45, super_rows)
+        for code in (37, 64, 50, 133):
+            extra.feed(press, key(code), xtest)
+        self.assertFalse(extra.feed(press, key(45), xtest))
+        extra.feed(release, key(133), xtest)
+        for code in (66, 77):
+            extra.feed(press, key(code), xtest)
+        self.assertTrue(extra.feed(press, key(45), xtest))
+        # A key on both a required and a forbidden row stays required.
+        shared = h.KillChord(45, [[50], [], [37], [64], [], [], [64], []])
+        self.assertEqual(shared.forbidden, frozenset())
+        # Modifiers already down when the watch starts count, until released
+        # by any device.
+        seeded = h.KillChord(45, rows)
+        seeded.seed([37, 64, 50, 45, 200])
+        self.assertEqual(seeded.held, {(None, 37), (None, 64), (None, 50)})
+        self.assertTrue(seeded.feed(press, key(45), xtest))
+        seeded.feed(release, key(50, source=8), xtest)
+        self.assertFalse(seeded.feed(press, key(45), xtest))
+        # A remap keeps seeded keys too.
+        self.assertIn((None, 37), seeded.remap(45, rows).held)
         # A keyboard map without an Alt key never completes the chord.
         no_alt = h.KillChord(45, [[50], [], [37]])
         for code in (37, 50):
@@ -1358,7 +1413,11 @@ class RealShapeTest(unittest.TestCase):
         self.assertGreaterEqual(self.server.shape_version, (1, 1))
         box, regions = self.regions()
         self.assertEqual(box, (10, 10, 56, 46))
-        self.assertEqual(regions, (None, None))
+        # The bounding region is known to be unshaped; the input reply is
+        # the ambiguous default, kept as a doubtful region.
+        self.assertIsNone(regions[0])
+        self.assertIsInstance(regions[1], h.DoubtfulRegion)
+        self.assertEqual(tuple(regions[1]), ((10, 10, 53, 43),))
 
     def test_a_set_input_region_is_read_on_the_root_window(self):
         self.window.shape_rectangles(

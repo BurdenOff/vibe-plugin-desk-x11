@@ -388,6 +388,35 @@ def shape_region(rects: Any, origin_x: int, origin_y: int, box: Rect) -> Region:
     return region
 
 
+class DoubtfulRegion(tuple):
+    """An input region that is either exactly these rectangles or the whole
+    box (BOFF-18819). Xorg and Xvfb report an unset input region of a
+    bordered window as its box without the right and bottom borders, which is
+    also what an input region set to exactly that rectangle reads as. Pointer
+    checks take both readings and must allow both (pointer_apps)."""
+
+
+def certain(layers: List[Layer]) -> List[Layer]:
+    """The layers with every doubtful input region read as the whole box."""
+    return [
+        layer[:8] + (None,) if isinstance(layer[8], DoubtfulRegion) else layer
+        for layer in layers
+    ]
+
+
+def pointer_apps(layers: List[Layer], x: int, y: int) -> List[App]:
+    """The app whose window gets pointer input at (x, y): one, or two when a
+    doubtful input region makes it either of two (BOFF-18819)."""
+    layer = layer_at(layers, x, y, pointer=True)
+    apps: List[App] = [layer[4] if layer is not None else None]
+    if any(isinstance(other[8], DoubtfulRegion) for other in layers):
+        alt = layer_at(certain(layers), x, y, pointer=True)
+        # Compare the windows, not the tuples: certain() copies the layers.
+        if (alt is None) != (layer is None) or (alt is not None and layer is not None and alt[:7] != layer[:7]):
+            apps.append(alt[4] if alt is not None else None)
+    return apps
+
+
 def is_default_shape(rects: Any, border: int, width: int, height: int) -> bool:
     """Is this ShapeGetRectangles reply a window's default (unshaped) region?
 
@@ -496,6 +525,15 @@ def raw_input_kind(evtype: int, data: Any, xtest_devices: frozenset) -> Optional
 # The modifier map rows the kill hotkey needs held: Control, Mod1 (Alt) and
 # Shift (X.ControlMapIndex, X.Mod1MapIndex, X.ShiftMapIndex).
 KILL_MODIFIER_ROWS = (2, 3, 0)
+# The rows that must not be held, as the passive grab matches only
+# Ctrl+Alt+Shift with Lock and Mod2 (NumLock) optional: Mod3, Mod4 (Super) and
+# Mod5 (X.Mod3MapIndex .. X.Mod5MapIndex).
+KILL_FORBIDDEN_ROWS = (5, 6, 7)
+
+
+def pressed_keycodes(keymap: Sequence[int]) -> List[int]:
+    """The keycodes down in a QueryKeymap reply (32 bytes, one bit a key)."""
+    return [byte * 8 + bit for byte, bits in enumerate(keymap) for bit in range(8) if bits >> bit & 1]
 
 
 class KillChord:
@@ -516,10 +554,30 @@ class KillChord:
             frozenset(code for code in modifier_rows[row] if code) if row < len(modifier_rows) else frozenset()
             for row in KILL_MODIFIER_ROWS
         )
-        self.modifiers = frozenset().union(*self.rows)
+        required = frozenset().union(*self.rows)
+        # Keys on Mod3..Mod5 (Super, AltGr, ...) that are not also one of the
+        # three: holding one makes it another shortcut, as for the grab.
+        self.forbidden: frozenset = frozenset(
+            code
+            for row in KILL_FORBIDDEN_ROWS
+            if row < len(modifier_rows)
+            for code in modifier_rows[row]
+            if code and code not in required
+        )
+        self.modifiers = required | self.forbidden
         # Held modifier keys as (source device, keycode): with two keyboards,
-        # releasing a key on one leaves it held on the other.
+        # releasing a key on one leaves it held on the other. A source of
+        # None is a key already down when the chord was set up (seed).
         self.held: set = set()
+
+    def seed(self, pressed: Sequence[int]) -> None:
+        """Mark the modifier keys already down when the watch starts, so a
+        modifier pressed before a (re)start still counts. The core keymap
+        cannot tell which device holds a key, so these are released by a
+        release of that keycode from any device."""
+        for code in pressed:
+            if code in self.modifiers:
+                self.held.add((None, code))
 
     def remap(self, k_code: int, modifier_rows: Sequence[Sequence[int]]) -> "KillChord":
         """The chord for a new keyboard or modifier map, keeping the keys
@@ -541,6 +599,7 @@ class KillChord:
             return False
         if evtype == XI_RAW_KEY_RELEASE:
             self.held.discard((source, detail))
+            self.held.discard((None, detail))
             return False
         if detail in self.modifiers:
             self.held.add((source, detail))
@@ -548,6 +607,8 @@ class KillChord:
         if not self.k_code or detail != self.k_code:
             return False
         held = frozenset(code for _source, code in self.held)
+        if not self.forbidden.isdisjoint(held):
+            return False
         return all(row and not row.isdisjoint(held) for row in self.rows)
 
 
@@ -1189,8 +1250,12 @@ class Controls(threading.Thread):
         if self.xi_version < (2, 1):
             raise RuntimeError(f"the X server's XInput is {self.xi_version[0]}.{self.xi_version[1]}, older than 2.1")
         self.xtest_devices = self._xtest_devices()
-        self.chord = self._kill_chord()
+        chord = self._kill_chord()
+        # Select first, then read the keys already down: a key pressed in
+        # between shows in both, and held is a set.
+        self.chord = chord
         self._select_raw()
+        chord.seed(pressed_keycodes(self.d.query_keymap()))
 
     def _query_xi(self) -> None:
         """Find XInput and announce XI 2.2 once on this connection
@@ -1705,9 +1770,14 @@ class DeskServer:
         if self.shape_version < (1, 1):
             return bounding, None
         rects = window.shape_get_rectangles(shape.SK.Input).rectangles
-        if is_default_shape(rects, border, width, height):
+        if not is_default_shape(rects, border, width, height):
+            return bounding, shape_region(rects, origin_x, origin_y, box)
+        reported = shape_region(rects, origin_x, origin_y, box)
+        if reported is None:
             return bounding, None
-        return bounding, shape_region(rects, origin_x, origin_y, box)
+        # Unset, or set to exactly the reported rectangle: pointer checks
+        # must allow both readings (codex review of BOFF-18819).
+        return bounding, DoubtfulRegion(reported)
 
     def _query_shape_version(self) -> Tuple[int, ...]:
         """The SHAPE extension's version, or () when the server has none."""
@@ -1744,12 +1814,16 @@ class DeskServer:
             self._require_no_pointer_grab()
         deadline = time.monotonic() + (WINDOW_SETTLE_S if settle else 0.0)
         while True:
-            layer = layer_at(self._layers(), x, y, pointer=True)
-            app = layer[4] if layer is not None else None
-            if scope_allows(self.scope, app):
+            refused_app: Optional[App] = None
+            allowed = True
+            for app in pointer_apps(self._layers(), x, y):
+                if not scope_allows(self.scope, app):
+                    allowed, refused_app = False, app
+                    break
+            if allowed:
                 return
             if time.monotonic() >= deadline:
-                raise not_on_allow_list(app)
+                raise not_on_allow_list(refused_app)
             time.sleep(WINDOW_SETTLE_STEP_S)
 
     def _require_no_pointer_grab(self) -> None:
