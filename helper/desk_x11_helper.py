@@ -1112,7 +1112,13 @@ class KeymapReader(threading.Thread):
         info = self.d.display.info
         first = int(info.min_keycode)
         keysyms = self.d.get_keyboard_mapping(first, int(info.max_keycode) - first + 1)
-        return kill_keycode(first, keysyms), self.d.get_modifier_mapping()
+        maps = kill_keycode(first, keysyms), self.d.get_modifier_mapping()
+        # This connection selects nothing, but X still sends it every
+        # MappingNotify (the helper's own typing makes them); drop what came
+        # in so the queue stays empty over a long session.
+        while self.d.pending_events():
+            self.d.next_event()
+        return maps
 
     def run(self) -> None:
         while True:

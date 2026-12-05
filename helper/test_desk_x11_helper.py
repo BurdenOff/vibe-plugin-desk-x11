@@ -6,6 +6,7 @@ X display.
 """
 
 import os
+import select
 import struct
 import unittest
 import zlib
@@ -1367,6 +1368,16 @@ class ControlsPureTest(unittest.TestCase):
             def get_modifier_mapping(self):
                 return [[50], [], [37], [64], [], [], [], []]
 
+            def __init__(self):
+                # A MappingNotify that came in during the read is dropped.
+                self.events = ["mapping-notify"]
+
+            def pending_events(self):
+                return len(self.events)
+
+            def next_event(self):
+                return self.events.pop(0)
+
         controls = h.Controls.__new__(h.Controls)
         controls.d = Display()
         controls.kill_code = 45
@@ -1396,9 +1407,12 @@ class ControlsPureTest(unittest.TestCase):
             self.assertEqual(controls.chord.k_code, 45)
             # Once the read completes, the new maps apply on the controls thread.
             release.set()
+            readable, _, _ = select.select([controls.wake_r], [], [], 5)
+            self.assertTrue(readable, "the keymap reader never handed back the new maps")
             os.read(controls.wake_r, 1)
             controls._apply_keymaps()
             self.assertEqual(controls.chord.k_code, 9)
+            self.assertEqual(controls.keymap.d.events, [])
         finally:
             release.set()
             h.emit = real_emit
