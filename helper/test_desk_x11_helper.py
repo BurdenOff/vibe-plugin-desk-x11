@@ -5,6 +5,7 @@ Run with `python3 -m unittest discover -s helper -p 'test_*.py'` (the
 X display.
 """
 
+import os
 import struct
 import unittest
 import zlib
@@ -800,7 +801,17 @@ class LayerWindow(FakeWindow):
         reply = Reply()
         x, y, w, hgt = self.box
         b = self.border
-        reply.rectangles = self.shapes.get(kind, [FakeRect(-b, -b, w + 2 * b, hgt + 2 * b)])
+        # As Xorg and Xvfb report an unset region: without the right and
+        # bottom borders.
+        reply.rectangles = self.shapes.get(kind, [FakeRect(-b, -b, w + b, hgt + b)])
+        return reply
+
+    def shape_query_extents(self):
+        class Reply:
+            pass
+
+        reply = Reply()
+        reply.bounding_shaped = int(h.shape.SK.Bounding in self.shapes)
         return reply
 
     def get_attributes(self):
@@ -867,6 +878,32 @@ class ServerScopeTest(unittest.TestCase):
         # SHAPE 1.0 has no input region.
         server.shape_version = (1, 0)
         self.assertEqual(server._layers()[0][8], None)
+
+    def test_an_unshaped_bordered_window_keeps_its_whole_border(self):
+        # Codex review of BOFF-18819: Xorg reports an unset region without
+        # the right and bottom borders; those must still count as the window.
+        plain = LayerWindow(18, ("xterm", "XTerm"), (10, 10, 50, 50), pid=200, border=3)
+        server = scoped_server([self.editor, plain])
+        server.shape_version = (1, 1)
+        top = server._layers()[0]
+        self.assertEqual(top[:4], (10, 10, 56, 56))
+        self.assertEqual(top[7:], (None, None))
+        self.assertEqual(h.layer_at(server._layers(), 64, 64, pointer=True)[4]["name"], "XTerm")
+        # Only the input region set: the bounding region stays the box.
+        partial = LayerWindow(
+            19, ("xterm", "XTerm"), (10, 10, 50, 50), pid=200, border=3,
+            shapes={h.shape.SK.Input: [FakeRect(0, 0, 5, 5)]},
+        )
+        server = scoped_server([self.editor, partial])
+        server.shape_version = (1, 1)
+        self.assertEqual(server._layers()[0][7:], (None, ((13, 13, 5, 5),)))
+
+    def test_is_default_shape(self):
+        self.assertTrue(h.is_default_shape([FakeRect(-2, -2, 12, 12)], 2, 10, 10))
+        self.assertTrue(h.is_default_shape([FakeRect(-2, -2, 14, 14)], 2, 10, 10))
+        self.assertFalse(h.is_default_shape([FakeRect(0, 0, 10, 10)], 2, 10, 10))
+        self.assertFalse(h.is_default_shape([], 0, 10, 10))
+        self.assertFalse(h.is_default_shape([FakeRect(0, 0, 10, 10)] * 2, 0, 10, 10))
 
     def test_a_click_through_a_shaped_window_reaches_the_window_below(self):
         # BOFF-18819: the terminal's box covers the point, but its input
@@ -1232,6 +1269,19 @@ class ControlsPureTest(unittest.TestCase):
         for code in (37, 64, 50):
             nokey.feed(press, key(code), xtest)
         self.assertFalse(nokey.feed(press, key(0), xtest))
+        # Two keyboards: Shift held on both and released on one stays held.
+        two = h.KillChord(45, rows)
+        for code in (37, 64, 50):
+            two.feed(press, key(code), xtest)
+        two.feed(press, key(50, source=7), xtest)
+        two.feed(release, key(50, source=7), xtest)
+        self.assertTrue(two.feed(press, key(45), xtest))
+        # A remap keeps held keys that are still modifiers and drops others.
+        remapped = two.remap(45, rows)
+        self.assertTrue(remapped.feed(press, key(45), xtest))
+        no_shift = two.remap(45, [[], [66], [37, 105], [64]])
+        self.assertEqual(no_shift.held, {(6, 37), (6, 64)})
+        self.assertFalse(no_shift.feed(press, key(45), xtest))
         # A keyboard map without an Alt key never completes the chord.
         no_alt = h.KillChord(45, [[50], [], [37]])
         for code in (37, 50):
@@ -1274,3 +1324,49 @@ class PoliteCloseTest(unittest.TestCase):
             self.assertTrue(server._closable(polite, via_wm))
             self.assertFalse(server._closable(rude, via_wm))
             self.assertFalse(server._closable(bare, via_wm))
+
+
+@unittest.skipUnless(os.environ.get("DISPLAY"), "needs an X server (bun run test:x11)")
+class RealShapeTest(unittest.TestCase):
+    """XShape regions read from a real X server (Codex review of BOFF-18819):
+    Xorg and Xvfb report an unset region without the right and bottom
+    borders, which the fakes above cannot prove."""
+
+    def setUp(self):
+        from Xlib import display as xdisplay
+
+        self.d = xdisplay.Display()
+        root = self.d.screen().root
+        self.window = root.create_window(10, 10, 50, 40, 3, self.d.screen().root_depth)
+        self.window.map()
+        self.d.sync()
+        self.server = h.DeskServer.__new__(h.DeskServer)
+        self.server.d = self.d
+        self.server.shape_version = self.server._query_shape_version()
+
+    def tearDown(self):
+        self.window.destroy()
+        self.d.close()
+
+    def regions(self):
+        geometry = self.window.get_geometry()
+        border = geometry.border_width
+        box = (geometry.x, geometry.y, geometry.width + 2 * border, geometry.height + 2 * border)
+        return box, self.server._shape_regions(self.window, geometry, box)
+
+    def test_an_unshaped_bordered_window_is_its_whole_box(self):
+        self.assertGreaterEqual(self.server.shape_version, (1, 1))
+        box, regions = self.regions()
+        self.assertEqual(box, (10, 10, 56, 46))
+        self.assertEqual(regions, (None, None))
+
+    def test_a_set_input_region_is_read_on_the_root_window(self):
+        self.window.shape_rectangles(
+            h.shape.SO.Set, h.shape.SK.Input, X_UNSORTED, 0, 0, [(0, 0, 5, 5)]
+        )
+        self.d.sync()
+        _box, regions = self.regions()
+        self.assertEqual(regions, (None, ((13, 13, 5, 5),)))
+
+
+X_UNSORTED = 0  # X.Unsorted ordering for ShapeRectangles

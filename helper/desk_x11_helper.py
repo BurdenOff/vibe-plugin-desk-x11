@@ -388,6 +388,22 @@ def shape_region(rects: Any, origin_x: int, origin_y: int, box: Rect) -> Region:
     return region
 
 
+def is_default_shape(rects: Any, border: int, width: int, height: int) -> bool:
+    """Is this ShapeGetRectangles reply a window's default (unshaped) region?
+
+    That is its box with the border, relative to the origin inside the
+    border. Xorg and Xvfb report it as (-b, -b, w + b, h + b), without the
+    right and bottom borders, so both forms count (BOFF-18819)."""
+    if len(rects) != 1:
+        return False
+    r = rects[0]
+    got = (int(r.x), int(r.y), int(r.width), int(r.height))
+    return got in (
+        (-border, -border, width + border, height + border),
+        (-border, -border, width + 2 * border, height + 2 * border),
+    )
+
+
 def compose_scoped(
     rgb: bytes, width: int, height: int, layers: List[Layer], apps: frozenset
 ) -> bytearray:
@@ -501,7 +517,18 @@ class KillChord:
             for row in KILL_MODIFIER_ROWS
         )
         self.modifiers = frozenset().union(*self.rows)
+        # Held modifier keys as (source device, keycode): with two keyboards,
+        # releasing a key on one leaves it held on the other.
         self.held: set = set()
+
+    def remap(self, k_code: int, modifier_rows: Sequence[Sequence[int]]) -> "KillChord":
+        """The chord for a new keyboard or modifier map, keeping the keys
+        still held that are still modifiers. The helper's own typing remaps
+        spare keycodes, and that must not drop a modifier the person holds
+        while another client grabs the keyboard."""
+        chord = KillChord(k_code, modifier_rows)
+        chord.held = {(source, code) for source, code in self.held if code in chord.modifiers}
+        return chord
 
     def feed(self, evtype: int, data: Any, xtest_devices: frozenset) -> bool:
         """Take one raw key event; True when it completes the kill chord."""
@@ -513,14 +540,15 @@ class KillChord:
         if source in xtest_devices:
             return False
         if evtype == XI_RAW_KEY_RELEASE:
-            self.held.discard(detail)
+            self.held.discard((source, detail))
             return False
         if detail in self.modifiers:
-            self.held.add(detail)
+            self.held.add((source, detail))
             return False
         if not self.k_code or detail != self.k_code:
             return False
-        return all(row and not row.isdisjoint(self.held) for row in self.rows)
+        held = frozenset(code for _source, code in self.held)
+        return all(row and not row.isdisjoint(held) for row in self.rows)
 
 
 class Throttle:
@@ -1106,7 +1134,7 @@ class Controls(threading.Thread):
             elif ev.type == X.MappingNotify:
                 self.d.refresh_keyboard_mapping(ev)
                 if self.chord is not None:
-                    self.chord = self._kill_chord()
+                    self.chord = self._kill_chord(self.chord)
             elif ev.type == GENERIC_EVENT and self.xi_opcode is not None and getattr(ev, "extension", None) == self.xi_opcode:
                 evtype, data = getattr(ev, "evtype", -1), getattr(ev, "data", None)
                 # The passive grab sees the hotkey unless another client
@@ -1146,9 +1174,12 @@ class Controls(threading.Thread):
             return
         self.kill_code = code
 
-    def _kill_chord(self) -> KillChord:
+    def _kill_chord(self, previous: Optional[KillChord] = None) -> KillChord:
         code = self.d.keysym_to_keycode(XK.string_to_keysym("k"))
-        return KillChord(code, self.d.get_modifier_mapping())
+        rows = self.d.get_modifier_mapping()
+        if previous is not None:
+            return previous.remap(code, rows)
+        return KillChord(code, rows)
 
     def _watch_kill_chord(self) -> None:
         """Select raw key events for the kill hotkey (BOFF-18819), so it is
@@ -1643,28 +1674,40 @@ class DeskServer:
                 continue  # it went away while we looked
             box = (geometry.x, geometry.y, geometry.width + 2 * border, geometry.height + 2 * border)
             try:
-                bounding, pointer = self._shape_regions(window, geometry.x + border, geometry.y + border, box)
+                bounding, pointer = self._shape_regions(window, geometry, box)
             except xerror.XError:
                 continue  # it went away while we looked
             layers.append((*box, app, pid, attrs.win_class != X.InputOnly, bounding, pointer))
         return layers
 
-    def _shape_regions(self, window: Any, origin_x: int, origin_y: int, box: Rect) -> Tuple[Region, Region]:
+    def _shape_regions(self, window: Any, geometry: Any, box: Rect) -> Tuple[Region, Region]:
         """A top-level window's XShape bounding and input regions on the
         root window (BOFF-18819); (None, None) without the SHAPE extension.
         Without SHAPE 1.1 there is no input region, and input follows the
-        bounding region, which layer_at checks anyway."""
+        bounding region, which layer_at checks anyway.
+
+        An unshaped window's region is its box, border included, but Xorg
+        and Xvfb report the default region without the right and bottom
+        borders. So an unshaped bounding region is told by ShapeQueryExtents,
+        and an input region that is exactly that default reply counts as
+        unshaped too; reading it as a region would let a click on the border
+        through to the window below, where X delivers it to this one."""
         if not self.shape_version:
             return None, None
-        bounding = shape_region(
-            window.shape_get_rectangles(shape.SK.Bounding).rectangles, origin_x, origin_y, box
-        )
+        border = int(geometry.border_width)
+        width, height = int(geometry.width), int(geometry.height)
+        origin_x, origin_y = int(geometry.x) + border, int(geometry.y) + border
+        bounding: Region = None
+        if window.shape_query_extents().bounding_shaped:
+            bounding = shape_region(
+                window.shape_get_rectangles(shape.SK.Bounding).rectangles, origin_x, origin_y, box
+            )
         if self.shape_version < (1, 1):
             return bounding, None
-        pointer = shape_region(
-            window.shape_get_rectangles(shape.SK.Input).rectangles, origin_x, origin_y, box
-        )
-        return bounding, pointer
+        rects = window.shape_get_rectangles(shape.SK.Input).rectangles
+        if is_default_shape(rects, border, width, height):
+            return bounding, None
+        return bounding, shape_region(rects, origin_x, origin_y, box)
 
     def _query_shape_version(self) -> Tuple[int, ...]:
         """The SHAPE extension's version, or () when the server has none."""
