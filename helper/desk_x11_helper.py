@@ -77,17 +77,23 @@ import threading
 import time
 import zlib
 from contextlib import contextmanager
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 try:
     from Xlib import X, XK, Xatom
     from Xlib import display as xdisplay
     from Xlib import error as xerror
-    from Xlib.ext import xinput, xtest
+    from Xlib.ext import shape, xinput, xtest
     from Xlib.protocol import event as xevent
 
+    # The errors that mean a window went away between listing it and reading
+    # it (BadDrawable for GetGeometry). Any other error on a live window fails
+    # the scoped operation closed instead of leaving the window out
+    # (BOFF-18819).
+    WINDOW_GONE: Tuple[type, ...] = (xerror.BadWindow, xerror.BadDrawable)
     XLIB_ERROR: Optional[str] = None
 except ImportError as exc:  # pragma: no cover - reported to the caller
+    WINDOW_GONE = ()
     XLIB_ERROR = f"python3-xlib is not installed ({exc})"
 
 
@@ -128,6 +134,10 @@ WINDOW_SETTLE_STEP_S = 0.05
 # root children walked to find them (unmapped ones included).
 MAX_TOPLEVELS = 512
 MAX_ROOT_CHILDREN = 8192
+# A shaped window (XShape) with more rectangles than this in its bounding or
+# input region is refused under an app scope rather than read in part
+# (BOFF-18819).
+MAX_SHAPE_RECTS = 4096
 
 # Desk contract v3 (P2-05x).
 MAX_WINDOWS = 200
@@ -166,9 +176,17 @@ LABEL_FONTS = (
 # deviceid (CARD16), time (CARD32), detail (CARD32), sourceid (CARD16).
 GENERIC_EVENT = 35  # X.GenericEvent; older python-xlib lacks the name
 XI_RAW_KEY_PRESS = 13
+XI_RAW_KEY_RELEASE = 14
 XI_RAW_BUTTON_PRESS = 15
 XI_RAW_MOTION = 17
+# XI_HierarchyChanged: a device was added, removed, enabled, disabled or
+# moved to another master.
+XI_HIERARCHY_CHANGED = 11
 RAW_EVENT_HEAD = struct.Struct("=HIIH")
+# The raw event header with valuators_len and flags after it; XIKeyRepeat
+# marks a key press the keyboard's autorepeat made.
+RAW_EVENT_FLAGS = struct.Struct("=HIIHHI")
+XI_KEY_REPEAT = 1 << 16
 GET_WHATS = ("text", "value", "name", "state", "bounds", "attributes")
 WINDOW_STATES = ("normal", "minimized", "maximized")
 # Screen lockers that draw a window over the whole screen, by WM_CLASS.
@@ -229,6 +247,12 @@ def offline(message: str) -> OpError:
 
 def refused(message: str) -> OpError:
     return OpError("LOCAL_CONSENT_OFF", message)
+
+
+def unreadable_window(exc: BaseException) -> OpError:
+    return refused(
+        f"a window on screen could not be read ({type(exc).__name__}); the app allow list cannot be checked"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -317,11 +341,18 @@ def not_on_allow_list(app: App) -> OpError:
     return refused(f"app '{describe_app(app)}' is not on the allow list")
 
 
+Rect = Tuple[int, int, int, int]
+# A window's XShape region on the root window, as rectangles (x, y, w, h),
+# or None when the window is not shaped there and the whole box counts.
+Region = Optional[Tuple[Rect, ...]]
 # One top-level window as the scope sees it: its outer box on the root
 # window, the app that owns it (None when it has none), that app's
-# _NET_WM_PID (None when it sets none), and whether it draws (InputOutput)
-# or only takes input (InputOnly).
-Layer = Tuple[int, int, int, int, App, Optional[int], bool]
+# _NET_WM_PID (None when it sets none), whether it draws (InputOutput) or
+# only takes input (InputOnly), and its XShape bounding and input regions
+# (BOFF-18819). A shaped window draws only inside its bounding region and
+# takes pointer input only inside both regions: elsewhere in its box the
+# window below shows and gets the click.
+Layer = Tuple[int, int, int, int, App, Optional[int], bool, Region, Region]
 
 
 def drawn(layers: List[Layer]) -> List[Layer]:
@@ -330,13 +361,98 @@ def drawn(layers: List[Layer]) -> List[Layer]:
     return [layer for layer in layers if layer[6]]
 
 
-def layer_at(layers: List[Layer], x: int, y: int) -> Optional[Layer]:
-    """The top-most layer containing (x, y). `layers` is top first."""
+def in_region(region: Region, x: int, y: int) -> bool:
+    """Is (x, y) inside `region`? None is the whole box, so always."""
+    if region is None:
+        return True
+    return any(rx <= x < rx + rw and ry <= y < ry + rh for rx, ry, rw, rh in region)
+
+
+def layer_at(layers: List[Layer], x: int, y: int, pointer: bool = False) -> Optional[Layer]:
+    """The top-most layer at (x, y). `layers` is top first.
+
+    A layer counts where its bounding region is, so a shaped window's
+    transparent area shows the layer below. With `pointer`, its input region
+    must hold the point as well, as it must for the X server to send that
+    window a click there (BOFF-18819)."""
     for layer in layers:
         lx, ly, lw, lh = layer[0], layer[1], layer[2], layer[3]
-        if lx <= x < lx + lw and ly <= y < ly + lh:
-            return layer
+        if not (lx <= x < lx + lw and ly <= y < ly + lh):
+            continue
+        if not in_region(layer[7], x, y):
+            continue
+        if pointer and not in_region(layer[8], x, y):
+            continue
+        return layer
     return None
+
+
+def shape_region(rects: Any, origin_x: int, origin_y: int, box: Rect) -> Region:
+    """A window's XShape rectangles (relative to its origin, inside the
+    border) on the root window, or None when they are exactly its box.
+
+    Raises when there are more than MAX_SHAPE_RECTS: the scope must not be
+    checked against part of a region."""
+    if len(rects) > MAX_SHAPE_RECTS:
+        raise refused(
+            f"a window has more than {MAX_SHAPE_RECTS} shape rectangles; the app allow list cannot be checked"
+        )
+    region = tuple(
+        (origin_x + int(r.x), origin_y + int(r.y), int(r.width), int(r.height))
+        for r in rects
+        if int(r.width) > 0 and int(r.height) > 0
+    )
+    if region == (box,):
+        return None
+    return region
+
+
+class DoubtfulRegion(tuple):
+    """An input region that is either exactly these rectangles or the whole
+    box (BOFF-18819). Xorg and Xvfb report an unset input region of a
+    bordered window as its box without the right and bottom borders, which is
+    also what an input region set to exactly that rectangle reads as. Pointer
+    checks take both readings and must allow both (pointer_apps)."""
+
+
+def pointer_apps(layers: List[Layer], x: int, y: int) -> List[App]:
+    """Every app whose window may get pointer input at (x, y), top first
+    (BOFF-18819). Walking down the stack, a window whose doubtful input
+    region may or may not hold the point is a possible recipient and the walk
+    goes on; it stops at the first window that certainly gets the input. None
+    stands for the desktop, when no window does."""
+    apps: List[App] = []
+    for layer in layers:
+        lx, ly, lw, lh = layer[0], layer[1], layer[2], layer[3]
+        if not (lx <= x < lx + lw and ly <= y < ly + lh) or not in_region(layer[7], x, y):
+            continue
+        region = layer[8]
+        if isinstance(region, DoubtfulRegion):
+            apps.append(layer[4])
+            if in_region(region, x, y):
+                return apps
+            continue
+        if in_region(region, x, y):
+            apps.append(layer[4])
+            return apps
+    apps.append(None)
+    return apps
+
+
+def is_default_shape(rects: Any, border: int, width: int, height: int) -> bool:
+    """Is this ShapeGetRectangles reply a window's default (unshaped) region?
+
+    That is its box with the border, relative to the origin inside the
+    border. Xorg and Xvfb report it as (-b, -b, w + b, h + b), without the
+    right and bottom borders, so both forms count (BOFF-18819)."""
+    if len(rects) != 1:
+        return False
+    r = rects[0]
+    got = (int(r.x), int(r.y), int(r.width), int(r.height))
+    return got in (
+        (-border, -border, width + border, height + border),
+        (-border, -border, width + 2 * border, height + 2 * border),
+    )
 
 
 def compose_scoped(
@@ -349,17 +465,25 @@ def compose_scoped(
     pixel ends up as the top window there decided. The desktop behind every
     window stays black."""
     out = bytearray(len(rgb))
-    for x, y, w, h, app, _pid, _draws in reversed(drawn(layers)):
-        x0, y0 = max(0, x), max(0, y)
-        x1, y1 = min(width, x + w), min(height, y + h)
-        if x1 <= x0 or y1 <= y0:
-            continue
+    for layer in reversed(drawn(layers)):
+        x, y, w, h, app = layer[0], layer[1], layer[2], layer[3], layer[4]
         keep = scope_allows(apps, app)
-        span = bytes((x1 - x0) * 3)
-        for row in range(y0, y1):
-            start = (row * width + x0) * 3
-            end = start + (x1 - x0) * 3
-            out[start:end] = rgb[start:end] if keep else span
+        # An approved shaped window copies only its bounding region; outside
+        # it the window below shows (BOFF-18819). A window that is not
+        # approved blacks out its whole box, shape or not: where it gave up
+        # part of its shape, the window below may not have redrawn yet, and
+        # the screen there can still hold this window's old pixels.
+        parts = layer[7] if keep and layer[7] is not None else ((x, y, w, h),)
+        for px, py, pw, ph in parts:
+            x0, y0 = max(0, x, px), max(0, y, py)
+            x1, y1 = min(width, x + w, px + pw), min(height, y + h, py + ph)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            span = bytes((x1 - x0) * 3)
+            for row in range(y0, y1):
+                start = (row * width + x0) * 3
+                end = start + (x1 - x0) * 3
+                out[start:end] = rgb[start:end] if keep else span
     return out
 
 
@@ -420,6 +544,94 @@ def raw_input_kind(evtype: int, data: Any, xtest_devices: frozenset) -> Optional
     if source in xtest_devices:
         return None
     return kind
+
+
+# The modifier map rows the kill hotkey needs held: Control, Mod1 (Alt) and
+# Shift (X.ControlMapIndex, X.Mod1MapIndex, X.ShiftMapIndex).
+KILL_MODIFIER_ROWS = (2, 3, 0)
+# The rows that must not be held, as the passive grab matches only
+# Ctrl+Alt+Shift with Lock and Mod2 (NumLock) optional: Mod3, Mod4 (Super) and
+# Mod5 (X.Mod3MapIndex .. X.Mod5MapIndex).
+KILL_FORBIDDEN_ROWS = (5, 6, 7)
+
+
+class KillChord:
+    """The kill hotkey seen in XInput2 raw key events (BOFF-18819).
+
+    The passive grab of Ctrl+Alt+Shift+K on the root window is never
+    activated while another client actively grabs the keyboard (an open
+    menu, a game, a screen locker in a dialog): the X server sends the keys
+    to the grabbing client only. From XInput 2.1 raw key events still reach
+    every client that selected them, so the chord is tracked from those as
+    well. Only the person's own keys count: input from an XTEST device (this
+    helper's typing, a live-view takeover, another program) neither holds a
+    modifier nor presses K."""
+
+    def __init__(self, k_code: int, modifier_rows: Sequence[Sequence[int]]) -> None:
+        self.k_code = k_code
+        self.rows: Tuple[frozenset, ...] = tuple(
+            frozenset(code for code in modifier_rows[row] if code) if row < len(modifier_rows) else frozenset()
+            for row in KILL_MODIFIER_ROWS
+        )
+        required = frozenset().union(*self.rows)
+        # Keys on Mod3..Mod5 (Super, AltGr, ...) that are not also one of the
+        # three: holding one makes it another shortcut, as for the grab.
+        self.forbidden: frozenset = frozenset(
+            code
+            for row in KILL_FORBIDDEN_ROWS
+            if row < len(modifier_rows)
+            for code in modifier_rows[row]
+            if code and code not in required
+        )
+        self.modifiers = required | self.forbidden
+        # Held modifier keys as (master device, source device, keycode). With
+        # two keyboards on one master, releasing a key on one leaves it held
+        # on the other; keys held on another master never count towards this
+        # master's chord. Keys already down when the watch starts are not
+        # counted: their device cannot be told, and an XTEST client may hold
+        # them, so the chord needs a fresh press of each modifier.
+        self.held: set = set()
+
+    def remap(self, k_code: int, modifier_rows: Sequence[Sequence[int]]) -> "KillChord":
+        """The chord for a new keyboard or modifier map, keeping the keys
+        still held that are still modifiers. The helper's own typing remaps
+        spare keycodes, and that must not drop a modifier the person holds
+        while another client grabs the keyboard."""
+        chord = KillChord(k_code, modifier_rows)
+        chord.held = {(master, source, code) for master, source, code in self.held if code in chord.modifiers}
+        return chord
+
+    def forget(self) -> None:
+        """Drop every held key after a device change (BOFF-18819): a keyboard
+        unplugged or moved to another master sends no release for the keys it
+        held, and a stale Super would block the chord. The person presses
+        the modifiers again."""
+        self.held.clear()
+
+    def feed(self, evtype: int, data: Any, xtest_devices: frozenset) -> bool:
+        """Take one raw key event; True when it completes the kill chord."""
+        if evtype not in (XI_RAW_KEY_PRESS, XI_RAW_KEY_RELEASE):
+            return False
+        if not isinstance(data, (bytes, bytearray)) or len(data) < RAW_EVENT_HEAD.size:
+            return False
+        master, _time, detail, source = RAW_EVENT_HEAD.unpack_from(bytes(data))
+        if source in xtest_devices:
+            return False
+        if evtype == XI_RAW_KEY_RELEASE:
+            self.held.discard((master, source, detail))
+            return False
+        if detail in self.modifiers:
+            self.held.add((master, source, detail))
+            return False
+        if not self.k_code or detail != self.k_code:
+            return False
+        # Holding the chord makes autorepeat presses of K: one kill per press.
+        if len(data) >= RAW_EVENT_FLAGS.size and RAW_EVENT_FLAGS.unpack_from(bytes(data))[5] & XI_KEY_REPEAT:
+            return False
+        held = frozenset(code for on, _source, code in self.held if on == master)
+        if not self.forbidden.isdisjoint(held):
+            return False
+        return all(row and not row.isdisjoint(held) for row in self.rows)
 
 
 class Throttle:
@@ -883,6 +1095,101 @@ def secret_rects() -> Tuple[List[Tuple[int, int, int, int]], bool]:
 # ---------------------------------------------------------------------------
 
 
+def kill_keycode(first: int, keysyms: Sequence[Sequence[int]]) -> int:
+    """The keycode of K in a keyboard map read from `first`: the lowest
+    keycode with K at the lowest index, as XKeysymToKeycode picks it; 0 when
+    no key has it."""
+    k = XK.string_to_keysym("k")
+    best: Optional[Tuple[int, int]] = None
+    for offset, row in enumerate(keysyms):
+        for index, sym in enumerate(row):
+            if sym == k and (best is None or index < best[0]):
+                best = (index, first + offset)
+                break
+    return best[1] if best is not None else 0
+
+
+def input_devices_of(d: Any) -> Tuple[frozenset, frozenset]:
+    """The XTEST devices (one per master) on `d`'s server, whose input is
+    synthetic and never the person's, and every device id it has."""
+    info = d.xinput_query_device(xinput.AllDevices)
+    xtest = frozenset(
+        dev.deviceid
+        for dev in info.devices
+        if "XTEST" in (dev.name.decode("utf-8", "replace") if isinstance(dev.name, bytes) else str(dev.name))
+    )
+    return xtest, frozenset(dev.deviceid for dev in info.devices)
+
+
+# Wait before reading the maps again after a failed read.
+KEYMAP_RETRY_S = 1.0
+
+# What a keymap read hands back: the newest request it covers, K's keycode,
+# the modifier map, the XTEST devices and every device id.
+KeymapRead = Tuple[int, int, Sequence[Sequence[int]], frozenset, frozenset]
+
+
+class KeymapReader(threading.Thread):
+    """Reads the keyboard and modifier maps, and the XTEST devices, after a
+    MappingNotify or an XInput hierarchy change on a
+    connection and thread of its own (BOFF-18819). The replies wait while
+    another connection holds the server, and the controls thread must keep
+    reading the person's keys meanwhile, so it only asks for a read here and
+    takes the result through `deliver` when it comes."""
+
+    def __init__(self, deliver: Callable[["KeymapRead"], None]) -> None:
+        super().__init__(name="desk-keymap", daemon=True)
+        self.deliver = deliver
+        self.wanted = threading.Event()
+        # Requests are numbered; each read says the newest it covers.
+        self.asked = 0
+        self.d: Any = None
+
+    def request(self) -> int:
+        """Ask for a read; returns the number a read covering it carries.
+        Called on the controls thread only."""
+        self.asked += 1
+        self.wanted.set()
+        return self.asked
+
+    def read(self) -> Tuple[int, Sequence[Sequence[int]], frozenset, frozenset]:
+        if self.d is None:
+            d = xdisplay.Display()
+            # XI2 requests need the client's XI version announced first.
+            opcode = d.query_extension("XInputExtension").major_opcode
+            xinput.XIQueryVersion(display=d.display, opcode=opcode, major_version=2, minor_version=2)
+            self.d = d
+        info = self.d.display.info
+        first = int(info.min_keycode)
+        keysyms = self.d.get_keyboard_mapping(first, int(info.max_keycode) - first + 1)
+        xtest, known = input_devices_of(self.d)
+        maps = kill_keycode(first, keysyms), self.d.get_modifier_mapping(), xtest, known
+        # This connection selects nothing, but X still sends it every
+        # MappingNotify (the helper's own typing makes them); drop what came
+        # in so the queue stays empty over a long session.
+        while self.d.pending_events():
+            self.d.next_event()
+        return maps
+
+    def run(self) -> None:
+        while True:
+            self.wanted.wait()
+            # Changes that come while a read runs are covered by one more read.
+            self.wanted.clear()
+            ticket = self.asked
+            try:
+                code, rows, xtest, known = self.read()
+                self.deliver((ticket, code, rows, xtest, known))
+            except (xerror.ConnectionClosedError, BrokenPipeError, ConnectionError):
+                return  # the X server went away; the main connection reports it
+            except Exception as exc:  # noqa: BLE001 - the chord keeps the old maps
+                emit("notice", message=f"the kill hotkey could not follow a keyboard change: {str(exc)[:160]}")
+                # Read again shortly: until a read succeeds after a device
+                # change, the controls thread ignores raw input.
+                time.sleep(KEYMAP_RETRY_S)
+                self.wanted.set()
+
+
 class Controls(threading.Thread):
     """The indicator, the kill hotkey and the input watch (BOFF-16567,
     S-16567) on their own X connection and thread, so the hotkey and the
@@ -911,7 +1218,22 @@ class Controls(threading.Thread):
         self.next_raise = 0.0
         self.watching = False
         self.xi_opcode: Optional[int] = None
+        self.xi_version: Tuple[int, int] = (0, 0)
         self.xtest_devices: frozenset = frozenset()
+        # The kill hotkey from raw key events, seen also while another
+        # client grabs the keyboard (BOFF-18819); None without XInput 2.1.
+        self.chord: Optional[KillChord] = None
+        # Reads changed keyboard and modifier maps off this thread.
+        self.keymap: Optional["KeymapReader"] = None
+        self.keymaps: "queue.SimpleQueue[KeymapRead]" = queue.SimpleQueue()
+        # After an XInput hierarchy change, raw key events are not trusted
+        # until a read covering it names the XTEST devices again: a new
+        # master's XTEST device is not known before that. The number of that
+        # request, or 0.
+        self.devices_pending = 0
+        # Every device id at the last read: during a pending read, input
+        # from these is still classified as before.
+        self.known_devices: frozenset = frozenset()
         self.throttle = Throttle(INPUT_REPORT_S)
         self.last_kill = 0.0
         self.kill_code = 0
@@ -951,6 +1273,13 @@ class Controls(threading.Thread):
             self._grab_hotkey()
         except Exception as exc:  # noqa: BLE001 - the rest still works
             emit("notice", message=f"the kill hotkey could not be set up: {str(exc)[:160]}")
+        try:
+            self._watch_kill_chord()
+        except Exception as exc:  # noqa: BLE001 - the passive grab still works
+            emit(
+                "notice",
+                message=f"the kill hotkey is not seen while another program grabs the keyboard: {str(exc)[:160]}",
+            )
         sel = selectors.DefaultSelector()
         sel.register(self.d.fileno(), selectors.EVENT_READ, "x")
         sel.register(self.wake_r, selectors.EVENT_READ, "wake")
@@ -967,6 +1296,7 @@ class Controls(threading.Thread):
                 for key, _ in sel.select(timeout):
                     if key.data == "wake":
                         os.read(self.wake_r, 4096)
+                self._apply_keymaps()
                 self._commands()
             except (xerror.ConnectionClosedError, BrokenPipeError, ConnectionError):
                 return  # the X server went away; the main connection reports it
@@ -988,16 +1318,87 @@ class Controls(threading.Thread):
         while self.d.pending_events():
             ev = self.d.next_event()
             if ev.type == X.KeyPress and ev.detail == self.kill_code and self.kill_code:
-                now = time.monotonic()
-                if now - self.last_kill >= KILL_REPEAT_S:
-                    self.last_kill = now
-                    emit("kill", source="hotkey")
+                self._kill()
             elif ev.type == X.Expose and self.label is not None and ev.window.id == self.label.id:
                 self._draw_label()
-            elif ev.type == GENERIC_EVENT and self.watching and getattr(ev, "extension", None) == self.xi_opcode:
-                kind = raw_input_kind(getattr(ev, "evtype", -1), getattr(ev, "data", None), self.xtest_devices)
-                if kind is not None and self.throttle.due(kind):
-                    emit("input", kind=kind)
+            elif ev.type == X.MappingNotify:
+                # Reading the new maps waits for replies, which cannot come
+                # while the main connection holds the server for a scoped
+                # check; the kill chord must be seen meanwhile. So the maps
+                # are read on their own connection and thread, and this
+                # loop never waits for them (BOFF-18819).
+                if self.keymap is not None:
+                    self.keymap.request()
+            elif ev.type == GENERIC_EVENT and self.xi_opcode is not None and getattr(ev, "extension", None) == self.xi_opcode:
+                evtype, data = getattr(ev, "evtype", -1), getattr(ev, "data", None)
+                if evtype == XI_HIERARCHY_CHANGED:
+                    # A new master brings its own XTEST device, and a
+                    # keyboard that left sends no release: forget held keys
+                    # and re-read the devices off this thread.
+                    if self.chord is not None:
+                        self.chord.forget()
+                    if self.keymap is not None:
+                        self.devices_pending = self.keymap.request()
+                    continue
+                if self.devices_pending and not self._known_source(data):
+                    # A device that came with the change may be a new
+                    # master's XTEST device, so it never makes a kill (the
+                    # passive grab still sees the hotkey). Its input still
+                    # pauses a watched session, the safe reading.
+                    if self.watching and evtype in (XI_RAW_KEY_PRESS, XI_RAW_BUTTON_PRESS, XI_RAW_MOTION):
+                        kind = "keyboard" if evtype == XI_RAW_KEY_PRESS else "pointer"
+                        if self.throttle.due(kind):
+                            emit("input", kind=kind)
+                    continue
+                # The passive grab sees the hotkey unless another client
+                # holds the keyboard; the raw events see it in both cases,
+                # and _kill drops the second report of one press.
+                if self.chord is not None and self.chord.feed(evtype, data, self.xtest_devices):
+                    self._kill()
+                if self.watching:
+                    kind = raw_input_kind(evtype, data, self.xtest_devices)
+                    if kind is not None and self.throttle.due(kind):
+                        emit("input", kind=kind)
+
+    def _known_source(self, data: Any) -> bool:
+        """Is a raw event's source a device known before the pending read?"""
+        if not isinstance(data, (bytes, bytearray)) or len(data) < RAW_EVENT_HEAD.size:
+            return False
+        source = RAW_EVENT_HEAD.unpack_from(bytes(data))[3]
+        return source in self.known_devices
+
+    def _apply_keymaps(self) -> None:
+        """Take the newest maps the keymap reader has read, if any."""
+        latest: Optional[KeymapRead] = None
+        while True:
+            try:
+                latest = self.keymaps.get_nowait()
+            except queue.Empty:
+                break
+        if latest is None:
+            return
+        ticket, code, rows, xtest, known = latest
+        self.xtest_devices = xtest
+        self.known_devices = known
+        if self.chord is not None:
+            self.chord = self.chord.remap(code, rows)
+        if self.devices_pending and ticket >= self.devices_pending:
+            self.devices_pending = 0
+            # Keys held on known keyboards during the read stay held; any held
+            # on a device now known to be an XTEST device are dropped.
+            if self.chord is not None:
+                self.chord.held = {key for key in self.chord.held if key[1] not in xtest}
+
+    def _keymap_read(self, maps: KeymapRead) -> None:
+        """From the keymap reader's thread: hand new maps to this one."""
+        self.keymaps.put(maps)
+        os.write(self.wake_w, b"k")
+
+    def _kill(self) -> None:
+        now = time.monotonic()
+        if now - self.last_kill >= KILL_REPEAT_S:
+            self.last_kill = now
+            emit("kill", source="hotkey")
 
     # -- the kill hotkey -----------------------------------------------------
 
@@ -1019,6 +1420,49 @@ class Controls(threading.Thread):
             )
             return
         self.kill_code = code
+
+    def _kill_chord(self) -> KillChord:
+        code = self.d.keysym_to_keycode(XK.string_to_keysym("k"))
+        return KillChord(code, self.d.get_modifier_mapping())
+
+    def _watch_kill_chord(self) -> None:
+        """Select raw key events for the kill hotkey (BOFF-18819), so it is
+        seen while another client actively grabs the keyboard, which the
+        passive grab is not. Needs XInput 2.1; refused below that."""
+        self._query_xi()
+        if self.xi_version < (2, 1):
+            raise RuntimeError(f"the X server's XInput is {self.xi_version[0]}.{self.xi_version[1]}, older than 2.1")
+        self.xtest_devices = self._xtest_devices()
+        self.chord = self._kill_chord()
+        self._select_raw()
+        self.keymap = KeymapReader(self._keymap_read)
+        self.keymap.start()
+
+    def _query_xi(self) -> None:
+        """Find XInput and announce XI 2.2 once on this connection
+        (python-xlib's own query asks for 2.0): from 2.1 the server sends raw
+        events also while another client grabs the pointer or keyboard."""
+        if self.xi_opcode is not None:
+            return
+        if not self.d.has_extension("XInputExtension"):
+            raise offline("the X server has no XInput extension, so the person's input cannot be seen")
+        opcode = self.d.query_extension("XInputExtension").major_opcode
+        version = xinput.XIQueryVersion(display=self.d.display, opcode=opcode, major_version=2, minor_version=2)
+        self.xi_version = (int(version.major_version), int(version.minor_version))
+        self.xi_opcode = opcode
+
+    def _select_raw(self) -> None:
+        """Select the raw events the kill chord and the input watch need."""
+        mask = 0
+        if self.chord is not None:
+            mask |= xinput.RawKeyPressMask | xinput.RawKeyReleaseMask
+        if self.watching:
+            mask |= xinput.RawKeyPressMask | xinput.RawButtonPressMask | xinput.RawMotionMask
+        selections = [(xinput.AllMasterDevices, mask)]
+        if self.chord is not None:
+            selections.append((xinput.AllDevices, 1 << XI_HIERARCHY_CHANGED))
+        self.root.xinput_select_events(selections)
+        self.d.sync()
 
     # -- the indicator -------------------------------------------------------
 
@@ -1122,41 +1566,35 @@ class Controls(threading.Thread):
     # -- the input watch -----------------------------------------------------
 
     def _xtest_devices(self) -> frozenset:
-        info = self.d.xinput_query_device(xinput.AllDevices)
-        return frozenset(
-            dev.deviceid
-            for dev in info.devices
-            if "XTEST" in (dev.name.decode("utf-8", "replace") if isinstance(dev.name, bytes) else str(dev.name))
-        )
+        xtest, known = input_devices_of(self.d)
+        self.known_devices = known
+        return xtest
 
     def _watch(self, on: bool) -> None:
         if on == self.watching:
             return
         if on:
-            if not self.d.has_extension("XInputExtension"):
-                raise offline("the X server has no XInput extension, so the person's input cannot be seen")
-            self.xi_opcode = self.d.query_extension("XInputExtension").major_opcode
-            # Announce XI 2.2 (python-xlib's own query asks for 2.0): from 2.1
-            # the server sends raw events also while another client grabs the
-            # pointer or keyboard (an open menu, a drag), which the person's
-            # input during a grab must not escape.
-            version = xinput.XIQueryVersion(
-                display=self.d.display, opcode=self.xi_opcode, major_version=2, minor_version=2
-            )
-            if version.major_version < 2:
+            # The person's input during a grab (an open menu, a drag) must
+            # not escape the watch: raw events need XI 2.1 for that.
+            self._query_xi()
+            if self.xi_version < (2, 0):
                 raise offline("the X server's XInput is older than 2.0, so the person's input cannot be seen")
-            if version.major_version == 2 and version.minor_version < 1:
+            if self.xi_version < (2, 1):
                 emit(
                     "notice",
                     message="the X server's XInput is 2.0: the person's input while a menu or drag holds a grab is not seen",
                 )
             self.xtest_devices = self._xtest_devices()
-            mask = xinput.RawKeyPressMask | xinput.RawButtonPressMask | xinput.RawMotionMask
-        else:
-            mask = 0
-        self.root.xinput_select_events([(xinput.AllMasterDevices, mask)])
-        self.d.sync()
+            # Events already queued came before the watch: hand them to the
+            # kill chord now, with the watch still off, so none of them is
+            # reported as input of the new watch.
+            self._events()
         self.watching = on
+        try:
+            self._select_raw()
+        except Exception:
+            self.watching = not on
+            raise
 
 
 class DeskServer:
@@ -1168,6 +1606,8 @@ class DeskServer:
         self.height = self.screen.height_in_pixels
         if not self.d.has_extension("XTEST"):
             raise RuntimeError("the X server has no XTEST extension")
+        # XShape regions of top-level windows (BOFF-18819); () without SHAPE.
+        self.shape_version = self._query_shape_version()
         self.atspi_error = load_atspi()
         self.refs: Dict[str, Any] = {}
         # The app scope of the request being handled (BOFF-18156), else None.
@@ -1480,20 +1920,63 @@ class DeskServer:
                 client = self._client_of(window)
                 app = app_from_wm_class(client.get_wm_class()) if client is not None else None
                 pid = self._pid_of(client) if client is not None else None
-            except xerror.XError:
+            except WINDOW_GONE:
                 continue  # it went away while we looked
-            layers.append(
-                (
-                    geometry.x,
-                    geometry.y,
-                    geometry.width + 2 * border,
-                    geometry.height + 2 * border,
-                    app,
-                    pid,
-                    attrs.win_class != X.InputOnly,
-                )
-            )
+            except xerror.XError as exc:
+                raise unreadable_window(exc) from None
+            box = (geometry.x, geometry.y, geometry.width + 2 * border, geometry.height + 2 * border)
+            try:
+                bounding, pointer = self._shape_regions(window, geometry, box)
+            except WINDOW_GONE:
+                continue  # it went away while we looked
+            except xerror.XError as exc:
+                # A live window whose region cannot be read (BadAlloc, ...)
+                # must not be left out: its pixels would be copied as the
+                # window below it, or a click it takes would be allowed.
+                raise unreadable_window(exc) from None
+            layers.append((*box, app, pid, attrs.win_class != X.InputOnly, bounding, pointer))
         return layers
+
+    def _shape_regions(self, window: Any, geometry: Any, box: Rect) -> Tuple[Region, Region]:
+        """A top-level window's XShape bounding and input regions on the
+        root window (BOFF-18819); (None, None) without the SHAPE extension.
+        Without SHAPE 1.1 there is no input region, and input follows the
+        bounding region, which layer_at checks anyway.
+
+        An unshaped window's region is its box, border included, but Xorg
+        and Xvfb report the default region without the right and bottom
+        borders. So an unshaped bounding region is told by ShapeQueryExtents,
+        and an input region that is exactly that default reply counts as
+        unshaped too; reading it as a region would let a click on the border
+        through to the window below, where X delivers it to this one."""
+        if not self.shape_version:
+            return None, None
+        border = int(geometry.border_width)
+        width, height = int(geometry.width), int(geometry.height)
+        origin_x, origin_y = int(geometry.x) + border, int(geometry.y) + border
+        bounding: Region = None
+        if window.shape_query_extents().bounding_shaped:
+            bounding = shape_region(
+                window.shape_get_rectangles(shape.SK.Bounding).rectangles, origin_x, origin_y, box
+            )
+        if self.shape_version < (1, 1):
+            return bounding, None
+        rects = window.shape_get_rectangles(shape.SK.Input).rectangles
+        if not is_default_shape(rects, border, width, height):
+            return bounding, shape_region(rects, origin_x, origin_y, box)
+        reported = shape_region(rects, origin_x, origin_y, box)
+        if reported is None:
+            return bounding, None
+        # Unset, or set to exactly the reported rectangle: pointer checks
+        # must allow both readings (codex review of BOFF-18819).
+        return bounding, DoubtfulRegion(reported)
+
+    def _query_shape_version(self) -> Tuple[int, ...]:
+        """The SHAPE extension's version, or () when the server has none."""
+        if not self.d.has_extension("SHAPE"):
+            return ()
+        reply = self.d.shape_query_version()
+        return (int(reply.major_version), int(reply.minor_version))
 
     @contextmanager
     def _grabbed(self) -> Iterator[None]:
@@ -1523,12 +2006,16 @@ class DeskServer:
             self._require_no_pointer_grab()
         deadline = time.monotonic() + (WINDOW_SETTLE_S if settle else 0.0)
         while True:
-            layer = layer_at(self._layers(), x, y)
-            app = layer[4] if layer is not None else None
-            if scope_allows(self.scope, app):
+            refused_app: Optional[App] = None
+            allowed = True
+            for app in pointer_apps(self._layers(), x, y):
+                if not scope_allows(self.scope, app):
+                    allowed, refused_app = False, app
+                    break
+            if allowed:
                 return
             if time.monotonic() >= deadline:
-                raise not_on_allow_list(app)
+                raise not_on_allow_list(refused_app)
             time.sleep(WINDOW_SETTLE_STEP_S)
 
     def _require_no_pointer_grab(self) -> None:
@@ -1749,8 +2236,15 @@ class DeskServer:
         return x, y
 
     def _layer_app(self, x: int, y: int) -> App:
-        layer = layer_at(self._layers(), x, y)
-        return layer[4] if layer is not None else None
+        """The app that gets a click at (x, y). Refused when that cannot be
+        told for certain (a doubtful input region, BOFF-18819): the focus
+        check after the click must know which app it expects."""
+        apps = pointer_apps(self._layers(), x, y)
+        # The focus check after the click compares apps, so windows of one
+        # app are not in doubt.
+        if any(app != apps[0] for app in apps[1:]):
+            raise refused("the window that gets a click at the target cannot be told for certain; aim inside the window")
+        return apps[0]
 
     def op_click(self, req: Dict[str, Any]) -> Dict[str, Any]:
         x, y = self._scoped_point(req["target"])

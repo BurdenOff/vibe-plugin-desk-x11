@@ -5,12 +5,21 @@ Run with `python3 -m unittest discover -s helper -p 'test_*.py'` (the
 X display.
 """
 
+import os
+import select
 import struct
 import unittest
 import zlib
 
 import desk_x11_helper as h
 from Xlib import XK
+
+
+def x_error(cls):
+    """An X error of class `cls` as the server sends it. Resource errors
+    (BadWindow) parse their resource id through a live display, so the
+    instance is made without the parse; only its class matters here."""
+    return cls.__new__(cls)
 
 
 def png_chunks(png: bytes):
@@ -384,7 +393,8 @@ class FakeWindow:
 
     def get_wm_class(self):
         if self.gone:
-            raise h.xerror.XError(None, b"\x00" * 32)
+            # What X answers for a window destroyed while it was read.
+            raise x_error(h.xerror.BadWindow)
         return self.wm_class
 
     def query_tree(self):
@@ -449,6 +459,8 @@ def fake_server(active=None, focus=0, windows=()):
     server.root = FakeRoot(active)
     server.atom = lambda _name: 0
     server.d = FakeDisplay({w.id: w for w in windows}, focus)
+    # No SHAPE extension unless a test gives the version (BOFF-18819).
+    server.shape_version = ()
     return server
 
 
@@ -666,8 +678,8 @@ class AppNamesTest(unittest.TestCase):
 
 # Top first: a terminal over the left half of an editor.
 LAYERS = [
-    (0, 0, 50, 100, XTERM, 200, True),
-    (0, 0, 100, 100, MOUSEPAD, 100, True),
+    (0, 0, 50, 100, XTERM, 200, True, None, None),
+    (0, 0, 100, 100, MOUSEPAD, 100, True, None, None),
 ]
 
 
@@ -691,7 +703,7 @@ class LayersTest(unittest.TestCase):
         self.assertFalse(h.element_in_scope(LAYERS, APPROVED, (60, 10, 20, 10), None))
         self.assertFalse(h.element_in_scope(LAYERS, APPROVED, (200, 10, 20, 10), 100))
         # An InputOnly window over the element does not hide it.
-        glass = [(50, 0, 50, 100, XTERM, 200, False)] + LAYERS
+        glass = [(50, 0, 50, 100, XTERM, 200, False, None, None)] + LAYERS
         self.assertTrue(h.element_in_scope(glass, APPROVED, (60, 10, 20, 10), 100))
         self.assertEqual(h.layer_at(glass, 60, 10)[4], XTERM)
 
@@ -701,11 +713,11 @@ class LayersTest(unittest.TestCase):
         # Bottom: an approved window over the whole screen; top: a terminal
         # over column 1; an off-screen window is ignored.
         layers = [
-            (1, 0, 1, 2, XTERM, 2, True),
-            (50, 50, 5, 5, XTERM, 2, True),
+            (1, 0, 1, 2, XTERM, 2, True, None, None),
+            (50, 50, 5, 5, XTERM, 2, True, None, None),
             # An InputOnly window draws nothing, so it hides nothing.
-            (2, 0, 1, 2, XTERM, 2, False),
-            (0, 0, 3, 2, MOUSEPAD, 1, True),
+            (2, 0, 1, 2, XTERM, 2, False, None, None),
+            (0, 0, 3, 2, MOUSEPAD, 1, True, None, None),
         ]
         out = h.compose_scoped(rgb, width, height, layers, APPROVED)
 
@@ -720,8 +732,62 @@ class LayersTest(unittest.TestCase):
             # The desktop behind every window.
             self.assertEqual(px(out, 3, y), b"\x00\x00\x00")
 
+    def test_a_shaped_window_counts_only_inside_its_regions(self):
+        # XTerm is an L of two rectangles over Mousepad; its input region is
+        # the top rectangle only (BOFF-18819).
+        bounding = ((0, 0, 50, 10), (0, 10, 10, 90))
+        pointer = ((0, 0, 50, 10),)
+        layers = [(0, 0, 50, 100, XTERM, 200, True, bounding, pointer)] + LAYERS[1:]
+        self.assertEqual(h.layer_at(layers, 5, 5)[4], XTERM)
+        self.assertEqual(h.layer_at(layers, 5, 50)[4], XTERM)
+        # Outside the bounding region the editor below shows.
+        self.assertEqual(h.layer_at(layers, 30, 50)[4], MOUSEPAD)
+        # A click at (5, 50) passes through to the editor: outside the input region.
+        self.assertEqual(h.layer_at(layers, 5, 50, pointer=True)[4], MOUSEPAD)
+        self.assertEqual(h.layer_at(layers, 5, 5, pointer=True)[4], XTERM)
+        # An element of the editor in the transparent part is in scope.
+        self.assertTrue(h.element_in_scope(layers, APPROVED, (20, 40, 20, 20), 100))
+        self.assertFalse(h.element_in_scope(layers, APPROVED, (2, 40, 5, 5), 100))
+        # An empty bounding region draws nothing anywhere.
+        empty = [(0, 0, 50, 100, XTERM, 200, True, (), None)] + LAYERS[1:]
+        self.assertEqual(h.layer_at(empty, 5, 5)[4], MOUSEPAD)
+
+    def test_compose_paints_a_shaped_window_only_inside_its_bounding_region(self):
+        width, height = 3, 2
+        rgb = bytes(range(1, 1 + width * height * 3))
+        layers = [
+            # A terminal shaped to the pixel (0, 0) only, over an approved editor.
+            (0, 0, 3, 2, XTERM, 2, True, ((0, 0, 1, 1),), None),
+            (0, 0, 3, 2, MOUSEPAD, 1, True, None, None),
+        ]
+        out = h.compose_scoped(rgb, width, height, layers, APPROVED)
+        # A terminal that is not approved blacks out its whole box: where it
+        # gave up its shape the editor may not have redrawn yet (Codex
+        # review of BOFF-18819).
+        self.assertEqual(bytes(out), b"\x00" * len(rgb))
+        # An approved shaped window copies only its bounding region.
+        layers = [
+            (0, 0, 3, 2, MOUSEPAD, 1, True, ((0, 0, 1, 1),), None),
+            (0, 0, 3, 2, XTERM, 2, True, None, None),
+        ]
+        out = h.compose_scoped(rgb, width, height, layers, APPROVED)
+        self.assertEqual(bytes(out[0:3]), rgb[0:3])
+        self.assertEqual(bytes(out[3:]), b"\x00" * (len(rgb) - 3))
+
+    def test_shape_region_on_the_root_window(self):
+        box = (10, 20, 30, 40)
+        self.assertIsNone(h.shape_region([FakeRect(0, 0, 30, 40)], 10, 20, box))
+        self.assertEqual(
+            h.shape_region([FakeRect(0, 0, 5, 5), FakeRect(5, 5, 0, 3)], 10, 20, box),
+            ((10, 20, 5, 5),),
+        )
+        self.assertEqual(h.shape_region([], 10, 20, box), ())
+        with self.assertRaises(h.OpError) as caught:
+            h.shape_region([FakeRect(0, 0, 1, 1)] * (h.MAX_SHAPE_RECTS + 1), 10, 20, box)
+        self.assertEqual(caught.exception.code, "LOCAL_CONSENT_OFF")
+
     def test_compose_with_nothing_approved_is_black(self):
-        out = h.compose_scoped(b"\xff" * 12, 2, 2, [(0, 0, 2, 2, XTERM, 1, True)], APPROVED)
+        out = h.compose_scoped(b"\xff" * 12, 2, 2, [(0, 0, 2, 2, XTERM, 1, True, None, None)], APPROVED)
         self.assertEqual(bytes(out), b"\x00" * 12)
 
 
@@ -739,14 +805,45 @@ class FakeAttrs:
 class LayerWindow(FakeWindow):
     """A top-level window with a box, a WM_CLASS and a _NET_WM_PID."""
 
-    def __init__(self, wid, wm_class, box, pid=None, viewable=True, input_only=False, border=0):
+    def __init__(self, wid, wm_class, box, pid=None, viewable=True, input_only=False, border=0, shapes=None):
         super().__init__(wid, wm_class)
         self.box, self.pid, self.border = box, pid, border
         self.viewable, self.input_only = viewable, input_only
+        # XShape rectangles by kind, relative to the window origin inside
+        # the border; a missing kind is the unshaped default (BOFF-18819).
+        self.shapes = shapes or {}
+        # An X error class to raise from a read, for a live window the
+        # server cannot answer about (BadAlloc).
+        self.attrs_error = None
+        self.shape_error = None
+
+    def shape_get_rectangles(self, kind):
+        if self.shape_error is not None:
+            raise x_error(self.shape_error)
+        class Reply:
+            pass
+
+        reply = Reply()
+        x, y, w, hgt = self.box
+        b = self.border
+        # As Xorg and Xvfb report an unset region: without the right and
+        # bottom borders.
+        reply.rectangles = self.shapes.get(kind, [FakeRect(-b, -b, w + b, hgt + b)])
+        return reply
+
+    def shape_query_extents(self):
+        class Reply:
+            pass
+
+        reply = Reply()
+        reply.bounding_shaped = int(h.shape.SK.Bounding in self.shapes)
+        return reply
 
     def get_attributes(self):
         if self.gone:
-            raise h.xerror.XError(None, b"\x00" * 32)
+            raise x_error(h.xerror.BadWindow)
+        if self.attrs_error is not None:
+            raise x_error(self.attrs_error)
         return FakeAttrs(self.viewable, self.input_only)
 
     def get_geometry(self):
@@ -782,11 +879,124 @@ class ServerScopeTest(unittest.TestCase):
         self.assertEqual(
             server._layers(),
             [
-                (0, 0, 52, 102, {"name": "XTerm", "instance": "xterm"}, 200, True),
-                (0, 0, 10, 10, {"name": "Y", "instance": "y"}, None, False),
-                (0, 0, 100, 100, MOUSEPAD, 100, True),
+                (0, 0, 52, 102, {"name": "XTerm", "instance": "xterm"}, 200, True, None, None),
+                (0, 0, 10, 10, {"name": "Y", "instance": "y"}, None, False, None, None),
+                (0, 0, 100, 100, MOUSEPAD, 100, True, None, None),
             ],
         )
+
+    def test_layers_carry_shape_regions_when_the_server_has_shape(self):
+        shaped = LayerWindow(
+            16,
+            ("xterm", "XTerm"),
+            (10, 10, 50, 50),
+            pid=200,
+            border=1,
+            shapes={h.shape.SK.Bounding: [FakeRect(0, 0, 10, 10)], h.shape.SK.Input: [FakeRect(0, 0, 5, 5)]},
+        )
+        server = scoped_server([self.editor, shaped])
+        server.shape_version = (1, 1)
+        top = server._layers()[0]
+        self.assertEqual(top[:4], (10, 10, 52, 52))
+        self.assertEqual(top[7], ((11, 11, 10, 10),))
+        self.assertEqual(top[8], ((11, 11, 5, 5),))
+        # Unshaped windows read back as their box: None.
+        self.assertEqual(server._layers()[1][7:], (None, None))
+        # SHAPE 1.0 has no input region.
+        server.shape_version = (1, 0)
+        self.assertEqual(server._layers()[0][8], None)
+
+    def test_an_unshaped_bordered_window_keeps_its_whole_border(self):
+        # Codex review of BOFF-18819: Xorg reports an unset region without
+        # the right and bottom borders; those must still count as the window.
+        plain = LayerWindow(18, ("xterm", "XTerm"), (10, 10, 50, 50), pid=200, border=3)
+        server = scoped_server([self.editor, plain])
+        server.shape_version = (1, 1)
+        top = server._layers()[0]
+        self.assertEqual(top[:4], (10, 10, 56, 56))
+        # The bounding region is unshaped (ShapeQueryExtents says so); the
+        # input reply is ambiguous, so it is kept as a doubtful region.
+        self.assertIsNone(top[7])
+        self.assertIsInstance(top[8], h.DoubtfulRegion)
+        self.assertEqual(tuple(top[8]), ((10, 10, 53, 53),))
+        # On the right border both readings count: the terminal (unset input
+        # region) and the editor (input region set to the reported rectangle).
+        apps = h.pointer_apps(server._layers(), 64, 64)
+        self.assertEqual([app["name"] for app in apps], ["XTerm", "Mousepad"])
+        with self.assertRaises(h.OpError):
+            server._require_at(64, 64)
+        # Inside the reported rectangle both readings agree on the terminal.
+        self.assertEqual([app["name"] for app in h.pointer_apps(server._layers(), 20, 20)], ["XTerm"])
+        # Outside the terminal's box only the editor is there.
+        server._require_at(80, 80)
+        # Both readings approved: allowed on the border too.
+        server.scope = frozenset({"mousepad", "xterm"})
+        server._require_at(64, 64)
+        # But typing there is refused before the click: which app gets the
+        # click, and so the focus, cannot be told.
+        with self.assertRaises(h.OpError):
+            server._layer_app(64, 64)
+        self.assertEqual(server._layer_app(20, 20)["name"], "XTerm")
+        # Two windows of one app in doubt: the app is known, so typing goes on.
+        same = LayerWindow(30, ("xterm", "XTerm"), (0, 0, 100, 100), pid=201)
+        server = scoped_server([same, plain], apps=frozenset({"xterm"}))
+        server.shape_version = (1, 1)
+        self.assertEqual(server._layer_app(64, 64)["name"], "XTerm")
+        # Only the input region set: the bounding region stays the box.
+        partial = LayerWindow(
+            19, ("xterm", "XTerm"), (10, 10, 50, 50), pid=200, border=3,
+            shapes={h.shape.SK.Input: [FakeRect(0, 0, 5, 5)]},
+        )
+        server = scoped_server([self.editor, partial])
+        server.shape_version = (1, 1)
+        self.assertEqual(server._layers()[0][7:], (None, ((13, 13, 5, 5),)))
+
+    def test_pointer_apps_walks_down_every_doubtful_window(self):
+        doubtful = h.DoubtfulRegion(((0, 0, 5, 5),))
+        other = {"name": "Other"}
+        layers = [
+            (0, 0, 10, 10, XTERM, 1, True, None, doubtful),
+            (0, 0, 10, 10, other, 3, True, None, doubtful),
+            # Input set away from the point: certainly not a recipient there.
+            (0, 0, 10, 10, XTERM, 4, True, None, ((0, 0, 1, 1),)),
+            (0, 0, 10, 10, MOUSEPAD, 2, True, None, None),
+        ]
+        # On the border strip each doubtful window may get it, then the editor.
+        self.assertEqual(h.pointer_apps(layers, 7, 7), [XTERM, other, MOUSEPAD])
+        # Inside the reported rectangle the top window certainly gets it.
+        self.assertEqual(h.pointer_apps(layers, 2, 2), [XTERM])
+        # Nothing there: the desktop.
+        self.assertEqual(h.pointer_apps(layers, 20, 20), [None])
+        # A window not drawn there (bounding region) is skipped.
+        holed = [(0, 0, 10, 10, XTERM, 1, True, ((0, 0, 1, 1),), None)] + layers[3:]
+        self.assertEqual(h.pointer_apps(holed, 7, 7), [MOUSEPAD])
+
+    def test_is_default_shape(self):
+        self.assertTrue(h.is_default_shape([FakeRect(-2, -2, 12, 12)], 2, 10, 10))
+        self.assertTrue(h.is_default_shape([FakeRect(-2, -2, 14, 14)], 2, 10, 10))
+        self.assertFalse(h.is_default_shape([FakeRect(0, 0, 10, 10)], 2, 10, 10))
+        self.assertFalse(h.is_default_shape([], 0, 10, 10))
+        self.assertFalse(h.is_default_shape([FakeRect(0, 0, 10, 10)] * 2, 0, 10, 10))
+
+    def test_a_click_through_a_shaped_window_reaches_the_window_below(self):
+        # BOFF-18819: the terminal's box covers the point, but its input
+        # region does not, so the X server sends the click to the editor.
+        term = LayerWindow(
+            17,
+            ("xterm", "XTerm"),
+            (0, 0, 100, 100),
+            pid=200,
+            shapes={h.shape.SK.Input: [FakeRect(0, 0, 10, 10)]},
+        )
+        server = scoped_server([self.editor, term])
+        server.shape_version = (1, 1)
+        server._require_at(50, 50)
+        with self.assertRaises(h.OpError):
+            server._require_at(5, 5)
+        # Without SHAPE the whole box counts, as before.
+        server.shape_version = ()
+        with self.assertRaises(h.OpError):
+            server._require_at(50, 50)
 
     def test_a_frame_shows_the_client_inside_it(self):
         frame = LayerWindow(20, None, (5, 5, 30, 30))
@@ -794,9 +1004,34 @@ class ServerScopeTest(unittest.TestCase):
         client.wm_state = True
         frame.children = [client]
         server = scoped_server([frame])
-        self.assertEqual(server._layers(), [(5, 5, 30, 30, MOUSEPAD, 7, True)])
+        self.assertEqual(server._layers(), [(5, 5, 30, 30, MOUSEPAD, 7, True, None, None)])
         empty = LayerWindow(22, None, (0, 0, 9, 9))
-        self.assertEqual(scoped_server([empty])._layers(), [(0, 0, 9, 9, None, None, True)])
+        self.assertEqual(scoped_server([empty])._layers(), [(0, 0, 9, 9, None, None, True, None, None)])
+
+    def test_a_window_that_cannot_be_read_fails_the_check_closed(self):
+        # Codex review of BOFF-18819: only BadWindow means the window went
+        # away. Any other error on a live window (BadAlloc from
+        # ShapeGetRectangles) refuses the check instead of leaving the
+        # window out, which would show or click the window below it.
+        unreadable = LayerWindow(40, ("xterm", "XTerm"), (0, 0, 50, 50), pid=200)
+        unreadable.shape_error = h.xerror.BadAlloc
+        server = scoped_server([self.editor, unreadable])
+        server.shape_version = (1, 1)
+        with self.assertRaises(h.OpError) as caught:
+            server._layers()
+        self.assertEqual(caught.exception.code, "LOCAL_CONSENT_OFF")
+        self.assertIn("BadAlloc", caught.exception.message)
+        with self.assertRaises(h.OpError):
+            server._require_at(10, 10)
+        # The same for the window's attributes.
+        unreadable.shape_error = None
+        unreadable.attrs_error = h.xerror.BadAlloc
+        with self.assertRaises(h.OpError):
+            server._layers()
+        # A window destroyed during the read is left out.
+        unreadable.attrs_error = None
+        unreadable.shape_error = h.xerror.BadWindow
+        self.assertEqual([layer[4] for layer in server._layers()], [MOUSEPAD])
 
     def test_too_many_windows_on_screen_is_refused(self):
         many = [LayerWindow(100 + i, ("a", "A"), (0, 0, 1, 1)) for i in range(h.MAX_TOPLEVELS + 1)]
@@ -1093,6 +1328,430 @@ class ControlsPureTest(unittest.TestCase):
         self.assertIsNone(h.raw_input_kind(h.XI_RAW_MOTION, None, xtest))
         self.assertEqual(h.raw_input_kind(h.XI_RAW_MOTION, bytearray(self.raw(6)), xtest), "pointer")
 
+    def test_a_keymap_change_never_holds_up_the_kill_chord(self):
+        # Codex review of BOFF-18819: reading new maps waits for replies,
+        # which cannot come while the main connection holds the server. The
+        # controls thread only asks the keymap reader for a read, so a kill
+        # press queued after the MappingNotify, or pressed while the read is
+        # still waiting, is reported at once; the new maps apply when read.
+        import threading
+
+        order = []
+
+        class Ev:
+            def __init__(self, type_, detail=0):
+                self.type, self.detail = type_, detail
+
+        class Display:
+            def __init__(self):
+                self.events = []
+
+            def pending_events(self):
+                return len(self.events)
+
+            def next_event(self):
+                return self.events.pop(0)
+
+            def refresh_keyboard_mapping(self, _ev):
+                raise AssertionError("the controls thread must not read maps")
+
+            def get_modifier_mapping(self):
+                raise AssertionError("the controls thread must not read maps")
+
+        release = threading.Event()
+        reading = threading.Event()
+
+        class BlockedDisplay:
+            """The keymap reader's connection, held up like a grabbed server."""
+
+            class display:
+                class info:
+                    min_keycode = 8
+                    max_keycode = 10
+
+            def get_keyboard_mapping(self, first, count):
+                reading.set()
+                release.wait(5)
+                # K moves to keycode 9.
+                return [[0], [XK.string_to_keysym("k")], [0]][:count]
+
+            def get_modifier_mapping(self):
+                return [[50], [], [37], [64], [], [], [], []]
+
+            def xinput_query_device(self, _which):
+                class Dev:
+                    def __init__(self, deviceid, name):
+                        self.deviceid, self.name = deviceid, name
+
+                class Info:
+                    devices = [Dev(4, b"Virtual core XTEST keyboard"), Dev(9, b"AT keyboard"), Dev(12, "XTEST pointer 2")]
+
+
+                return Info()
+
+            def __init__(self):
+                # A MappingNotify that came in during the read is dropped.
+                self.events = ["mapping-notify"]
+
+            def pending_events(self):
+                return len(self.events)
+
+            def next_event(self):
+                return self.events.pop(0)
+
+        controls = h.Controls.__new__(h.Controls)
+        controls.d = Display()
+        controls.kill_code = 45
+        controls.label = None
+        controls.xi_opcode = None
+        controls.watching = False
+        controls.last_kill = -1e9
+        controls.keymaps = h.queue.SimpleQueue()
+        controls.wake_r, controls.wake_w = os.pipe()
+        controls.chord = h.KillChord(45, [[50], [], [37], [64], [], [], [], []])
+        controls.xtest_devices = frozenset()
+        controls.devices_pending = 0
+        controls.known_devices = frozenset()
+        controls.keymap = h.KeymapReader(controls._keymap_read)
+        controls.keymap.d = BlockedDisplay()
+        controls.keymap.start()
+        real_emit = h.emit
+        h.emit = lambda kind, **fields: order.append(kind)
+        try:
+            controls.d.events = [Ev(h.X.MappingNotify), Ev(h.X.KeyPress, 45)]
+            controls._events()
+            self.assertEqual(order, ["kill"])
+            # The read is still held up; a second press is seen meanwhile.
+            self.assertTrue(reading.wait(5))
+            controls.last_kill = -1e9
+            controls.d.events = [Ev(h.X.KeyPress, 45)]
+            controls._events()
+            self.assertEqual(order, ["kill", "kill"])
+            controls._apply_keymaps()
+            self.assertEqual(controls.chord.k_code, 45)
+            # Once the read completes, the new maps apply on the controls thread.
+            release.set()
+            readable, _, _ = select.select([controls.wake_r], [], [], 5)
+            self.assertTrue(readable, "the keymap reader never handed back the new maps")
+            os.read(controls.wake_r, 1)
+            controls._apply_keymaps()
+            self.assertEqual(controls.chord.k_code, 9)
+            self.assertEqual(controls.xtest_devices, frozenset({4, 12}))
+            self.assertEqual(controls.known_devices, frozenset({4, 9, 12}))
+            self.assertEqual(controls.keymap.d.events, [])
+        finally:
+            release.set()
+            h.emit = real_emit
+            os.close(controls.wake_r)
+            os.close(controls.wake_w)
+
+    def test_a_device_change_forgets_held_keys_and_rereads_devices(self):
+        # Codex review of BOFF-18819: a keyboard that leaves its master sends
+        # no release, and a new master brings its own XTEST device.
+        requested = []
+
+        class Ev:
+            type = h.GENERIC_EVENT
+            extension = 131
+            evtype = h.XI_HIERARCHY_CHANGED
+            data = b""
+
+        class Display:
+            def __init__(self):
+                self.events = [Ev()]
+
+            def pending_events(self):
+                return len(self.events)
+
+            def next_event(self):
+                return self.events.pop(0)
+
+        class Reader:
+            def request(self):
+                requested.append(True)
+                return len(requested)
+
+        controls = h.Controls.__new__(h.Controls)
+        controls.d = Display()
+        controls.kill_code = 0
+        controls.label = None
+        controls.xi_opcode = 131
+        controls.watching = False
+        controls.xtest_devices = frozenset()
+        controls.keymap = Reader()
+        controls.chord = h.KillChord(45, [[50], [], [37], [64], [], [], [133], []])
+        controls.chord.held = {(3, 9, 133)}  # Super held on a keyboard that left
+        controls.devices_pending = 0
+        controls.known_devices = frozenset({9})
+        controls.keymaps = h.queue.SimpleQueue()
+        controls._events()
+        self.assertEqual(controls.chord.held, set())
+        self.assertEqual(requested, [True])
+        self.assertEqual(controls.devices_pending, 1)
+
+        # Until the devices are read again, raw keys from any source (a new
+        # master's XTEST device among them) neither hold a modifier nor kill.
+        def raw(code, source):
+            ev = Ev()
+            ev.evtype = h.XI_RAW_KEY_PRESS
+            ev.data = h.RAW_EVENT_HEAD.pack(3, 1, code, source) + bytes(8)
+            return ev
+
+        emitted = []
+        real_emit = h.emit
+        h.emit = lambda event, **fields: emitted.append(event)
+        try:
+            controls.last_kill = -1e9
+            controls.d.events = [raw(37, 20), raw(64, 20), raw(50, 20), raw(45, 20)]
+            controls._events()
+            self.assertEqual(emitted, [])
+            self.assertEqual(controls.chord.held, set())
+            # The person's keyboard 9, known before the change, still stops
+            # the desk while the read is pending.
+            controls.d.events = [raw(37, 9), raw(64, 9), raw(50, 9), raw(45, 9)]
+            controls._events()
+            self.assertEqual(emitted, ["kill"])
+            emitted.clear()
+            controls.last_kill = -1e9
+            # Modifiers held on a known keyboard survive the read completing.
+            controls.chord.held = {(3, 9, 37), (3, 20, 64)}
+            controls.keymaps.put((1, 45, [[50], [], [37], [64], [], [], [133], []], frozenset({20}), frozenset({9, 20})))
+            controls._apply_keymaps()
+            self.assertEqual(controls.chord.held, {(3, 9, 37)})
+            # Back to a pending read with device 20 not yet known.
+            controls.devices_pending = 1
+            controls.known_devices = frozenset({9})
+            controls.xtest_devices = frozenset()
+            controls.chord.forget()
+            # With the watch on, input from the new device pauses the
+            # session (the safe reading) but never kills.
+            controls.watching = True
+            controls.throttle = h.Throttle(0.0)
+            controls.d.events = [raw(37, 20)]
+            controls._events()
+            self.assertEqual(emitted, ["input"])
+            emitted.clear()
+            controls.watching = False
+            controls.chord.forget()
+            # A read older than the hierarchy change does not end the wait.
+            controls.keymaps.put((0, 45, [[50], [], [37], [64], [], [], [133], []], frozenset({20}), frozenset({9, 20})))
+            controls._apply_keymaps()
+            self.assertEqual(controls.devices_pending, 1)
+            # The read covering it does; the new master's XTEST device 20 is known.
+            controls.keymaps.put((1, 45, [[50], [], [37], [64], [], [], [133], []], frozenset({20}), frozenset({9, 20})))
+            controls._apply_keymaps()
+            self.assertEqual(controls.devices_pending, 0)
+            self.assertEqual(controls.xtest_devices, frozenset({20}))
+            controls.d.events = [raw(37, 20), raw(64, 20), raw(50, 20), raw(45, 20)]
+            controls._events()
+            self.assertEqual(emitted, [])
+            # The person's own keyboard 9 still stops the desk.
+            controls.d.events = [raw(37, 9), raw(64, 9), raw(50, 9), raw(45, 9)]
+            controls._events()
+            self.assertEqual(emitted, ["kill"])
+        finally:
+            h.emit = real_emit
+
+    def test_a_failed_keymap_read_is_tried_again(self):
+        # Codex review of BOFF-18819: until a read succeeds after a device
+        # change, raw input is ignored, so a failed read must not be the last.
+        import threading
+
+        delivered = []
+        got = threading.Event()
+
+        class FlakyDisplay:
+            class display:
+                class info:
+                    min_keycode = 8
+                    max_keycode = 9
+
+            def __init__(self):
+                self.calls = 0
+
+            def get_keyboard_mapping(self, first, count):
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("connection hiccup")
+                return [[0], [XK.string_to_keysym("k")]]
+
+            def get_modifier_mapping(self):
+                return [[50], [], [37], [64], [], [], [], []]
+
+            def xinput_query_device(self, _which):
+                class Info:
+                    devices = []
+
+                return Info()
+
+            def pending_events(self):
+                return 0
+
+        def deliver(read):
+            delivered.append(read)
+            got.set()
+
+        real_emit, real_retry = h.emit, h.KEYMAP_RETRY_S
+        h.emit = lambda kind, **fields: None
+        h.KEYMAP_RETRY_S = 0.01
+        try:
+            reader = h.KeymapReader(deliver)
+            reader.d = FlakyDisplay()
+            reader.start()
+            ticket = reader.request()
+            self.assertTrue(got.wait(5), "the failed read was not tried again")
+            self.assertEqual(delivered[0][:2], (ticket, 9))
+        finally:
+            h.emit, h.KEYMAP_RETRY_S = real_emit, real_retry
+
+    def test_keys_queued_before_the_watch_starts_are_not_its_input(self):
+        # Codex review of BOFF-18819: raw keys stay selected for the kill
+        # chord while the watch is off; those already queued when the watch
+        # starts must not pause the session.
+        emitted = []
+
+        class Ev:
+            type = h.GENERIC_EVENT
+            extension = 131
+            evtype = h.XI_RAW_KEY_PRESS
+            data = h.RAW_EVENT_HEAD.pack(3, 1, 38, 9) + bytes(8)
+
+        class Display:
+            def __init__(self):
+                self.events = [Ev()]
+
+            def pending_events(self):
+                return len(self.events)
+
+            def next_event(self):
+                return self.events.pop(0)
+
+        controls = h.Controls.__new__(h.Controls)
+        controls.d = Display()
+        controls.kill_code = 0
+        controls.label = None
+        controls.xi_opcode = 131
+        controls.xi_version = (2, 2)
+        controls.watching = False
+        controls.devices_pending = 0
+        controls.keymap = None
+        controls.chord = h.KillChord(45, [[50], [], [37], [64], [], [], [], []])
+        controls.throttle = h.Throttle(0.0)
+        controls._query_xi = lambda: None
+        controls._xtest_devices = lambda: frozenset({4})
+        controls._select_raw = lambda: None
+        real_emit = h.emit
+        h.emit = lambda event, **fields: emitted.append(event)
+        try:
+            controls._watch(True)
+            self.assertTrue(controls.watching)
+            self.assertEqual(emitted, [])
+            # A key pressed after the watch started is reported.
+            controls.d.events = [Ev()]
+            controls._events()
+            self.assertEqual(emitted, ["input"])
+        finally:
+            h.emit = real_emit
+
+    def test_kill_keycode_picks_the_lowest_index_then_keycode(self):
+        k = XK.string_to_keysym("k")
+        upper = XK.string_to_keysym("K")
+        self.assertEqual(h.kill_keycode(8, [[0], [upper, k], [k, upper], [k]]), 10)
+        self.assertEqual(h.kill_keycode(8, [[0], [upper, k]]), 9)
+        self.assertEqual(h.kill_keycode(8, [[0], [upper]]), 0)
+
+    def test_kill_chord_from_raw_key_events(self):
+        # BOFF-18819. Keycodes: Shift 50, Control 37, Alt 64, K 45.
+        rows = [[50, 62], [66], [37, 105], [64, 0], [], [], [], []]
+        xtest = frozenset({9})
+        press, release = h.XI_RAW_KEY_PRESS, h.XI_RAW_KEY_RELEASE
+
+        def key(code, source=6):
+            return h.RAW_EVENT_HEAD.pack(3, 1, code, source) + bytes(8)
+
+        chord = h.KillChord(45, rows)
+        self.assertFalse(chord.feed(press, key(45), xtest))  # K alone
+        # An autorepeat press of K (XIKeyRepeat) never counts.
+        repeat = h.RAW_EVENT_FLAGS.pack(3, 1, 45, 6, 0, h.XI_KEY_REPEAT)
+        for code in (37, 64, 50):
+            chord.feed(press, key(code), xtest)
+        self.assertFalse(chord.feed(press, repeat, xtest))
+        self.assertTrue(chord.feed(press, key(45), xtest))
+        for code in (37, 64, 50):
+            chord.feed(release, key(code), xtest)
+        for code in (37, 64, 50):
+            self.assertFalse(chord.feed(press, key(code), xtest))
+        self.assertTrue(chord.feed(press, key(45), xtest))
+        # A released modifier breaks the chord.
+        self.assertFalse(chord.feed(release, key(50), xtest))
+        self.assertFalse(chord.feed(press, key(45), xtest))
+        # The right-hand Shift works as well.
+        chord.feed(press, key(62), xtest)
+        self.assertTrue(chord.feed(press, key(45), xtest))
+
+        # XTEST input (the helper's own typing) neither holds nor presses.
+        injected = h.KillChord(45, rows)
+        for code in (37, 64, 50):
+            injected.feed(press, key(code, source=9), xtest)
+        self.assertFalse(injected.feed(press, key(45), xtest))
+        for code in (37, 64, 50):
+            injected.feed(press, key(code), xtest)
+        self.assertFalse(injected.feed(press, key(45, source=9), xtest))
+        self.assertTrue(injected.feed(press, key(45), xtest))
+
+        # Other event types, short bodies and no K keycode are ignored.
+        self.assertFalse(chord.feed(h.XI_RAW_MOTION, key(45), xtest))
+        self.assertFalse(chord.feed(press, b"\x00" * 4, xtest))
+        self.assertFalse(chord.feed(press, None, xtest))
+        nokey = h.KillChord(0, rows)
+        for code in (37, 64, 50):
+            nokey.feed(press, key(code), xtest)
+        self.assertFalse(nokey.feed(press, key(0), xtest))
+        # Two keyboards: Shift held on both and released on one stays held.
+        two = h.KillChord(45, rows)
+        for code in (37, 64, 50):
+            two.feed(press, key(code), xtest)
+        two.feed(press, key(50, source=7), xtest)
+        two.feed(release, key(50, source=7), xtest)
+        self.assertTrue(two.feed(press, key(45), xtest))
+        # A remap keeps held keys that are still modifiers and drops others.
+        remapped = two.remap(45, rows)
+        self.assertTrue(remapped.feed(press, key(45), xtest))
+        no_shift = two.remap(45, [[], [66], [37, 105], [64]])
+        self.assertEqual(no_shift.held, {(3, 6, 37), (3, 6, 64)})
+        self.assertFalse(no_shift.feed(press, key(45), xtest))
+        # Super (Mod4) held as well makes it another shortcut, as for the grab;
+        # NumLock (Mod2) and CapsLock (Lock) do not.
+        super_rows = [[50], [66], [37], [64], [77], [], [133], []]
+        extra = h.KillChord(45, super_rows)
+        for code in (37, 64, 50, 133):
+            extra.feed(press, key(code), xtest)
+        self.assertFalse(extra.feed(press, key(45), xtest))
+        extra.feed(release, key(133), xtest)
+        for code in (66, 77):
+            extra.feed(press, key(code), xtest)
+        self.assertTrue(extra.feed(press, key(45), xtest))
+        # A key on both a required and a forbidden row stays required.
+        shared = h.KillChord(45, [[50], [], [37], [64], [], [], [64], []])
+        self.assertEqual(shared.forbidden, frozenset())
+        # Modifiers held on another master keyboard do not count.
+        def on(master, code):
+            return h.RAW_EVENT_HEAD.pack(master, 1, code, 6) + bytes(8)
+
+        masters = h.KillChord(45, rows)
+        masters.feed(press, on(3, 37), xtest)
+        for code in (64, 50):
+            masters.feed(press, on(11, code), xtest)
+        self.assertFalse(masters.feed(press, on(11, 45), xtest))
+        masters.feed(press, on(11, 37), xtest)
+        self.assertTrue(masters.feed(press, on(11, 45), xtest))
+        self.assertFalse(masters.feed(press, on(3, 45), xtest))
+        # A keyboard map without an Alt key never completes the chord.
+        no_alt = h.KillChord(45, [[50], [], [37]])
+        for code in (37, 50):
+            no_alt.feed(press, key(code), xtest)
+        self.assertFalse(no_alt.feed(press, key(45), xtest))
+
     def test_throttle_reports_once_per_kind_per_interval(self):
         now = [10.0]
         t = h.Throttle(0.1, clock=lambda: now[0])
@@ -1129,3 +1788,56 @@ class PoliteCloseTest(unittest.TestCase):
             self.assertTrue(server._closable(polite, via_wm))
             self.assertFalse(server._closable(rude, via_wm))
             self.assertFalse(server._closable(bare, via_wm))
+
+
+@unittest.skipUnless(
+    os.environ.get("DESK_X11_TEST_DISPLAY"), "needs the dedicated test X server (bun run test:x11)"
+)
+class RealShapeTest(unittest.TestCase):
+    """XShape regions read from a real X server (Codex review of BOFF-18819):
+    Xorg and Xvfb report an unset region without the right and bottom
+    borders, which the fakes above cannot prove."""
+
+    def setUp(self):
+        from Xlib import display as xdisplay
+
+        # The dedicated test server only, never the developer's DISPLAY.
+        self.d = xdisplay.Display(os.environ["DESK_X11_TEST_DISPLAY"])
+        root = self.d.screen().root
+        self.window = root.create_window(10, 10, 50, 40, 3, self.d.screen().root_depth)
+        self.window.map()
+        self.d.sync()
+        self.server = h.DeskServer.__new__(h.DeskServer)
+        self.server.d = self.d
+        self.server.shape_version = self.server._query_shape_version()
+
+    def tearDown(self):
+        self.window.destroy()
+        self.d.close()
+
+    def regions(self):
+        geometry = self.window.get_geometry()
+        border = geometry.border_width
+        box = (geometry.x, geometry.y, geometry.width + 2 * border, geometry.height + 2 * border)
+        return box, self.server._shape_regions(self.window, geometry, box)
+
+    def test_an_unshaped_bordered_window_is_its_whole_box(self):
+        self.assertGreaterEqual(self.server.shape_version, (1, 1))
+        box, regions = self.regions()
+        self.assertEqual(box, (10, 10, 56, 46))
+        # The bounding region is known to be unshaped; the input reply is
+        # the ambiguous default, kept as a doubtful region.
+        self.assertIsNone(regions[0])
+        self.assertIsInstance(regions[1], h.DoubtfulRegion)
+        self.assertEqual(tuple(regions[1]), ((10, 10, 53, 43),))
+
+    def test_a_set_input_region_is_read_on_the_root_window(self):
+        self.window.shape_rectangles(
+            h.shape.SO.Set, h.shape.SK.Input, X_UNSORTED, 0, 0, [(0, 0, 5, 5)]
+        )
+        self.d.sync()
+        _box, regions = self.regions()
+        self.assertEqual(regions, (None, ((13, 13, 5, 5),)))
+
+
+X_UNSORTED = 0  # X.Unsorted ordering for ShapeRectangles
