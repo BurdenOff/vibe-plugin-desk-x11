@@ -264,12 +264,15 @@ def app_from_wm_class(wm_class: Any) -> App:
     if not wm_class:
         return None
     instance, klass = (list(wm_class) + ["", ""])[:2]
-    name = clip(klass or instance, MAX_NAME)
+    # Kept up to the app-scope name limit, not MAX_NAME: the allow list and
+    # the desk meta's in-front check compare this identity with names of up
+    # to 256 characters, so clipping it shorter would never match them.
+    name = clip(klass or instance, MAX_SCOPE_APP)
     if not name:
         return None
     app: Dict[str, str] = {"name": name}
     if instance and instance != klass:
-        app["instance"] = clip(instance, MAX_NAME)
+        app["instance"] = clip(instance, MAX_SCOPE_APP)
     return app
 
 
