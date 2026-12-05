@@ -264,16 +264,26 @@ def app_from_wm_class(wm_class: Any) -> App:
     if not wm_class:
         return None
     instance, klass = (list(wm_class) + ["", ""])[:2]
-    # Kept up to the app-scope name limit, not MAX_NAME: the allow list and
-    # the desk meta's in-front check compare this identity with names of up
-    # to 256 characters, so clipping it shorter would never match them.
-    name = clip(klass or instance, MAX_SCOPE_APP)
+    name = app_identity(klass or instance)
     if not name:
         return None
     app: Dict[str, str] = {"name": name}
     if instance and instance != klass:
-        app["instance"] = clip(instance, MAX_SCOPE_APP)
+        app["instance"] = app_identity(instance)
     return app
+
+
+def app_identity(value: Optional[str]) -> str:
+    """A WM_CLASS value as the allow list compares it.
+
+    Only trimmed: the allow list and the desk meta's in-front check compare
+    it, lower-cased, with approved names of up to MAX_SCOPE_APP characters,
+    so it is neither clipped to MAX_NAME nor has its inner whitespace
+    collapsed (two different classes must never compare equal). A longer
+    value is cut to MAX_SCOPE_APP characters plus an ellipsis: one character
+    over the limit, so it can never match an approved name (BOFF-18648)."""
+    text = (value or "").strip()
+    return text if len(text) <= MAX_SCOPE_APP else text[:MAX_SCOPE_APP] + "…"
 
 
 def describe_app(app: App) -> str:

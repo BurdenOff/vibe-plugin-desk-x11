@@ -606,6 +606,15 @@ class AppNamesTest(unittest.TestCase):
         self.assertTrue(h.scope_allows(h.parse_scope({"apps": [long_class]}), app))
         self.assertTrue(h.scope_allows(h.parse_scope({"apps": [long_instance]}), app))
         self.assertFalse(h.scope_allows(h.parse_scope({"apps": ["c" * 255]}), app))
+        # Inner whitespace is kept, so two classes never compare equal.
+        spaced = h.app_from_wm_class(("a  b", "A  B"))
+        self.assertEqual(spaced, {"name": "A  B", "instance": "a  b"})
+        self.assertTrue(h.scope_allows(h.parse_scope({"apps": ["a  b"]}), spaced))
+        self.assertFalse(h.scope_allows(h.parse_scope({"apps": ["a b"]}), spaced))
+        # A class over the limit can never match an approved name.
+        over = h.app_from_wm_class(("x", "D" * 300))
+        self.assertEqual(len(over["name"]), h.MAX_SCOPE_APP + 1)
+        self.assertFalse(h.scope_allows(h.parse_scope({"apps": ["d" * 256]}), over))
 
     def test_app_from_wm_class(self):
         self.assertEqual(h.app_from_wm_class(("mousepad", "Mousepad")), MOUSEPAD)
