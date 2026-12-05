@@ -14,6 +14,13 @@ import desk_x11_helper as h
 from Xlib import XK
 
 
+def x_error(cls):
+    """An X error of class `cls` as the server sends it. Resource errors
+    (BadWindow) parse their resource id through a live display, so the
+    instance is made without the parse; only its class matters here."""
+    return cls.__new__(cls)
+
+
 def png_chunks(png: bytes):
     offset = 8
     while offset < len(png):
@@ -385,7 +392,8 @@ class FakeWindow:
 
     def get_wm_class(self):
         if self.gone:
-            raise h.xerror.XError(None, b"\x00" * 32)
+            # What X answers for a window destroyed while it was read.
+            raise x_error(h.xerror.BadWindow)
         return self.wm_class
 
     def query_tree(self):
@@ -793,8 +801,14 @@ class LayerWindow(FakeWindow):
         # XShape rectangles by kind, relative to the window origin inside
         # the border; a missing kind is the unshaped default (BOFF-18819).
         self.shapes = shapes or {}
+        # An X error class to raise from a read, for a live window the
+        # server cannot answer about (BadAlloc).
+        self.attrs_error = None
+        self.shape_error = None
 
     def shape_get_rectangles(self, kind):
+        if self.shape_error is not None:
+            raise x_error(self.shape_error)
         class Reply:
             pass
 
@@ -816,7 +830,9 @@ class LayerWindow(FakeWindow):
 
     def get_attributes(self):
         if self.gone:
-            raise h.xerror.XError(None, b"\x00" * 32)
+            raise x_error(h.xerror.BadWindow)
+        if self.attrs_error is not None:
+            raise x_error(self.attrs_error)
         return FakeAttrs(self.viewable, self.input_only)
 
     def get_geometry(self):
@@ -980,6 +996,31 @@ class ServerScopeTest(unittest.TestCase):
         self.assertEqual(server._layers(), [(5, 5, 30, 30, MOUSEPAD, 7, True, None, None)])
         empty = LayerWindow(22, None, (0, 0, 9, 9))
         self.assertEqual(scoped_server([empty])._layers(), [(0, 0, 9, 9, None, None, True, None, None)])
+
+    def test_a_window_that_cannot_be_read_fails_the_check_closed(self):
+        # Codex review of BOFF-18819: only BadWindow means the window went
+        # away. Any other error on a live window (BadAlloc from
+        # ShapeGetRectangles) refuses the check instead of leaving the
+        # window out, which would show or click the window below it.
+        unreadable = LayerWindow(40, ("xterm", "XTerm"), (0, 0, 50, 50), pid=200)
+        unreadable.shape_error = h.xerror.BadAlloc
+        server = scoped_server([self.editor, unreadable])
+        server.shape_version = (1, 1)
+        with self.assertRaises(h.OpError) as caught:
+            server._layers()
+        self.assertEqual(caught.exception.code, "LOCAL_CONSENT_OFF")
+        self.assertIn("BadAlloc", caught.exception.message)
+        with self.assertRaises(h.OpError):
+            server._require_at(10, 10)
+        # The same for the window's attributes.
+        unreadable.shape_error = None
+        unreadable.attrs_error = h.xerror.BadAlloc
+        with self.assertRaises(h.OpError):
+            server._layers()
+        # A window destroyed during the read is left out.
+        unreadable.attrs_error = None
+        unreadable.shape_error = h.xerror.BadWindow
+        self.assertEqual([layer[4] for layer in server._layers()], [MOUSEPAD])
 
     def test_too_many_windows_on_screen_is_refused(self):
         many = [LayerWindow(100 + i, ("a", "A"), (0, 0, 1, 1)) for i in range(h.MAX_TOPLEVELS + 1)]
@@ -1276,6 +1317,55 @@ class ControlsPureTest(unittest.TestCase):
         self.assertIsNone(h.raw_input_kind(h.XI_RAW_MOTION, None, xtest))
         self.assertEqual(h.raw_input_kind(h.XI_RAW_MOTION, bytearray(self.raw(6)), xtest), "pointer")
 
+    def test_a_queued_kill_press_is_not_held_up_by_a_keymap_change(self):
+        # Codex review of BOFF-18819: reading the new keyboard map waits for
+        # replies, which cannot come while the main connection holds the
+        # server; a kill press queued behind the MappingNotify is reported
+        # first, and the map is read once, after the queue is empty.
+        order = []
+
+        class Ev:
+            def __init__(self, type_, detail=0):
+                self.type, self.detail = type_, detail
+
+        class Display:
+            def __init__(self, events):
+                self.events = list(events)
+
+            def pending_events(self):
+                return len(self.events)
+
+            def next_event(self):
+                return self.events.pop(0)
+
+            def refresh_keyboard_mapping(self, ev):
+                order.append(("refresh", ev.type))
+
+        controls = h.Controls.__new__(h.Controls)
+        controls.d = Display([Ev(h.X.MappingNotify), Ev(h.X.KeyPress, 45), Ev(h.X.MappingNotify)])
+        controls.kill_code = 45
+        controls.label = None
+        controls.xi_opcode = None
+        controls.watching = False
+        controls.last_kill = -1e9
+        controls.chord = h.KillChord(45, [[50], [], [37], [64], [], [], [], []])
+
+        def kill_chord(previous=None):
+            order.append(("chord", previous is controls.chord))
+            return previous
+
+        controls._kill_chord = kill_chord
+        real_emit = h.emit
+        h.emit = lambda kind, **fields: order.append(("emit", kind))
+        try:
+            controls._events()
+        finally:
+            h.emit = real_emit
+        self.assertEqual(
+            order,
+            [("emit", "kill"), ("refresh", h.X.MappingNotify), ("refresh", h.X.MappingNotify), ("chord", True)],
+        )
+
     def test_kill_chord_from_raw_key_events(self):
         # BOFF-18819. Keycodes: Shift 50, Control 37, Alt 64, K 45.
         rows = [[50, 62], [66], [37, 105], [64, 0], [], [], [], []]
@@ -1409,7 +1499,8 @@ class RealShapeTest(unittest.TestCase):
     def setUp(self):
         from Xlib import display as xdisplay
 
-        self.d = xdisplay.Display()
+        # The dedicated test server only, never the developer's DISPLAY.
+        self.d = xdisplay.Display(os.environ["DESK_X11_TEST_DISPLAY"])
         root = self.d.screen().root
         self.window = root.create_window(10, 10, 50, 40, 3, self.d.screen().root_depth)
         self.window.map()

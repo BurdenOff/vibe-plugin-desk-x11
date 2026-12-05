@@ -86,8 +86,14 @@ try:
     from Xlib.ext import shape, xinput, xtest
     from Xlib.protocol import event as xevent
 
+    # The errors that mean a window went away between listing it and reading
+    # it (BadDrawable for GetGeometry). Any other error on a live window fails
+    # the scoped operation closed instead of leaving the window out
+    # (BOFF-18819).
+    WINDOW_GONE: Tuple[type, ...] = (xerror.BadWindow, xerror.BadDrawable)
     XLIB_ERROR: Optional[str] = None
 except ImportError as exc:  # pragma: no cover - reported to the caller
+    WINDOW_GONE = ()
     XLIB_ERROR = f"python3-xlib is not installed ({exc})"
 
 
@@ -234,6 +240,12 @@ def offline(message: str) -> OpError:
 
 def refused(message: str) -> OpError:
     return OpError("LOCAL_CONSENT_OFF", message)
+
+
+def unreadable_window(exc: BaseException) -> OpError:
+    return refused(
+        f"a window on screen could not be read ({type(exc).__name__}); the app allow list cannot be checked"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1177,6 +1189,12 @@ class Controls(threading.Thread):
                 done.put((False, exc if isinstance(exc, OpError) else offline(str(exc)[:200])))
 
     def _events(self) -> None:
+        # Keyboard and modifier map changes are applied only after every
+        # event already read: reading the new map waits for replies, which
+        # cannot come while the main connection holds the server for a
+        # scoped check, and a kill press queued behind the MappingNotify
+        # must not wait for that (BOFF-18819).
+        remaps: List[Any] = []
         while self.d.pending_events():
             ev = self.d.next_event()
             if ev.type == X.KeyPress and ev.detail == self.kill_code and self.kill_code:
@@ -1184,9 +1202,7 @@ class Controls(threading.Thread):
             elif ev.type == X.Expose and self.label is not None and ev.window.id == self.label.id:
                 self._draw_label()
             elif ev.type == X.MappingNotify:
-                self.d.refresh_keyboard_mapping(ev)
-                if self.chord is not None:
-                    self.chord = self._kill_chord(self.chord)
+                remaps.append(ev)
             elif ev.type == GENERIC_EVENT and self.xi_opcode is not None and getattr(ev, "extension", None) == self.xi_opcode:
                 evtype, data = getattr(ev, "evtype", -1), getattr(ev, "data", None)
                 # The passive grab sees the hotkey unless another client
@@ -1198,6 +1214,11 @@ class Controls(threading.Thread):
                     kind = raw_input_kind(evtype, data, self.xtest_devices)
                     if kind is not None and self.throttle.due(kind):
                         emit("input", kind=kind)
+        if remaps:
+            for ev in remaps:
+                self.d.refresh_keyboard_mapping(ev)
+            if self.chord is not None:
+                self.chord = self._kill_chord(self.chord)
 
     def _kill(self) -> None:
         now = time.monotonic()
@@ -1722,13 +1743,20 @@ class DeskServer:
                 client = self._client_of(window)
                 app = app_from_wm_class(client.get_wm_class()) if client is not None else None
                 pid = self._pid_of(client) if client is not None else None
-            except xerror.XError:
+            except WINDOW_GONE:
                 continue  # it went away while we looked
+            except xerror.XError as exc:
+                raise unreadable_window(exc) from None
             box = (geometry.x, geometry.y, geometry.width + 2 * border, geometry.height + 2 * border)
             try:
                 bounding, pointer = self._shape_regions(window, geometry, box)
-            except xerror.XError:
+            except WINDOW_GONE:
                 continue  # it went away while we looked
+            except xerror.XError as exc:
+                # A live window whose region cannot be read (BadAlloc, ...)
+                # must not be left out: its pixels would be copied as the
+                # window below it, or a click it takes would be allowed.
+                raise unreadable_window(exc) from None
             layers.append((*box, app, pid, attrs.win_class != X.InputOnly, bounding, pointer))
         return layers
 
