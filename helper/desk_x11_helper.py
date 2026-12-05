@@ -1374,7 +1374,7 @@ class DeskServer:
         for window in self._client_windows():
             try:
                 wm_class = window.get_wm_class() or ()
-                if wanted not in (c.lower() for c in wm_class):
+                if not wm_class_matches(wanted, wm_class):
                     continue
                 if title is not None and title.lower() not in self._title(window).lower():
                     continue
@@ -2007,7 +2007,7 @@ class DeskServer:
         for window in self._client_windows():
             try:
                 wm_class = window.get_wm_class() or ()
-                if wanted not in (c.lower() for c in wm_class):
+                if not wm_class_matches(wanted, wm_class):
                     continue
                 if title is not None and title.lower() not in self._title(window).lower():
                     continue
