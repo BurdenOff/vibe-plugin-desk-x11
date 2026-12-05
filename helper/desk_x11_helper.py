@@ -1519,6 +1519,7 @@ class DeskServer:
         cannot raise anything."""
         if self.scope is None:
             return
+        self._require_no_pointer_grab()
         deadline = time.monotonic() + (WINDOW_SETTLE_S if settle else 0.0)
         while True:
             layer = layer_at(self._layers(), x, y)
@@ -1528,6 +1529,24 @@ class DeskServer:
             if time.monotonic() >= deadline:
                 raise not_on_allow_list(app)
             time.sleep(WINDOW_SETTLE_STEP_S)
+
+    def _require_no_pointer_grab(self) -> None:
+        """Refuse while another client holds an active pointer grab (a drag,
+        an open menu): X routes synthetic button and wheel events to the
+        grabbing client, whatever window is at the point (BOFF-18393). The
+        test is a grab of our own, released at once; with the server held by
+        the caller no other client can take the pointer in between."""
+        status = self.root.grab_pointer(
+            False, 0, X.GrabModeAsync, X.GrabModeAsync, X.NONE, X.NONE, X.CurrentTime
+        )
+        if status == X.GrabSuccess:
+            self.d.ungrab_pointer(X.CurrentTime)
+            self.d.sync()
+            return
+        raise refused(
+            "another app holds the pointer (a drag or an open menu), so a click or wheel "
+            "could reach it; try again when it lets go"
+        )
 
     def _check_front(self, first: App) -> App:
         """With a scope, the app in front must be approved and, after the
@@ -2136,9 +2155,11 @@ class DeskServer:
         self.root.send_event(message, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
 
     def _closable(self, window: Any, via_wm: bool) -> bool:
-        """Can `window` be closed politely?"""
-        if via_wm:
-            return True
+        """Can `window` be closed politely? Only a client that takes
+        WM_DELETE_WINDOW can, whoever sends the close: a window manager
+        that supports _NET_CLOSE_WINDOW may still disconnect a client that
+        lacks the protocol, losing its unsaved work (BOFF-18393)."""
+        del via_wm  # the client's protocol decides, not the route
         protocols = window.get_full_property(self.atom("WM_PROTOCOLS"), Xatom.ATOM)
         return protocols is not None and self.atom("WM_DELETE_WINDOW") in protocols.value
 
