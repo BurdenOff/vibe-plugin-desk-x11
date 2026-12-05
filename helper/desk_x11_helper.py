@@ -1076,6 +1076,57 @@ def secret_rects() -> Tuple[List[Tuple[int, int, int, int]], bool]:
 # ---------------------------------------------------------------------------
 
 
+def kill_keycode(first: int, keysyms: Sequence[Sequence[int]]) -> int:
+    """The keycode of K in a keyboard map read from `first`: the lowest
+    keycode with K at the lowest index, as XKeysymToKeycode picks it; 0 when
+    no key has it."""
+    k = XK.string_to_keysym("k")
+    best: Optional[Tuple[int, int]] = None
+    for offset, row in enumerate(keysyms):
+        for index, sym in enumerate(row):
+            if sym == k and (best is None or index < best[0]):
+                best = (index, first + offset)
+                break
+    return best[1] if best is not None else 0
+
+
+class KeymapReader(threading.Thread):
+    """Reads the keyboard and modifier maps after a MappingNotify on a
+    connection and thread of its own (BOFF-18819). The replies wait while
+    another connection holds the server, and the controls thread must keep
+    reading the person's keys meanwhile, so it only asks for a read here and
+    takes the result through `deliver` when it comes."""
+
+    def __init__(self, deliver: Callable[[Tuple[int, Sequence[Sequence[int]]]], None]) -> None:
+        super().__init__(name="desk-keymap", daemon=True)
+        self.deliver = deliver
+        self.wanted = threading.Event()
+        self.d: Any = None
+
+    def request(self) -> None:
+        self.wanted.set()
+
+    def read(self) -> Tuple[int, Sequence[Sequence[int]]]:
+        if self.d is None:
+            self.d = xdisplay.Display()
+        info = self.d.display.info
+        first = int(info.min_keycode)
+        keysyms = self.d.get_keyboard_mapping(first, int(info.max_keycode) - first + 1)
+        return kill_keycode(first, keysyms), self.d.get_modifier_mapping()
+
+    def run(self) -> None:
+        while True:
+            self.wanted.wait()
+            # Changes that come while a read runs are covered by one more read.
+            self.wanted.clear()
+            try:
+                self.deliver(self.read())
+            except (xerror.ConnectionClosedError, BrokenPipeError, ConnectionError):
+                return  # the X server went away; the main connection reports it
+            except Exception as exc:  # noqa: BLE001 - the chord keeps the old maps
+                emit("notice", message=f"the kill hotkey could not follow a keyboard change: {str(exc)[:160]}")
+
+
 class Controls(threading.Thread):
     """The indicator, the kill hotkey and the input watch (BOFF-16567,
     S-16567) on their own X connection and thread, so the hotkey and the
@@ -1109,6 +1160,9 @@ class Controls(threading.Thread):
         # The kill hotkey from raw key events, seen also while another
         # client grabs the keyboard (BOFF-18819); None without XInput 2.1.
         self.chord: Optional[KillChord] = None
+        # Reads changed keyboard and modifier maps off this thread.
+        self.keymap: Optional["KeymapReader"] = None
+        self.keymaps: "queue.SimpleQueue[Tuple[int, Sequence[Sequence[int]]]]" = queue.SimpleQueue()
         self.throttle = Throttle(INPUT_REPORT_S)
         self.last_kill = 0.0
         self.kill_code = 0
@@ -1171,6 +1225,7 @@ class Controls(threading.Thread):
                 for key, _ in sel.select(timeout):
                     if key.data == "wake":
                         os.read(self.wake_r, 4096)
+                self._apply_keymaps()
                 self._commands()
             except (xerror.ConnectionClosedError, BrokenPipeError, ConnectionError):
                 return  # the X server went away; the main connection reports it
@@ -1189,12 +1244,6 @@ class Controls(threading.Thread):
                 done.put((False, exc if isinstance(exc, OpError) else offline(str(exc)[:200])))
 
     def _events(self) -> None:
-        # Keyboard and modifier map changes are applied only after every
-        # event already read: reading the new map waits for replies, which
-        # cannot come while the main connection holds the server for a
-        # scoped check, and a kill press queued behind the MappingNotify
-        # must not wait for that (BOFF-18819).
-        remaps: List[Any] = []
         while self.d.pending_events():
             ev = self.d.next_event()
             if ev.type == X.KeyPress and ev.detail == self.kill_code and self.kill_code:
@@ -1202,7 +1251,13 @@ class Controls(threading.Thread):
             elif ev.type == X.Expose and self.label is not None and ev.window.id == self.label.id:
                 self._draw_label()
             elif ev.type == X.MappingNotify:
-                remaps.append(ev)
+                # Reading the new maps waits for replies, which cannot come
+                # while the main connection holds the server for a scoped
+                # check; the kill chord must be seen meanwhile. So the maps
+                # are read on their own connection and thread, and this
+                # loop never waits for them (BOFF-18819).
+                if self.keymap is not None:
+                    self.keymap.request()
             elif ev.type == GENERIC_EVENT and self.xi_opcode is not None and getattr(ev, "extension", None) == self.xi_opcode:
                 evtype, data = getattr(ev, "evtype", -1), getattr(ev, "data", None)
                 # The passive grab sees the hotkey unless another client
@@ -1214,11 +1269,22 @@ class Controls(threading.Thread):
                     kind = raw_input_kind(evtype, data, self.xtest_devices)
                     if kind is not None and self.throttle.due(kind):
                         emit("input", kind=kind)
-        if remaps:
-            for ev in remaps:
-                self.d.refresh_keyboard_mapping(ev)
-            if self.chord is not None:
-                self.chord = self._kill_chord(self.chord)
+
+    def _apply_keymaps(self) -> None:
+        """Take the newest maps the keymap reader has read, if any."""
+        latest: Optional[Tuple[int, Sequence[Sequence[int]]]] = None
+        while True:
+            try:
+                latest = self.keymaps.get_nowait()
+            except queue.Empty:
+                break
+        if latest is not None and self.chord is not None:
+            self.chord = self.chord.remap(*latest)
+
+    def _keymap_read(self, maps: Tuple[int, Sequence[Sequence[int]]]) -> None:
+        """From the keymap reader's thread: hand new maps to this one."""
+        self.keymaps.put(maps)
+        os.write(self.wake_w, b"k")
 
     def _kill(self) -> None:
         now = time.monotonic()
@@ -1247,12 +1313,9 @@ class Controls(threading.Thread):
             return
         self.kill_code = code
 
-    def _kill_chord(self, previous: Optional[KillChord] = None) -> KillChord:
+    def _kill_chord(self) -> KillChord:
         code = self.d.keysym_to_keycode(XK.string_to_keysym("k"))
-        rows = self.d.get_modifier_mapping()
-        if previous is not None:
-            return previous.remap(code, rows)
-        return KillChord(code, rows)
+        return KillChord(code, self.d.get_modifier_mapping())
 
     def _watch_kill_chord(self) -> None:
         """Select raw key events for the kill hotkey (BOFF-18819), so it is
@@ -1264,6 +1327,8 @@ class Controls(threading.Thread):
         self.xtest_devices = self._xtest_devices()
         self.chord = self._kill_chord()
         self._select_raw()
+        self.keymap = KeymapReader(self._keymap_read)
+        self.keymap.start()
 
     def _query_xi(self) -> None:
         """Find XInput and announce XI 2.2 once on this connection

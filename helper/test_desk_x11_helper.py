@@ -1317,11 +1317,14 @@ class ControlsPureTest(unittest.TestCase):
         self.assertIsNone(h.raw_input_kind(h.XI_RAW_MOTION, None, xtest))
         self.assertEqual(h.raw_input_kind(h.XI_RAW_MOTION, bytearray(self.raw(6)), xtest), "pointer")
 
-    def test_a_queued_kill_press_is_not_held_up_by_a_keymap_change(self):
-        # Codex review of BOFF-18819: reading the new keyboard map waits for
-        # replies, which cannot come while the main connection holds the
-        # server; a kill press queued behind the MappingNotify is reported
-        # first, and the map is read once, after the queue is empty.
+    def test_a_keymap_change_never_holds_up_the_kill_chord(self):
+        # Codex review of BOFF-18819: reading new maps waits for replies,
+        # which cannot come while the main connection holds the server. The
+        # controls thread only asks the keymap reader for a read, so a kill
+        # press queued after the MappingNotify, or pressed while the read is
+        # still waiting, is reported at once; the new maps apply when read.
+        import threading
+
         order = []
 
         class Ev:
@@ -1329,8 +1332,8 @@ class ControlsPureTest(unittest.TestCase):
                 self.type, self.detail = type_, detail
 
         class Display:
-            def __init__(self, events):
-                self.events = list(events)
+            def __init__(self):
+                self.events = []
 
             def pending_events(self):
                 return len(self.events)
@@ -1338,33 +1341,76 @@ class ControlsPureTest(unittest.TestCase):
             def next_event(self):
                 return self.events.pop(0)
 
-            def refresh_keyboard_mapping(self, ev):
-                order.append(("refresh", ev.type))
+            def refresh_keyboard_mapping(self, _ev):
+                raise AssertionError("the controls thread must not read maps")
+
+            def get_modifier_mapping(self):
+                raise AssertionError("the controls thread must not read maps")
+
+        release = threading.Event()
+        reading = threading.Event()
+
+        class BlockedDisplay:
+            """The keymap reader's connection, held up like a grabbed server."""
+
+            class display:
+                class info:
+                    min_keycode = 8
+                    max_keycode = 10
+
+            def get_keyboard_mapping(self, first, count):
+                reading.set()
+                release.wait(5)
+                # K moves to keycode 9.
+                return [[0], [XK.string_to_keysym("k")], [0]][:count]
+
+            def get_modifier_mapping(self):
+                return [[50], [], [37], [64], [], [], [], []]
 
         controls = h.Controls.__new__(h.Controls)
-        controls.d = Display([Ev(h.X.MappingNotify), Ev(h.X.KeyPress, 45), Ev(h.X.MappingNotify)])
+        controls.d = Display()
         controls.kill_code = 45
         controls.label = None
         controls.xi_opcode = None
         controls.watching = False
         controls.last_kill = -1e9
+        controls.keymaps = h.queue.SimpleQueue()
+        controls.wake_r, controls.wake_w = os.pipe()
         controls.chord = h.KillChord(45, [[50], [], [37], [64], [], [], [], []])
-
-        def kill_chord(previous=None):
-            order.append(("chord", previous is controls.chord))
-            return previous
-
-        controls._kill_chord = kill_chord
+        controls.keymap = h.KeymapReader(controls._keymap_read)
+        controls.keymap.d = BlockedDisplay()
+        controls.keymap.start()
         real_emit = h.emit
-        h.emit = lambda kind, **fields: order.append(("emit", kind))
+        h.emit = lambda kind, **fields: order.append(kind)
         try:
+            controls.d.events = [Ev(h.X.MappingNotify), Ev(h.X.KeyPress, 45)]
             controls._events()
+            self.assertEqual(order, ["kill"])
+            # The read is still held up; a second press is seen meanwhile.
+            self.assertTrue(reading.wait(5))
+            controls.last_kill = -1e9
+            controls.d.events = [Ev(h.X.KeyPress, 45)]
+            controls._events()
+            self.assertEqual(order, ["kill", "kill"])
+            controls._apply_keymaps()
+            self.assertEqual(controls.chord.k_code, 45)
+            # Once the read completes, the new maps apply on the controls thread.
+            release.set()
+            os.read(controls.wake_r, 1)
+            controls._apply_keymaps()
+            self.assertEqual(controls.chord.k_code, 9)
         finally:
+            release.set()
             h.emit = real_emit
-        self.assertEqual(
-            order,
-            [("emit", "kill"), ("refresh", h.X.MappingNotify), ("refresh", h.X.MappingNotify), ("chord", True)],
-        )
+            os.close(controls.wake_r)
+            os.close(controls.wake_w)
+
+    def test_kill_keycode_picks_the_lowest_index_then_keycode(self):
+        k = XK.string_to_keysym("k")
+        upper = XK.string_to_keysym("K")
+        self.assertEqual(h.kill_keycode(8, [[0], [upper, k], [k, upper], [k]]), 10)
+        self.assertEqual(h.kill_keycode(8, [[0], [upper, k]]), 9)
+        self.assertEqual(h.kill_keycode(8, [[0], [upper]]), 0)
 
     def test_kill_chord_from_raw_key_events(self):
         # BOFF-18819. Keycodes: Shift 50, Control 37, Alt 64, K 45.
