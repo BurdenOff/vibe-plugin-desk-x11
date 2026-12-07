@@ -1319,6 +1319,57 @@ class ControlsPureTest(unittest.TestCase):
             [(0, 0, 800, 4), (0, 596, 800, 4), (0, 0, 4, 600), (796, 0, 4, 600)],
         )
 
+    def test_viewing_viewers_allows_only_known_holder_kinds(self):
+        self.assertEqual(h.viewing_viewers(["workflow", "person", "steward"]), ["person", "Steward", "workflow"])
+        self.assertEqual(h.viewing_viewers(["person", "person", "alice@example.com", 42]), ["person"])
+        self.assertEqual(h.viewing_viewers([]), [])
+        self.assertEqual(h.viewing_viewers(None), [])
+        self.assertEqual(h.viewing_viewers("person"), [])
+
+    def test_overlay_text_covers_idle_control_viewing_and_concurrent_states(self):
+        self.assertIsNone(h.overlay_text(None, None))
+        # Control only: identical to indicator_text for Steward and workflow.
+        steward = {"stewardName": "Ops Steward", "since": "2026-12-07T19:00:00.000Z"}
+        workflow = {
+            "stewardName": "FluidGrids workflow Invoices",
+            "since": "2026-12-07T19:00:00.000Z",
+            "holderKind": "workflow",
+        }
+        self.assertEqual(
+            h.overlay_text(steward, None),
+            "Steward Ops Steward is in control. Stop: Ctrl+Alt+Shift+K",
+        )
+        self.assertEqual(
+            h.overlay_text(workflow, None),
+            "FluidGrids workflow Invoices is in control. Stop: Ctrl+Alt+Shift+K",
+        )
+        # Viewing only (idle -> viewing -> idle).
+        self.assertEqual(
+            h.overlay_text(None, {"since": "t", "viewers": ["person"]}),
+            "Screen is being viewed (person). Stop: Ctrl+Alt+Shift+K",
+        )
+        self.assertEqual(
+            h.overlay_text(None, {"since": "t", "viewers": ["steward", "person"]}),
+            "Screen is being viewed (person, Steward). Stop: Ctrl+Alt+Shift+K",
+        )
+        self.assertEqual(
+            h.overlay_text(None, {"since": "t", "viewers": ["secret-user"]}),
+            "Screen is being viewed. Stop: Ctrl+Alt+Shift+K",
+        )
+        # Concurrent control + viewing.
+        self.assertEqual(
+            h.overlay_text(steward, {"since": "t", "viewers": ["person"]}),
+            "Steward Ops Steward is in control - being viewed (person). Stop: Ctrl+Alt+Shift+K",
+        )
+        self.assertEqual(
+            h.overlay_text(workflow, {"since": "t", "viewers": ["person", "workflow"]}),
+            "FluidGrids workflow Invoices is in control - being viewed (person, workflow). Stop: Ctrl+Alt+Shift+K",
+        )
+        self.assertEqual(
+            h.overlay_text(workflow, {"since": "t", "viewers": []}),
+            "FluidGrids workflow Invoices is in control - being viewed. Stop: Ctrl+Alt+Shift+K",
+        )
+
     def raw(self, source, device=2):
         return h.RAW_EVENT_HEAD.pack(device, 1234, 38, source) + bytes(8)
 

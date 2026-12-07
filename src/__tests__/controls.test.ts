@@ -26,6 +26,7 @@ function recordingStarter(sent: Array<[string, unknown]>, starts: number[]) {
     const original = helper.request.bind(helper);
     helper.request = (op, args, signal) => {
       if (op === "indicator") sent.push([op, args?.["state"]]);
+      if (op === "viewing") sent.push([op, args?.["state"]]);
       if (op === "watch_input") sent.push([op, args?.["on"]]);
       return original(op, args, signal);
     };
@@ -110,6 +111,145 @@ describe("X11DeskBackend own-machine safety", () => {
     backend.showIndicator(state);
     await Bun.sleep(20);
     expect(sent).toHaveLength(3);
+  });
+
+  test("showViewing transitions idle -> viewing -> idle, sanitizes viewers, and replays across restarts", async () => {
+    const sent: Array<[string, unknown]> = [];
+    const starts: number[] = [];
+    const backend = new X11DeskBackend({
+      display: ":99",
+      env: { PATH: process.env.PATH },
+      start: recordingStarter(sent, starts),
+      restartEveryMs: 10,
+    });
+    const viewing = {
+      since: "2026-12-07T19:00:00.000Z",
+      viewers: ["person", "steward", "person"] as Array<
+        "workflow" | "steward" | "person"
+      >,
+    };
+    // Idle -> viewing.
+    backend.showViewing(viewing);
+    await Bun.sleep(100);
+    expect(sent.splice(0)).toEqual([
+      [
+        "viewing",
+        {
+          since: "2026-12-07T19:00:00.000Z",
+          viewers: ["person", "steward"],
+        },
+      ],
+    ]);
+    // Unknown viewer strings (e.g. a leaked name) are dropped before reaching the helper.
+    backend.showViewing({
+      since: "2026-12-07T19:00:00.000Z",
+      viewers: ["alice@example.com", "workflow"] as unknown as Array<
+        "workflow" | "steward" | "person"
+      >,
+    });
+    await Bun.sleep(100);
+    expect(sent.splice(0)).toEqual([
+      [
+        "viewing",
+        {
+          since: "2026-12-07T19:00:00.000Z",
+          viewers: ["workflow"],
+        },
+      ],
+    ]);
+    // Helper dies while viewing is active: automatically restarts and replays viewing.
+    await (await helperOf(backend)).request("die").catch(() => undefined);
+    await Bun.sleep(150);
+    expect(starts).toHaveLength(2);
+    expect(sent.splice(0)).toEqual([
+      [
+        "viewing",
+        {
+          since: "2026-12-07T19:00:00.000Z",
+          viewers: ["workflow"],
+        },
+      ],
+    ]);
+    // Viewing -> idle.
+    backend.showViewing(null);
+    await Bun.sleep(100);
+    expect(sent.splice(0)).toEqual([["viewing", null]]);
+    // After close, showViewing does nothing and never throws.
+    await backend.close();
+    backend.showViewing(viewing);
+    await Bun.sleep(30);
+    expect(sent).toHaveLength(0);
+  });
+
+  test("showViewing and showIndicator compose concurrently and both replay after restart", async () => {
+    const sent: Array<[string, unknown]> = [];
+    const starts: number[] = [];
+    const backend = new X11DeskBackend({
+      display: ":99",
+      env: { PATH: process.env.PATH },
+      start: recordingStarter(sent, starts),
+      restartEveryMs: 10,
+    });
+    const control = {
+      stewardId: "workflow:inv",
+      stewardName: "FluidGrids workflow Invoices",
+      since: "2026-12-07T19:00:00.000Z",
+      holderKind: "workflow" as const,
+    };
+    const viewing = {
+      since: "2026-12-07T19:01:00.000Z",
+      viewers: ["person"] as const,
+    };
+    backend.showIndicator(control);
+    await Bun.sleep(80);
+    backend.showViewing(viewing);
+    await Bun.sleep(80);
+    expect(sent.splice(0)).toEqual([
+      [
+        "indicator",
+        {
+          stewardName: "FluidGrids workflow Invoices",
+          since: "2026-12-07T19:00:00.000Z",
+          holderKind: "workflow",
+        },
+      ],
+      [
+        "viewing",
+        {
+          since: "2026-12-07T19:01:00.000Z",
+          viewers: ["person"],
+        },
+      ],
+    ]);
+    // Helper dies while both control and viewing are active: both replay.
+    await (await helperOf(backend)).request("die").catch(() => undefined);
+    await Bun.sleep(150);
+    expect(starts).toHaveLength(2);
+    expect(sent).toContainEqual([
+      "indicator",
+      {
+        stewardName: "FluidGrids workflow Invoices",
+        since: "2026-12-07T19:00:00.000Z",
+        holderKind: "workflow",
+      },
+    ]);
+    expect(sent).toContainEqual([
+      "viewing",
+      {
+        since: "2026-12-07T19:01:00.000Z",
+        viewers: ["person"],
+      },
+    ]);
+    sent.length = 0;
+    // Clearing viewing sends only viewing: null; control remains active.
+    backend.showViewing(null);
+    await Bun.sleep(80);
+    expect(sent.splice(0)).toEqual([["viewing", null]]);
+    // Clearing control sends indicator: null.
+    backend.showIndicator(null);
+    await Bun.sleep(80);
+    expect(sent.splice(0)).toEqual([["indicator", null]]);
+    await backend.close();
   });
 
   test("onUserInput watches while someone listens and gets only input events", async () => {
@@ -232,6 +372,7 @@ describe("X11DeskBackend own-machine safety", () => {
       start: fakeStarter("fatal"),
     });
     backend.showIndicator({ stewardId: "s", stewardName: "S", since: "now" });
+    backend.showViewing({ since: "now", viewers: ["person"] });
     const stop = backend.onUserInput(() => undefined);
     await Bun.sleep(100);
     stop();

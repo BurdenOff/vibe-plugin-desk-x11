@@ -205,6 +205,45 @@ export interface X11IndicatorState {
   holderKind?: "workflow";
 }
 
+/** Holder kind of a live-view viewer (S-16552a, BOFF-19327). */
+export type X11ViewerKind = "workflow" | "steward" | "person";
+
+/**
+ * Who is watching this screen over the live-view bridge stream (BOFF-19327,
+ * DR12); null hides the "being viewed" state. Holder kinds only: never who
+ * the viewer is by name.
+ */
+export interface X11ViewingState {
+  since: string;
+  viewers: readonly X11ViewerKind[];
+}
+
+const VIEWER_KINDS: ReadonlySet<X11ViewerKind> = new Set([
+  "workflow",
+  "steward",
+  "person",
+]);
+
+function sanitizeViewing(state: X11ViewingState): {
+  since: string;
+  viewers: X11ViewerKind[];
+} {
+  const viewers: X11ViewerKind[] = [];
+  const seen = new Set<X11ViewerKind>();
+  if (Array.isArray(state.viewers)) {
+    for (const kind of state.viewers) {
+      if (VIEWER_KINDS.has(kind) && !seen.has(kind)) {
+        seen.add(kind);
+        viewers.push(kind);
+      }
+    }
+  }
+  return {
+    since: typeof state.since === "string" ? state.since : "",
+    viewers,
+  };
+}
+
 /** The person's own input, as the desk meta's `onUserInput` hook reports it. */
 export interface X11UserInput {
   kind: "pointer" | "keyboard";
@@ -430,6 +469,8 @@ export class X11DeskBackend implements DeskBackend {
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
   /** The indicator the meta last asked for; a restarted helper shows it again. */
   private indicator: X11IndicatorState | null = null;
+  /** The live-view state the meta last asked for; a restarted helper shows it again. */
+  private viewing: X11ViewingState | null = null;
   /** The desk meta's `onUserInput` listeners (S-16567). */
   private readonly inputListeners = new Set<(input: X11UserInput) => void>();
 
@@ -611,6 +652,29 @@ export class X11DeskBackend implements DeskBackend {
   }
 
   /**
+   * Show the "being viewed" live-view state, or hide it with null
+   * (BOFF-19327, DR12): a distinct purple border and banner while a live-view
+   * stream is running. Independent of `showIndicator`: while both are active
+   * the overlay shows both states, and hiding one leaves the other visible.
+   * Does not wait for the helper, and starts it if needed.
+   */
+  showViewing(state: X11ViewingState | null): void {
+    this.viewing = state ? sanitizeViewing(state) : null;
+    if (this.closed) return;
+    void this.ensureHelper()
+      .then((helper) => helper.request("viewing", this.viewingArgs()))
+      .catch(() => {
+        /* the helper is down; a restarted one shows the viewing state again */
+      });
+  }
+
+  private viewingArgs(): Record<string, unknown> {
+    return {
+      state: this.viewing ? sanitizeViewing(this.viewing) : null,
+    };
+  }
+
+  /**
    * Hear about the person's own mouse and keyboard input (S-16567). The
    * helper watches XInput2 raw events only while someone listens, and never
    * reports input from the XTEST devices, which is how this desk (and any
@@ -659,10 +723,13 @@ export class X11DeskBackend implements DeskBackend {
     this.scheduleRestart();
   }
 
-  /** Whether the helper must run without an action: the indicator or the input watch lives there. */
+  /** Whether the helper must run without an action: the indicator, viewing state or input watch lives there. */
   private helperNeeded(): boolean {
     return (
-      !this.closed && (this.indicator !== null || this.inputListeners.size > 0)
+      !this.closed &&
+      (this.indicator !== null ||
+        this.viewing !== null ||
+        this.inputListeners.size > 0)
     );
   }
 
@@ -779,6 +846,11 @@ export class X11DeskBackend implements DeskBackend {
                 .catch(() => {
                   /* reported by the next action */
                 });
+            }
+            if (this.viewing) {
+              void helper.request("viewing", this.viewingArgs()).catch(() => {
+                /* reported by the next action */
+              });
             }
             if (this.inputListeners.size > 0) {
               void helper.request("watch_input", { on: true }).catch(() => {

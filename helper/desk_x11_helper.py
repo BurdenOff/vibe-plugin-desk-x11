@@ -41,6 +41,11 @@ own (the controls thread, `Controls`), so it works while a request runs:
                ("<name> is in control" for holderKind "workflow", whose
                name is the whole label, "FluidGrids workflow Invoices");
                null takes it down
+  viewing      {"state": {"since", "viewers": ["person"|"steward"|"workflow"]} | null}:
+               draws a purple click-through "being viewed" border and banner
+               (BOFF-19327, DR12); combines with `indicator` when both are
+               active; null clears the viewing state without hiding an active
+               control indicator
   watch_input  {"on": bool}: while on, the person's own mouse and keyboard
                input is reported as events (below)
 and the kill hotkey Ctrl+Alt+Shift+K, held for as long as the helper runs.
@@ -156,9 +161,16 @@ HIGHLIGHT_COLOUR = "orange red"
 # window_state waits this long for the window manager to apply a state.
 STATE_SETTLE_S = 1.0
 
-# Own-machine safety (BOFF-16567, S-16567).
+# Own-machine safety (BOFF-16567, S-16567, BOFF-19327).
 INDICATOR_BORDER = 4
 INDICATOR_RGB = (255, 140, 0)
+# Distinct from orange ("in control") and orange-red (`highlight`).
+VIEWING_RGB = (124, 58, 237)
+VIEWER_LABELS = (
+    ("person", "person"),
+    ("steward", "Steward"),
+    ("workflow", "workflow"),
+)
 INDICATOR_MAX_NAME = 60
 # A FluidGrids label also holds the words "FluidGrids workflow ".
 INDICATOR_MAX_LABEL = 80
@@ -512,14 +524,40 @@ def element_in_scope(
 # ---------------------------------------------------------------------------
 
 
-def indicator_text(name: Any, holder_kind: Any = None) -> str:
-    """The label: printable ASCII only (the core font has no more), clipped."""
+def _control_holder(name: Any, holder_kind: Any = None) -> str:
+    """Clean printable-ASCII holder phrase for the indicator banner."""
     raw = name.strip() if isinstance(name, str) else ""
     clean = "".join(c if 32 <= ord(c) < 127 else "?" for c in raw)
     if holder_kind == "workflow":
-        return f"{clean[:INDICATOR_MAX_LABEL] or 'FluidGrids'} is in control. Stop: {KILL_HOTKEY_LABEL}"
-    clean = clean[:INDICATOR_MAX_NAME]
-    return f"Steward {clean or 'A Steward'} is in control. Stop: {KILL_HOTKEY_LABEL}"
+        return clean[:INDICATOR_MAX_LABEL] or "FluidGrids"
+    return f"Steward {clean[:INDICATOR_MAX_NAME] or 'A Steward'}"
+
+
+def indicator_text(name: Any, holder_kind: Any = None) -> str:
+    """The label: printable ASCII only (the core font has no more), clipped."""
+    return f"{_control_holder(name, holder_kind)} is in control. Stop: {KILL_HOTKEY_LABEL}"
+
+
+def viewing_viewers(viewers: Any) -> List[str]:
+    """Allowed live-view holder kinds as printable display labels, in stable order."""
+    if not isinstance(viewers, list):
+        return []
+    present = {v for v in viewers if isinstance(v, str)}
+    return [label for kind, label in VIEWER_LABELS if kind in present]
+
+
+def overlay_text(control: Optional[Dict[str, Any]], viewing: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Combined banner text for the control and live-view states, or None when idle."""
+    if control is None and viewing is None:
+        return None
+    if viewing is None:
+        return indicator_text(control.get("stewardName"), control.get("holderKind"))
+    labels = viewing_viewers(viewing.get("viewers"))
+    viewed = f"being viewed ({', '.join(labels)})" if labels else "being viewed"
+    if control is None:
+        return f"Screen is {viewed}. Stop: {KILL_HOTKEY_LABEL}"
+    holder = _control_holder(control.get("stewardName"), control.get("holderKind"))
+    return f"{holder} is in control - {viewed}. Stop: {KILL_HOTKEY_LABEL}"
 
 
 def indicator_strips(width: int, height: int, border: int = INDICATOR_BORDER) -> List[Tuple[int, int, int, int]]:
@@ -1220,6 +1258,9 @@ class Controls(threading.Thread):
         self.windows: List[Any] = []
         self.label: Optional[Any] = None
         self.label_text = ""
+        self.label_bg: Optional[int] = None
+        self.control_state: Optional[Dict[str, Any]] = None
+        self.viewing_state: Optional[Dict[str, Any]] = None
         self.font: Optional[Any] = None
         self.gc: Optional[Any] = None
         self.next_raise = 0.0
@@ -1245,6 +1286,7 @@ class Controls(threading.Thread):
         self.last_kill = 0.0
         self.kill_code = 0
         self.orange = self._colour(INDICATOR_RGB)
+        self.purple = self._colour(VIEWING_RGB)
 
     # -- requests from the main thread -------------------------------------
 
@@ -1262,11 +1304,10 @@ class Controls(threading.Thread):
         return value
 
     def show(self, state: Optional[Dict[str, Any]]) -> None:
-        if state is None:
-            self.call(self._hide)
-        else:
-            text = indicator_text(state.get("stewardName"), state.get("holderKind"))
-            self.call(lambda: self._show(text))
+        self.call(lambda: self._set_control(state))
+
+    def show_viewing(self, state: Optional[Dict[str, Any]]) -> None:
+        self.call(lambda: self._set_viewing(state))
 
     def watch(self, on: bool) -> None:
         self.call(lambda: self._watch(on))
@@ -1480,11 +1521,11 @@ class Controls(threading.Thread):
         except Exception:  # noqa: BLE001 - a read-only colour map
             return self.screen.white_pixel
 
-    def _overlay(self, x: int, y: int, w: int, h: int, events: int = 0) -> Any:
+    def _overlay(self, x: int, y: int, w: int, h: int, bg: int, events: int = 0) -> Any:
         window = self.root.create_window(
             x, y, max(1, w), max(1, h), 0, self.screen.root_depth,
             X.InputOutput, X.CopyFromParent,
-            background_pixel=self.orange, override_redirect=1, event_mask=events,
+            background_pixel=bg, override_redirect=1, event_mask=events,
         )
         try:
             from Xlib.ext import shape
@@ -1505,13 +1546,34 @@ class Controls(threading.Thread):
                     break
         return self.font
 
-    def _show(self, text: str) -> None:
-        if self.windows and text == self.label_text:
+    def _set_control(self, state: Optional[Dict[str, Any]]) -> None:
+        self.control_state = state
+        self._render()
+
+    def _set_viewing(self, state: Optional[Dict[str, Any]]) -> None:
+        self.viewing_state = state
+        self._render()
+
+    def _render(self) -> None:
+        text = overlay_text(self.control_state, self.viewing_state)
+        if text is None:
+            self._hide()
+            return
+        if self.viewing_state is not None:
+            bg = self.purple
+            fg = self.screen.black_pixel if bg == self.screen.white_pixel else self.screen.white_pixel
+        else:
+            bg = self.orange
+            fg = self.screen.black_pixel
+        self._show(text, bg, fg)
+
+    def _show(self, text: str, bg: int, fg: int) -> None:
+        if self.windows and text == self.label_text and bg == self.label_bg:
             self._raise()
             return
         self._hide()
         for x, y, w, h in indicator_strips(self.width, self.height):
-            self._overlay(x, y, w, h)
+            self._overlay(x, y, w, h, bg)
         font = self._load_font()
         if font is not None:
             extents = font.query_text_extents(text.encode("ascii"))
@@ -1520,11 +1582,12 @@ class Controls(threading.Thread):
         else:
             text_w, text_h = 7 * len(text), 13
         w, h = min(self.width, text_w + 24), text_h + 10
-        self.label = self._overlay((self.width - w) // 2, INDICATOR_BORDER, w, h, X.ExposureMask)
+        self.label = self._overlay((self.width - w) // 2, INDICATOR_BORDER, w, h, bg, X.ExposureMask)
         self.label_text = text
+        self.label_bg = bg
         self.gc = self.label.create_gc(
-            foreground=self.screen.black_pixel,
-            background=self.orange,
+            foreground=fg,
+            background=bg,
             **({"font": font} if font is not None else {}),
         )
         for window in self.windows:
@@ -1562,6 +1625,7 @@ class Controls(threading.Thread):
         self.windows = []
         self.label = None
         self.label_text = ""
+        self.label_bg = None
         if self.gc is not None:
             try:
                 self.gc.free()
@@ -1669,6 +1733,13 @@ class DeskServer:
         if state is not None and not isinstance(state, dict):
             raise not_found("state must be an object or null")
         self._controls().show(state)
+        return {}
+
+    def op_viewing(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        state = req.get("state")
+        if state is not None and not isinstance(state, dict):
+            raise not_found("state must be an object or null")
+        self._controls().show_viewing(state)
         return {}
 
     def op_watch_input(self, req: Dict[str, Any]) -> Dict[str, Any]:
@@ -3417,6 +3488,7 @@ class DeskServer:
         "highlight": op_highlight,
         "tree": op_tree,
         "indicator": op_indicator,
+        "viewing": op_viewing,
         "watch_input": op_watch_input,
     }
 

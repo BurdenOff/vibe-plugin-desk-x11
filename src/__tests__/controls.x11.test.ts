@@ -128,6 +128,7 @@ function pixel(png: Uint8Array, x: number, y: number): number[] {
 }
 
 const ORANGE = [255, 140, 0];
+const PURPLE = [124, 58, 237];
 
 /**
  * The grab status a keyboard grabber prints once it holds the keyboard.
@@ -237,6 +238,45 @@ describe.skipIf(!RUN)("own-machine safety on a real X server (Xvnc)", () => {
     await Bun.sleep(700);
     const hidden = await backend.act({ type: "screenshot" }, context());
     expect(pixel(hidden.screenshotPng!, 1, 300)).not.toEqual(ORANGE);
+  }, 60_000);
+
+  test("showViewing draws a purple border, composes with control, and cleans up", async () => {
+    // Idle -> viewing.
+    backend.showViewing({
+      since: new Date().toISOString(),
+      viewers: ["person"],
+    });
+    await Bun.sleep(700);
+    const viewingOnly = await backend.act({ type: "screenshot" }, context());
+    expect(viewingOnly.ok).toBe(true);
+    expect(pixel(viewingOnly.screenshotPng!, 1, 300)).toEqual(PURPLE);
+    expect(pixel(viewingOnly.screenshotPng!, 400, 10)).toEqual(PURPLE);
+    // Click-through still works while viewing.
+    const clicked = await backend.act(
+      { type: "click", target: { by: "point", x: 2, y: 300 } },
+      context(),
+    );
+    expect(clicked.ok).toBe(true);
+    // Concurrent control + viewing keeps purple border.
+    backend.showIndicator({
+      stewardId: "s1",
+      stewardName: "Desk test Steward",
+      since: new Date().toISOString(),
+    });
+    await Bun.sleep(700);
+    const both = await backend.act({ type: "screenshot" }, context());
+    expect(pixel(both.screenshotPng!, 1, 300)).toEqual(PURPLE);
+    // Stopping viewing reverts to orange control indicator.
+    backend.showViewing(null);
+    await Bun.sleep(700);
+    const controlOnly = await backend.act({ type: "screenshot" }, context());
+    expect(pixel(controlOnly.screenshotPng!, 1, 300)).toEqual(ORANGE);
+    // Stopping control hides the overlay completely.
+    backend.showIndicator(null);
+    await Bun.sleep(700);
+    const idle = await backend.act({ type: "screenshot" }, context());
+    expect(pixel(idle.screenshotPng!, 1, 300)).not.toEqual(ORANGE);
+    expect(pixel(idle.screenshotPng!, 1, 300)).not.toEqual(PURPLE);
   }, 60_000);
 
   test("reports the person's input and ignores the desk's own (XTEST)", async () => {
