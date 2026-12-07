@@ -70,6 +70,24 @@ describe("X11DeskBackend own-machine safety", () => {
       stewardName: "Ops Steward",
       since: "2026-12-04T10:00:00.000Z",
     };
+    const workflow = {
+      stewardId: "workflow:inv",
+      stewardName: "FluidGrids workflow Invoices",
+      since: "now",
+      holderKind: "workflow" as const,
+    };
+    backend.showIndicator(workflow);
+    await Bun.sleep(100);
+    expect(sent.splice(0)).toEqual([
+      [
+        "indicator",
+        {
+          stewardName: "FluidGrids workflow Invoices",
+          since: "now",
+          holderKind: "workflow",
+        },
+      ],
+    ]);
     backend.showIndicator(state);
     await Bun.sleep(100);
     expect(sent).toEqual([

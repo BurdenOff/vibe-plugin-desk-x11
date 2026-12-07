@@ -35,9 +35,11 @@ locked. A failed target lookup carries "detail": {"matches": 0}.
 
 Own-machine safety (BOFF-16567, S-16567), on a second X connection of its
 own (the controls thread, `Controls`), so it works while a request runs:
-  indicator    {"state": {"stewardName", "since"} | null}: an orange,
+  indicator    {"state": {"stewardName", "since", "holderKind"?} | null}: an orange,
                click-through border around the screen and a label at the
-               top, "Steward <name> is in control. Stop: Ctrl+Alt+Shift+K";
+               top, "Steward <name> is in control. Stop: Ctrl+Alt+Shift+K"
+               ("<name> is in control" for holderKind "workflow", whose
+               name is the whole label, "FluidGrids workflow Invoices");
                null takes it down
   watch_input  {"on": bool}: while on, the person's own mouse and keyboard
                input is reported as events (below)
@@ -158,6 +160,8 @@ STATE_SETTLE_S = 1.0
 INDICATOR_BORDER = 4
 INDICATOR_RGB = (255, 140, 0)
 INDICATOR_MAX_NAME = 60
+# A FluidGrids label also holds the words "FluidGrids workflow ".
+INDICATOR_MAX_LABEL = 80
 # The indicator is raised above other windows this often.
 INDICATOR_RAISE_S = 1.0
 KILL_HOTKEY_LABEL = "Ctrl+Alt+Shift+K"
@@ -508,10 +512,13 @@ def element_in_scope(
 # ---------------------------------------------------------------------------
 
 
-def indicator_text(name: Any) -> str:
+def indicator_text(name: Any, holder_kind: Any = None) -> str:
     """The label: printable ASCII only (the core font has no more), clipped."""
     raw = name.strip() if isinstance(name, str) else ""
-    clean = "".join(c if 32 <= ord(c) < 127 else "?" for c in raw)[:INDICATOR_MAX_NAME]
+    clean = "".join(c if 32 <= ord(c) < 127 else "?" for c in raw)
+    if holder_kind == "workflow":
+        return f"{clean[:INDICATOR_MAX_LABEL] or 'FluidGrids'} is in control. Stop: {KILL_HOTKEY_LABEL}"
+    clean = clean[:INDICATOR_MAX_NAME]
     return f"Steward {clean or 'A Steward'} is in control. Stop: {KILL_HOTKEY_LABEL}"
 
 
@@ -1258,7 +1265,7 @@ class Controls(threading.Thread):
         if state is None:
             self.call(self._hide)
         else:
-            text = indicator_text(state.get("stewardName"))
+            text = indicator_text(state.get("stewardName"), state.get("holderKind"))
             self.call(lambda: self._show(text))
 
     def watch(self, on: bool) -> None:
