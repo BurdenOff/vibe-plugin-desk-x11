@@ -198,6 +198,11 @@ export interface X11IndicatorState {
   stewardId: string;
   stewardName: string;
   since: string;
+  /**
+   * Set for a FluidGrids session (BOFF-18662): `stewardName` is then the
+   * whole label, "FluidGrids workflow Invoices".
+   */
+  holderKind?: "workflow";
 }
 
 /** The person's own input, as the desk meta's `onUserInput` hook reports it. */
@@ -597,6 +602,9 @@ export class X11DeskBackend implements DeskBackend {
         ? {
             stewardName: this.indicator.stewardName,
             since: this.indicator.since,
+            ...(this.indicator.holderKind
+              ? { holderKind: this.indicator.holderKind }
+              : {}),
           }
         : null,
     };

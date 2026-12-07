@@ -1303,6 +1303,12 @@ class ControlsPureTest(unittest.TestCase):
         self.assertEqual(h.indicator_text("Ad\u00e9\n"), "Steward Ad? is in control. Stop: Ctrl+Alt+Shift+K")
         self.assertIn("A Steward", h.indicator_text(""))
         self.assertIn("A Steward", h.indicator_text(None))
+        self.assertEqual(
+            h.indicator_text("FluidGrids workflow Invoices", "workflow"),
+            "FluidGrids workflow Invoices is in control. Stop: Ctrl+Alt+Shift+K",
+        )
+        self.assertTrue(h.indicator_text("", "workflow").startswith("FluidGrids is in control"))
+        self.assertIn("x" * 80 + " is in control", h.indicator_text("x" * 99, "workflow"))
         long = h.indicator_text("x" * 500)
         self.assertIn("x" * h.INDICATOR_MAX_NAME + " is in control", long)
         self.assertNotIn("x" * (h.INDICATOR_MAX_NAME + 1), long)
