@@ -210,6 +210,8 @@ export {
   type X11AppInfo,
   type X11IndicatorState,
   type X11UserInput,
+  type X11ViewerKind,
+  type X11ViewingState,
   X11_LIMITS,
   X11_TARGET_KINDS,
   X11DeskBackend,
