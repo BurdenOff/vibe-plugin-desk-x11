@@ -218,11 +218,24 @@ class ContractV3Test(unittest.TestCase):
             self.assertIsNone(h.WINDOW_REF.fullmatch(bad), bad)
 
     def test_the_v3_operations_are_allow_listed_and_lock_gated(self):
-        for op in ("session", "list_windows", "close_app", "window_state", "get", "highlight", "tree"):
+        for op in (
+            "session",
+            "find",
+            "list_windows",
+            "close_app",
+            "window_state",
+            "get",
+            "highlight",
+            "tree",
+            "recording",
+            "record_start",
+            "record_stop",
+            "pick_cancel",
+        ):
             self.assertIn(op, h.DeskServer.OPS)
         self.assertEqual(
             h.DeskServer.V3_OPS,
-            frozenset({"list_windows", "close_app", "window_state", "get", "highlight", "tree"}),
+            frozenset({"find", "list_windows", "close_app", "window_state", "get", "highlight", "tree"}),
         )
         # No version 2 operation is lock gated: their behaviour is unchanged.
         for op in ("screenshot", "snapshot", "click", "type", "key", "scroll", "focus_window"):
@@ -1898,3 +1911,298 @@ class RealShapeTest(unittest.TestCase):
 
 
 X_UNSORTED = 0  # X.Unsorted ordering for ShapeRectangles
+
+
+class Boff19528Test(unittest.TestCase):
+    """BOFF-19528 Stage 2b pure unit tests: native recording, XTEST filter,
+    AT-SPI password classification, recording indicator, click-swallowing
+    pick_point grab/ungrab, and expectedWindow matching."""
+
+    def test_clean_display_str_strips_controls_and_bidi(self):
+        self.assertEqual(h.clean_display_str("Hello\u202eWorld\x07\nTest"), "HelloWorld Test")
+        self.assertEqual(h.clean_display_str("  a   b  "), "a b")
+        self.assertEqual(h.clean_display_str(None), "")
+
+    def test_overlay_text_supports_recording_state_and_mode(self):
+        rec = {"recordingId": "r1", "label": "FluidGrids recording — Stop", "since": "t", "holderKind": "workflow"}
+        self.assertEqual(
+            h.overlay_text(None, None, rec),
+            "FluidGrids recording - Stop (Ctrl+Alt+Shift+K)",
+        )
+        ctrl = {"stewardName": "FluidGrids recording — Stop", "holderKind": "workflow", "mode": "recording"}
+        self.assertEqual(
+            h.overlay_text(ctrl, None),
+            "FluidGrids recording - Stop (Ctrl+Alt+Shift+K)",
+        )
+        ctrl_viewing = {"stewardName": "Viewer", "mode": "viewing"}
+        self.assertEqual(
+            h.overlay_text(ctrl_viewing, None),
+            "Screen is being viewed. Stop: Ctrl+Alt+Shift+K",
+        )
+        ctrl_normal = {"stewardName": "Ops", "since": "t"}
+        viewing = {"since": "t", "viewers": ["person"]}
+        combined = h.overlay_text(ctrl_normal, viewing, rec)
+        self.assertIn("FluidGrids recording", combined)
+        self.assertIn("Steward Ops is in control", combined)
+        self.assertIn("being viewed (person)", combined)
+
+    def test_record_key_tracker_filters_xtest_and_classifies_text_and_keys(self):
+        # Keycodes starting at 8: 8='a'/'A', 9='s'/'S', 10=Return, 11=Control_L, 12=Shift_L
+        keysyms = [
+            (ord("a"), ord("A")),
+            (ord("s"), ord("S")),
+            (0xFF0D, 0xFF0D),
+            (0xFFE3, 0xFFE3),
+            (0xFFE1, 0xFFE1),
+        ]
+        mod_rows = [[12], [], [11], [], [], [], [], []]
+        tracker = h.RecordKeyTracker(8, keysyms, mod_rows)
+        xtest = frozenset({99})
+        raw = lambda code, src: h.RAW_EVENT_HEAD.pack(3, 1, code, src) + bytes(8)
+
+        # XTEST synthetic keystrokes are never recorded.
+        self.assertIsNone(tracker.feed(h.XI_RAW_KEY_PRESS, raw(8, 99), xtest))
+        self.assertIsNone(tracker.feed(h.XI_RAW_KEY_PRESS, raw(11, 99), xtest))
+        self.assertEqual(tracker.held, set())
+
+        # Plain character and shifted character.
+        self.assertEqual(tracker.feed(h.XI_RAW_KEY_PRESS, raw(8, 7), xtest), ("text", "a"))
+        self.assertIsNone(tracker.feed(h.XI_RAW_KEY_PRESS, raw(12, 7), xtest))
+        self.assertEqual(tracker.feed(h.XI_RAW_KEY_PRESS, raw(8, 7), xtest), ("text", "A"))
+        self.assertIsNone(tracker.feed(h.XI_RAW_KEY_RELEASE, raw(12, 7), xtest))
+
+        # Special key and chord.
+        self.assertEqual(tracker.feed(h.XI_RAW_KEY_PRESS, raw(10, 7), xtest), ("key", ["Enter"]))
+        self.assertIsNone(tracker.feed(h.XI_RAW_KEY_PRESS, raw(11, 7), xtest))
+        self.assertEqual(tracker.feed(h.XI_RAW_KEY_PRESS, raw(9, 7), xtest), ("key", ["ctrl", "s"]))
+        self.assertIsNone(tracker.feed(h.XI_RAW_KEY_RELEASE, raw(11, 7), xtest))
+
+    def test_double_click_tracker(self):
+        now = [10.0]
+        dc = h.DoubleClickTracker(clock=lambda: now[0])
+        self.assertEqual(dc.record("left", 100, 100), 1)
+        now[0] += 0.2
+        self.assertEqual(dc.record("left", 102, 101), 2)
+        now[0] += 0.1
+        self.assertEqual(dc.record("left", 102, 101), 1)  # reset after double click
+        self.assertIsNone(h.x11_button_name(4))
+        self.assertEqual(h.x11_button_name(3), "right")
+
+    def test_classify_accessible_secret_fails_closed(self):
+        class StrictStates:
+            """Emulates real PyGObject Atspi.StateSet: raises TypeError on strings (M1)."""
+
+            def __init__(self, enums):
+                self.enums = set(enums)
+
+            def contains(self, val):
+                if not isinstance(val, int):
+                    raise TypeError(f"expected enum int, got {type(val).__name__}")
+                return val in self.enums
+
+        class Mod:
+            class Role:
+                PASSWORD_TEXT = 42
+                TEXT = 60
+
+            class StateType:
+                DEFUNCT = 1
+                SENSITIVE = 2
+                ENABLED = 3
+                SHOWING = 4
+                EDITABLE = 5
+
+        class Acc:
+            def __init__(self, role_id):
+                self._role = role_id
+
+            def get_role(self):
+                return self._role
+
+        active_states = StrictStates([2, 3, 4, 5])
+        # ROLE_PASSWORD_TEXT -> secret
+        self.assertEqual(
+            h.classify_accessible_secret(Acc(42), "password text", "Pass", active_states, {}, Mod),
+            "secret",
+        )
+        # Role enum PASSWORD_TEXT even if role string differs -> secret
+        self.assertEqual(
+            h.classify_accessible_secret(Acc(42), "entry", "Field", active_states, {}, Mod),
+            "secret",
+        )
+        # Secret-labelled value role -> secret
+        self.assertEqual(
+            h.classify_accessible_secret(Acc(60), "text", "API Key", active_states, {}, Mod),
+            "secret",
+        )
+        # Attribute text-input-type=password -> secret
+        self.assertEqual(
+            h.classify_accessible_secret(Acc(60), "text", "Input", active_states, {"text-input-type": "password"}, Mod),
+            "secret",
+        )
+        # Unreadable attributes (attrs=None) -> fail closed to unknown
+        self.assertEqual(
+            h.classify_accessible_secret(Acc(60), "text", "Name", active_states, None, Mod),
+            "unknown",
+        )
+        # Missing STATE_SENSITIVE -> fail closed to unknown
+        insensitive = StrictStates([3, 4, 5])
+        self.assertEqual(
+            h.classify_accessible_secret(Acc(60), "text", "Name", insensitive, {}, Mod),
+            "unknown",
+        )
+        # Non-text non-editable widget -> fail closed to unknown
+        non_editable = StrictStates([2, 3, 4])
+        self.assertEqual(
+            h.classify_accessible_secret(Acc(60), "panel", "Container", non_editable, {}, Mod),
+            "unknown",
+        )
+        # PID mismatch -> fail closed to unknown
+        self.assertEqual(
+            h.classify_accessible_secret(Acc(60), "text", "Name", active_states, {}, Mod, acc_pid=10, expected_pid=20),
+            "unknown",
+        )
+        # Verified plain active text entry with matching PID -> plain (no TypeError!)
+        self.assertEqual(
+            h.classify_accessible_secret(Acc(60), "text", "Name", active_states, {}, Mod, acc_pid=10, expected_pid=10),
+            "plain",
+        )
+        # AT-SPI unavailable -> unknown
+        prev = h.Atspi
+        h.Atspi = None
+        try:
+            self.assertEqual(h.focused_field_secret(), "unknown")
+        finally:
+            h.Atspi = prev
+
+    def test_expected_window_parsing_and_matching(self):
+        parsed = h.parse_expected_window(
+            {"app": "Mousepad", "processName": "mousepad", "windowTitle": "Notes"}
+        )
+        self.assertEqual(parsed, {"app": "Mousepad", "processName": "mousepad", "windowTitle": "Notes"})
+        with self.assertRaises(h.OpError) as ctx:
+            h.parse_expected_window({"app": "../evil", "processName": "mousepad"})
+        self.assertEqual(ctx.exception.code, "UNEXPECTED_WINDOW")
+
+        actual = {"app": "Mousepad", "instance": "mousepad", "className": "Mousepad", "title": "Notes", "processName": "mousepad"}
+        self.assertIsNone(h.window_matches_expected(parsed, actual))
+        self.assertIsNotNone(h.window_matches_expected(parsed, None))
+        self.assertIsNotNone(h.window_matches_expected(parsed, {**actual, "app": "Firefox", "instance": "firefox", "className": "Firefox"}))
+        self.assertIsNotNone(h.window_matches_expected(parsed, {**actual, "processName": None}))
+        self.assertIsNotNone(h.window_matches_expected(parsed, {**actual, "title": "Other"}))
+
+    def test_pick_point_on_display_grabs_swallows_and_always_ungrabs(self):
+        import threading
+
+        class Ev:
+            def __init__(self, ev_type, detail=1, root_x=0, root_y=0):
+                self.type = ev_type
+                self.detail = detail
+                self.root_x = root_x
+                self.root_y = root_y
+
+        class FakeRoot:
+            def __init__(self, grab_status):
+                self.grab_status = grab_status
+                self.grabbed_keys = []
+                self.ungrabbed_keys = []
+
+            def grab_pointer(self, *args):
+                return self.grab_status
+
+            def grab_key(self, code, mod, *args, **kwargs):
+                self.grabbed_keys.append((code, mod))
+
+            def ungrab_key(self, code, mod):
+                self.ungrabbed_keys.append((code, mod))
+
+        class FakeDisplay:
+            def __init__(self, events, grab_status=h.X.GrabSuccess):
+                self.events = list(events)
+                self._root = FakeRoot(grab_status)
+                self.ungrabbed = 0
+                self.synced = 0
+
+            def screen(self):
+                root = self._root
+
+                class S:
+                    pass
+
+                s = S()
+                s.root = root
+                return s
+
+            def open_font(self, _name):
+                raise RuntimeError("no cursor font")
+
+            def keysym_to_keycode(self, _sym):
+                return 9
+
+            def pending_events(self):
+                return len(self.events)
+
+            def next_event(self):
+                return self.events.pop(0)
+
+            def ungrab_pointer(self, _t):
+                self.ungrabbed += 1
+
+            def sync(self):
+                self.synced += 1
+
+        # Swallows wheel, captures ButtonPress + ButtonRelease, always ungrabs.
+        d = FakeDisplay([
+            Ev(h.X.ButtonPress, detail=4, root_x=1, root_y=2),
+            Ev(h.X.ButtonPress, detail=1, root_x=320, root_y=180),
+            Ev(h.X.ButtonRelease, detail=1, root_x=320, root_y=180),
+        ])
+        res = h.pick_point_on_display(d, 1000, threading.Event())
+        self.assertEqual(res, {"x": 320, "y": 180, "button": "left"})
+        self.assertEqual(d.ungrabbed, 1)
+        self.assertEqual(len(d._root.ungrabbed_keys), 4)
+        self.assertEqual(d.events, [])  # ButtonRelease was consumed too
+
+        # ButtonPress WITHOUT matching ButtonRelease must NOT return coordinates (M6).
+        d_half = FakeDisplay([Ev(h.X.ButtonPress, detail=1, root_x=50, root_y=60)])
+        self.assertIsNone(h.pick_point_on_display(d_half, 1000, threading.Event()))
+        self.assertEqual(d_half.ungrabbed, 1)
+
+        # Clicking the recording Stop button triggers on_stop and cancels pick (M8).
+        stopped = []
+        d_stop = FakeDisplay([
+            Ev(h.X.ButtonPress, detail=1, root_x=510, root_y=10),
+            Ev(h.X.ButtonRelease, detail=1, root_x=510, root_y=10),
+        ])
+        self.assertIsNone(
+            h.pick_point_on_display(
+                d_stop,
+                1000,
+                threading.Event(),
+                get_stop_rect=lambda: (500, 4, 56, 24),
+                on_stop=lambda: stopped.append(True),
+            )
+        )
+        self.assertEqual(stopped, [True])
+        self.assertEqual(d_stop.ungrabbed, 1)
+
+        # Escape cancels and ungrabs.
+        d_esc = FakeDisplay([Ev(h.X.KeyPress, detail=9)])
+        self.assertIsNone(h.pick_point_on_display(d_esc, 1000, threading.Event()))
+        self.assertEqual(d_esc.ungrabbed, 1)
+
+        # Already cancelled returns None immediately without grabbing.
+        cancel = threading.Event()
+        cancel.set()
+        d_cancel = FakeDisplay([])
+        self.assertIsNone(h.pick_point_on_display(d_cancel, 1000, cancel))
+        self.assertEqual(d_cancel.ungrabbed, 0)
+
+        # Failed grab returns None cleanly without ungrabbing.
+        d_busy = FakeDisplay([], grab_status=h.X.AlreadyGrabbed)
+        self.assertIsNone(h.pick_point_on_display(d_busy, 1000, threading.Event()))
+        self.assertEqual(d_busy.ungrabbed, 0)
+
+        # Non-finite JSON constants are rejected (L2).
+        with self.assertRaises(ValueError):
+            h.json.loads('{"timeoutMs": NaN}', parse_constant=h._reject_json_constant)

@@ -71,24 +71,36 @@
  */
 import { readFile } from "node:fs/promises";
 
-import type {
-  DeskAction,
-  DeskActionType,
-  DeskBackend,
-  DeskBackendResult,
-  DeskBounds,
-  DeskErrorCode,
-  ConfinedPaths,
-  DeskGetValue,
-  DeskMatch,
-  DeskProviderCapabilities,
-  DeskSession,
-  DeskTarget,
-  DeskTargetKind,
-  DeskTreeNode,
-  DeskTreeSnapshot,
-  DeskWindow,
-  DeskWindowState,
+import {
+  DESK_V3_LIMITS,
+  parseDeskMatchWindow,
+  parseDeskPickPointResult,
+  parseDeskRecordingState,
+  parseDeskWindowBinding,
+  type ConfinedPaths,
+  type DeskActContext,
+  type DeskAction,
+  type DeskActionType,
+  type DeskBackend,
+  type DeskBackendResult,
+  type DeskBounds,
+  type DeskErrorCode,
+  type DeskGetValue,
+  type DeskIndicatorMode,
+  type DeskMatch,
+  type DeskPickPointOptions,
+  type DeskPickPointResult,
+  type DeskProviderCapabilities,
+  type DeskProviderRecordInput,
+  type DeskRecordingState,
+  type DeskSession,
+  type DeskTarget,
+  type DeskTargetKind,
+  type DeskTreeNode,
+  type DeskTreeSnapshot,
+  type DeskWindow,
+  type DeskWindowBinding,
+  type DeskWindowState,
 } from "@vibecontrols/plugin-sdk/desk";
 
 import {
@@ -126,7 +138,8 @@ export const X11_ACTIONS = [
   "shell",
   "read_file",
   "write_file",
-  // Desk contract v3 (P2-05x), in DESK_ACTION_TYPES order.
+  // Desk contract v3 (P2-05x, BOFF-19528), in DESK_ACTION_TYPES order.
+  "find",
   "get",
   "list_windows",
   "open_app",
@@ -188,7 +201,9 @@ export interface X11DeskOptions {
   /** XDG application folders for `open_app` (default: the XDG ones). Tests only. */
   applicationDirs?: readonly string[];
   /** The kill hotkey and notices from the helper (S-16567). */
-  onEvent?: (event: Exclude<HelperEvent, { event: "input" }>) => void;
+  onEvent?: (
+    event: Exclude<HelperEvent, { event: "input" | "record" }>,
+  ) => void;
   /** Least time between two helper restarts (default 5 s). Tests only. */
   restartEveryMs?: number;
 }
@@ -203,7 +218,12 @@ export interface X11IndicatorState {
    * whole label, "FluidGrids workflow Invoices".
    */
   holderKind?: "workflow";
+  /** Optional indicator mode (BOFF-19528); defaults to `"control"` when omitted. */
+  mode?: DeskIndicatorMode;
 }
+
+/** What the desk meta asks the recording indicator to show; null hides it (BOFF-19528). */
+export type X11RecordingState = DeskRecordingState;
 
 /** Holder kind of a live-view viewer (S-16552a, BOFF-19327). */
 export type X11ViewerKind = "workflow" | "steward" | "person";
@@ -360,6 +380,13 @@ export function readMatch(value: unknown): DeskMatch | null {
   const { ref, role, name, className, value: text, enabled, visible } = value;
   if (typeof ref !== "string" || typeof role !== "string" || bounds === null)
     return null;
+  const rawWindow = value["window"];
+  const parsedWindow =
+    rawWindow !== undefined ? parseDeskMatchWindow(rawWindow) : undefined;
+  const window =
+    parsedWindow?.ok && Object.keys(parsedWindow.value).length > 0
+      ? parsedWindow.value
+      : undefined;
   return {
     ref,
     role,
@@ -369,6 +396,7 @@ export function readMatch(value: unknown): DeskMatch | null {
     enabled: enabled === true,
     visible: visible === true,
     bounds,
+    ...(window ? { window } : {}),
   };
 }
 
@@ -471,8 +499,26 @@ export class X11DeskBackend implements DeskBackend {
   private indicator: X11IndicatorState | null = null;
   /** The live-view state the meta last asked for; a restarted helper shows it again. */
   private viewing: X11ViewingState | null = null;
+  /** The recording indicator the meta last asked for; independent of indicator and viewing (BOFF-19528). */
+  private recording: DeskRecordingState | null = null;
   /** The desk meta's `onUserInput` listeners (S-16567). */
   private readonly inputListeners = new Set<(input: X11UserInput) => void>();
+  /** The desk meta's `onRecordInput` listeners (BOFF-19528). */
+  private readonly recordListeners = new Set<
+    (event: DeskProviderRecordInput) => void
+  >();
+  /** Serializes record_start / record_stop transitions to the helper. */
+  private recordSync: Promise<void> = Promise.resolve();
+  /** Monotonic recording session generation for stale-frame rejection (M4). */
+  private recordGen = 0;
+  /** Currently active recording generation, or null when not recording. */
+  private activeRecordGen: number | null = null;
+  /** True while a native `pickPoint` pointer grab (or its cleanup) is in flight. */
+  private picking = false;
+  /** Monotonic pick request id for scoped cancellation (M7). */
+  private nextPickId = 0;
+  /** Cancels an active `pickPoint` immediately on disposal. */
+  private activePickAbort: (() => void) | null = null;
 
   constructor(private readonly options: X11DeskOptions) {
     this.env = deskEnv(options.display, options.env ?? process.env);
@@ -491,13 +537,27 @@ export class X11DeskBackend implements DeskBackend {
       });
   }
 
-  /** Desk contract v3: what this provider resolves (section 6). */
+  /** Desk contract v3: what this provider resolves (section 6, BOFF-19528). */
   capabilities(): DeskProviderCapabilities {
     return {
       actions: [...X11_ACTIONS],
       targetKinds: [...X11_TARGET_KINDS],
       selectorPlatforms: [],
+      nativeRecordInput: true,
+      nativePickPoint: true,
+      recordingIndicator: true,
+      enforcesExpectedWindow: true,
     };
+  }
+
+  /** Current unified indicator state, or null when hidden. */
+  get indicatorState(): X11IndicatorState | null {
+    return this.indicator ? { ...this.indicator } : null;
+  }
+
+  /** Current recording indicator state, or null when hidden. */
+  get recordingState(): DeskRecordingState | null {
+    return this.recording ? { ...this.recording } : null;
   }
 
   /**
@@ -555,7 +615,7 @@ export class X11DeskBackend implements DeskBackend {
 
   async act(
     action: DeskAction,
-    context: { deskId: string; signal: AbortSignal; paths: ConfinedPaths },
+    context: DeskActContext & { paths: ConfinedPaths },
   ): Promise<DeskBackendResult> {
     if (this.closed) return fail("DESK_OFFLINE", "the X11 desk is stopped");
     try {
@@ -583,7 +643,12 @@ export class X11DeskBackend implements DeskBackend {
           if (action.type === "open_app") {
             return await this.openApp(action, context.signal, scope);
           }
-          return await this.screenAction(action, context.signal, scope);
+          return await this.screenAction(
+            action,
+            context.signal,
+            scope,
+            context.expectedWindow,
+          );
         }
       }
     } catch (err) {
@@ -646,8 +711,65 @@ export class X11DeskBackend implements DeskBackend {
             ...(this.indicator.holderKind
               ? { holderKind: this.indicator.holderKind }
               : {}),
+            ...(this.indicator.mode ? { mode: this.indicator.mode } : {}),
           }
         : null,
+    };
+  }
+
+  /**
+   * Show the "being recorded" indicator (`"FluidGrids recording — Stop"` with a
+   * clickable Stop button wired to the kill switch), or hide it with null
+   * (BOFF-19528). Independent of `showIndicator` and `showViewing`.
+   */
+  showRecording(state: DeskRecordingState | null): void {
+    if (state === null) {
+      this.recording = null;
+    } else {
+      const parsed = parseDeskRecordingState(state);
+      if (!parsed.ok) return;
+      this.recording = parsed.value;
+    }
+    if (this.closed) return;
+    const expectedActive = this.recording !== null;
+    void this.ensureHelper()
+      .then((helper) => helper.request("recording", this.recordingArgs()))
+      .catch((err: unknown) => {
+        if (expectedActive && !this.closed) {
+          this.stopLocalRecording();
+          this.options.onEvent?.({
+            event: "notice",
+            message:
+              `recording indicator failed; local capture stopped: ${err instanceof Error ? err.message : String(err)}`.slice(
+                0,
+                500,
+              ),
+          });
+        }
+      });
+  }
+
+  /** Stop local recording capture and clear recording banner on kill/failure (M5). */
+  stopLocalRecording(): void {
+    const hadGen = this.activeRecordGen;
+    this.activeRecordGen = null;
+    this.recordListeners.clear();
+    if (hadGen !== null) {
+      this.queueRecordOp("stop", hadGen);
+    }
+    if (this.recording !== null) {
+      this.recording = null;
+      if (!this.closed && this.helper?.alive) {
+        void this.helper
+          .request("recording", { state: null })
+          .catch(() => undefined);
+      }
+    }
+  }
+
+  private recordingArgs(): Record<string, unknown> {
+    return {
+      state: this.recording ? { ...this.recording } : null,
     };
   }
 
@@ -723,13 +845,159 @@ export class X11DeskBackend implements DeskBackend {
     this.scheduleRestart();
   }
 
-  /** Whether the helper must run without an action: the indicator, viewing state or input watch lives there. */
+  /**
+   * Subscribe to detailed local user input for the native recorder (BOFF-19528):
+   * XInput2 raw events (excluding XTEST devices) + EWMH `_NET_ACTIVE_WINDOW`
+   * changes, validated via `parseDeskProviderRecordInput`. Returns an
+   * idempotent unsubscribe function that sends `record_stop` once the last
+   * listener leaves.
+   */
+  onRecordInput(
+    listener: (event: DeskProviderRecordInput) => void,
+  ): () => void {
+    if (this.closed) return () => undefined;
+    const first = this.recordListeners.size === 0;
+    this.recordListeners.add(listener);
+    if (first) {
+      const gen = ++this.recordGen;
+      this.activeRecordGen = gen;
+      this.queueRecordOp("start", gen);
+    }
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      if (!this.recordListeners.delete(listener)) return;
+      if (this.recordListeners.size === 0) {
+        const gen = this.activeRecordGen;
+        this.activeRecordGen = null;
+        if (gen !== null) {
+          this.queueRecordOp("stop", gen);
+        }
+      }
+    };
+  }
+
+  private queueRecordOp(kind: "start" | "stop", generation: number): void {
+    const run = async (): Promise<void> => {
+      if (this.closed) return;
+      if (kind === "stop") {
+        const helper = this.helper;
+        if (!helper?.alive) return;
+        try {
+          await helper.request("record_stop", { generation });
+        } catch {
+          // If native stop is not acknowledged, terminate the helper so capture cannot linger (M4).
+          if (helper.alive) helper.kill();
+        }
+        return;
+      }
+      if (this.activeRecordGen !== generation) return;
+      try {
+        const helper = await this.ensureHelper();
+        if (this.closed || this.activeRecordGen !== generation) {
+          if (helper.alive) {
+            await helper
+              .request("record_stop", { generation })
+              .catch(() => undefined);
+          }
+          return;
+        }
+        await helper.request("record_start", { generation });
+      } catch (err: unknown) {
+        if (this.activeRecordGen === generation && !this.closed) {
+          this.options.onEvent?.({
+            event: "notice",
+            message:
+              `native input recording is not working: ${err instanceof Error ? err.message : String(err)}`.slice(
+                0,
+                500,
+              ),
+          });
+        }
+      }
+    };
+    this.recordSync = this.recordSync.then(run, run);
+  }
+
+  /**
+   * Intercept and swallow the person's next mouse click using an active X11
+   * pointer grab with a crosshair cursor (BOFF-19528). Returns validated
+   * `{ x, y, button? }` or `null` on Escape, abort, timeout, or helper failure.
+   */
+  async pickPoint(
+    options: DeskPickPointOptions,
+  ): Promise<DeskPickPointResult | null> {
+    if (this.closed || this.picking || options.signal?.aborted) return null;
+    if (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) {
+      return null;
+    }
+    const timeoutMs = Math.min(
+      Math.ceil(options.timeoutMs),
+      DESK_V3_LIMITS.pickTimeoutMaxMs,
+    );
+    this.picking = true;
+    const pickId = ++this.nextPickId;
+    const controller = new AbortController();
+    let activeHelper: X11Helper | null = null;
+    let cancelPromise: Promise<void> | null = null;
+    const cancel = () => {
+      if (controller.signal.aborted) return;
+      controller.abort();
+      if (activeHelper?.alive) {
+        const h = activeHelper;
+        cancelPromise = h.request("pick_cancel", { pickId }).then(
+          () => undefined,
+          () => {
+            // If native ungrab is not acknowledged, kill the helper to release the grab immediately (M7).
+            if (h.alive) h.kill();
+          },
+        );
+      }
+    };
+    this.activePickAbort = cancel;
+    const onExternalAbort = () => cancel();
+    options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+    // Safety timer slightly past the helper's own timeout so the helper answers
+    // cleanly first while still guaranteeing bounded completion if stalled.
+    const timer = setTimeout(cancel, timeoutMs + 50);
+    timer.unref?.();
+    try {
+      const helper = await this.ensureHelper();
+      activeHelper = helper;
+      if (this.closed || controller.signal.aborted) return null;
+      const reply = await helper.request(
+        "pick_point",
+        { timeoutMs, pickId },
+        controller.signal,
+      );
+      if (this.closed || controller.signal.aborted) return null;
+      const raw = reply["point"];
+      if (raw === null || raw === undefined) return null;
+      const parsed = parseDeskPickPointResult(raw);
+      return parsed.ok ? parsed.value : null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onExternalAbort);
+      if (cancelPromise) {
+        await cancelPromise;
+      }
+      if (this.activePickAbort === cancel) this.activePickAbort = null;
+      this.picking = false;
+    }
+  }
+
+  /** Whether the helper must run without an action: an indicator, viewing/recording state or input watch lives there. */
   private helperNeeded(): boolean {
     return (
       !this.closed &&
       (this.indicator !== null ||
         this.viewing !== null ||
-        this.inputListeners.size > 0)
+        this.recording !== null ||
+        this.inputListeners.size > 0 ||
+        this.recordListeners.size > 0)
     );
   }
 
@@ -764,6 +1032,26 @@ export class X11DeskBackend implements DeskBackend {
       }
       return;
     }
+    if (event.event === "record") {
+      if (
+        this.activeRecordGen === null ||
+        (event.generation !== undefined &&
+          event.generation !== this.activeRecordGen)
+      ) {
+        return;
+      }
+      for (const listener of [...this.recordListeners]) {
+        try {
+          listener(event.input);
+        } catch {
+          // One listener's failure must not stop other listeners or the helper.
+        }
+      }
+      return;
+    }
+    if (event.event === "kill" && event.source === "recording-stop") {
+      this.stopLocalRecording();
+    }
     this.options.onEvent?.(event);
   }
 
@@ -791,17 +1079,42 @@ export class X11DeskBackend implements DeskBackend {
   /** Stop the helper. Safe to call twice; later actions are refused. */
   async close(): Promise<void> {
     this.closed = true;
+    this.activePickAbort?.();
+    this.activePickAbort = null;
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
     }
+    const hadGen = this.activeRecordGen;
+    const hadRecordingIndicator = this.recording !== null;
+    this.activeRecordGen = null;
+    this.recordListeners.clear();
+    this.inputListeners.clear();
+    this.recording = null;
+    this.indicator = null;
+    this.viewing = null;
+    const helper = this.helper;
+    this.helper = null;
+    if (helper?.alive) {
+      if (hadGen !== null) {
+        void helper
+          .request("record_stop", { generation: hadGen })
+          .catch(() => undefined);
+      }
+      if (hadRecordingIndicator) {
+        void helper
+          .request("recording", { state: null })
+          .catch(() => undefined);
+      }
+    }
     const starting = this.starting;
     this.starting = null;
-    this.helper?.kill();
-    this.helper = null;
+    if (helper) {
+      await helper.killAndWait();
+    }
     if (starting) {
       try {
-        (await starting).kill();
+        await (await starting).killAndWait();
       } catch {
         /* it never started */
       }
@@ -852,10 +1165,44 @@ export class X11DeskBackend implements DeskBackend {
                 /* reported by the next action */
               });
             }
+            if (this.recording) {
+              void helper
+                .request("recording", this.recordingArgs())
+                .catch((err: unknown) => {
+                  if (!this.closed) {
+                    this.stopLocalRecording();
+                    this.options.onEvent?.({
+                      event: "notice",
+                      message:
+                        `recording indicator replay failed; local capture stopped: ${err instanceof Error ? err.message : String(err)}`.slice(
+                          0,
+                          500,
+                        ),
+                    });
+                  }
+                });
+            }
             if (this.inputListeners.size > 0) {
               void helper.request("watch_input", { on: true }).catch(() => {
                 /* reported by the next action */
               });
+            }
+            if (this.activeRecordGen !== null) {
+              const gen = this.activeRecordGen;
+              void helper
+                .request("record_start", { generation: gen })
+                .catch((err: unknown) => {
+                  if (this.activeRecordGen === gen && !this.closed) {
+                    this.options.onEvent?.({
+                      event: "notice",
+                      message:
+                        `native input recording restart failed: ${err instanceof Error ? err.message : String(err)}`.slice(
+                          0,
+                          500,
+                        ),
+                    });
+                  }
+                });
             }
           }
           return helper;
@@ -874,7 +1221,21 @@ export class X11DeskBackend implements DeskBackend {
     >,
     signal: AbortSignal,
     scope: HelperScope | undefined,
+    contextExpectedWindow?: DeskWindowBinding,
   ): Promise<DeskBackendResult> {
+    if (
+      this.picking &&
+      (action.type === "click" ||
+        action.type === "type" ||
+        action.type === "key" ||
+        action.type === "scroll")
+    ) {
+      return fail(
+        "DESK_UNAVAILABLE",
+        "cannot inject input while pickPoint is active",
+        { reason: "picking" },
+      );
+    }
     const helper = await this.ensureHelper();
     const call = (
       op: string,
@@ -937,9 +1298,54 @@ export class X11DeskBackend implements DeskBackend {
       }
 
       case "type": {
+        const rawActionBinding = action.expectedWindow;
+        const rawContextBinding = contextExpectedWindow;
+        let expectedWindow: DeskWindowBinding | undefined;
+        if (rawActionBinding !== undefined || rawContextBinding !== undefined) {
+          const parsedAction =
+            rawActionBinding !== undefined
+              ? parseDeskWindowBinding(rawActionBinding)
+              : undefined;
+          const parsedContext =
+            rawContextBinding !== undefined
+              ? parseDeskWindowBinding(rawContextBinding)
+              : undefined;
+          if (parsedAction && !parsedAction.ok) {
+            return fail(
+              "UNEXPECTED_WINDOW",
+              `malformed expectedWindow: ${parsedAction.error}`,
+            );
+          }
+          if (parsedContext && !parsedContext.ok) {
+            return fail(
+              "UNEXPECTED_WINDOW",
+              `malformed expectedWindow: ${parsedContext.error}`,
+            );
+          }
+          if (
+            parsedAction?.ok &&
+            parsedContext?.ok &&
+            (parsedAction.value.app !== parsedContext.value.app ||
+              parsedAction.value.processName !==
+                parsedContext.value.processName ||
+              parsedAction.value.windowTitle !==
+                parsedContext.value.windowTitle)
+          ) {
+            return fail(
+              "UNEXPECTED_WINDOW",
+              "conflicting expectedWindow bindings on action and context",
+            );
+          }
+          expectedWindow = parsedAction?.ok
+            ? parsedAction.value
+            : parsedContext?.ok
+              ? parsedContext.value
+              : undefined;
+        }
         await call("type", {
           text: action.text,
           ...(action.target ? { target: targetArg(action.target) } : {}),
+          ...(expectedWindow ? { expectedWindow } : {}),
         });
         return { ok: true };
       }
@@ -994,6 +1400,23 @@ export class X11DeskBackend implements DeskBackend {
           ...(action.title !== undefined ? { title: action.title } : {}),
         });
         return { ok: true, windows: await this.windows(reply["windows"]) };
+      }
+
+      case "find": {
+        const reply = await call("find", {
+          target: targetArg(action.target),
+          ...(action.max !== undefined ? { max: action.max } : {}),
+        });
+        const matches = Array.isArray(reply["matches"])
+          ? reply["matches"]
+              .map(readMatch)
+              .filter((m): m is DeskMatch => m !== null)
+          : [];
+        return {
+          ok: true,
+          matches,
+          ...(reply["truncated"] === true ? { truncated: true } : {}),
+        };
       }
 
       case "get": {

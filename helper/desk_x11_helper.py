@@ -73,7 +73,9 @@ window targets work, and screenshots say that secret fields were not masked.
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
 import json
+import math
 import os
 import re
 import selectors
@@ -91,6 +93,10 @@ try:
     from Xlib import display as xdisplay
     from Xlib import error as xerror
     from Xlib.ext import shape, xinput, xtest
+    try:
+        from Xlib.ext import res as xres
+    except ImportError:
+        xres = None
     from Xlib.protocol import event as xevent
 
     # The errors that mean a window went away between listing it and reading
@@ -101,6 +107,7 @@ try:
     XLIB_ERROR: Optional[str] = None
 except ImportError as exc:  # pragma: no cover - reported to the caller
     WINDOW_GONE = ()
+    xres = None
     XLIB_ERROR = f"python3-xlib is not installed ({exc})"
 
 
@@ -161,11 +168,14 @@ HIGHLIGHT_COLOUR = "orange red"
 # window_state waits this long for the window manager to apply a state.
 STATE_SETTLE_S = 1.0
 
-# Own-machine safety (BOFF-16567, S-16567, BOFF-19327).
+# Own-machine safety (BOFF-16567, S-16567, BOFF-19327, BOFF-19528).
 INDICATOR_BORDER = 4
 INDICATOR_RGB = (255, 140, 0)
 # Distinct from orange ("in control") and orange-red (`highlight`).
 VIEWING_RGB = (124, 58, 237)
+# Distinct vivid red for active recording (BOFF-19528).
+RECORDING_RGB = (220, 38, 38)
+RECORDING_BUTTON_RGB = (153, 27, 27)
 VIEWER_LABELS = (
     ("person", "person"),
     ("steward", "Steward"),
@@ -183,6 +193,24 @@ KILL_REPEAT_S = 0.5
 INPUT_REPORT_S = 0.1
 # How long a request waits for the controls thread.
 CONTROLS_TIMEOUT_S = 5.0
+# Native recorder and click picker limits (BOFF-19528).
+FIND_MAX_DEFAULT = 10
+FIND_MAX = 50
+MAX_REFS = 2048
+MAX_EXPECTED_FIELD = 1024
+MAX_COORD = 32767
+PICK_TIMEOUT_MAX_MS = 119_000
+PICK_RELEASE_WAIT_S = 0.5
+PICK_CANCEL_DRAIN_S = 0.2
+XC_CROSSHAIR = 34
+DOUBLE_CLICK_S = 0.4
+DOUBLE_CLICK_PX = 5
+MAX_FOCUS_NODES = 2000
+RECORD_QUEUE_MAX = 64
+RECORD_EVENT_MAX_AGE_S = 0.25
+SECRET_MASK_CHAR = "\u2022"
+ATSPI_LOCK = threading.Lock()
+ATSPI_RECORD_TIMEOUT_S = 0.05
 LABEL_FONTS = (
     "-misc-fixed-bold-r-normal--13-*-*-*-*-*-iso8859-1",
     "-*-helvetica-bold-r-normal--14-*-*-*-*-*-iso8859-1",
@@ -263,6 +291,10 @@ def offline(message: str) -> OpError:
 
 def refused(message: str) -> OpError:
     return OpError("LOCAL_CONSENT_OFF", message)
+
+
+def unexpected_window(message: str, detail: Optional[Dict[str, Any]] = None) -> OpError:
+    return OpError("UNEXPECTED_WINDOW", message, detail)
 
 
 def unreadable_window(exc: BaseException) -> OpError:
@@ -546,18 +578,476 @@ def viewing_viewers(viewers: Any) -> List[str]:
     return [label for kind, label in VIEWER_LABELS if kind in present]
 
 
-def overlay_text(control: Optional[Dict[str, Any]], viewing: Optional[Dict[str, Any]]) -> Optional[str]:
-    """Combined banner text for the control and live-view states, or None when idle."""
-    if control is None and viewing is None:
+def utc_iso_now() -> str:
+    """Current UTC timestamp in strict ISO-8601 form with milliseconds."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def has_unsafe_display_char(value: str) -> bool:
+    """True when `value` has ASCII/C1 controls or Unicode bidi formatting chars."""
+    for ch in value:
+        code = ord(ch)
+        if (
+            code < 32
+            or 127 <= code <= 159
+            or code in (0x061C, 0x200E, 0x200F)
+            or 0x202A <= code <= 0x202E
+            or 0x2066 <= code <= 0x2069
+        ):
+            return True
+    return False
+
+
+def clean_display_str(value: Any, limit: int = MAX_WINDOW_TITLE) -> str:
+    """Strip unsafe control and bidi formatting chars, collapse whitespace, clip."""
+    if not isinstance(value, str):
+        return ""
+    filtered = "".join(
+        " " if ch in ("\r", "\n", "\t") else ("" if has_unsafe_display_char(ch) else ch)
+        for ch in value
+    )
+    collapsed = re.sub(r" +", " ", filtered).strip()
+    return collapsed if len(collapsed) <= limit else collapsed[:limit]
+
+
+def read_proc_comm(pid: Optional[int]) -> Optional[str]:
+    """Read `/proc/<pid>/comm` on Linux, cleaned and bounded, or None."""
+    if not isinstance(pid, int) or pid <= 0:
         return None
+    try:
+        with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="replace") as fh:
+            name = clean_display_str(fh.read(), 64)
+            return name or None
+    except OSError:
+        return None
+
+
+def parse_expected_window(value: Any) -> Dict[str, str]:
+    """Parse an `expectedWindow` binding (`{app, processName, windowTitle?}`).
+
+    Raises UNEXPECTED_WINDOW fail-closed on any malformed binding."""
+    if not isinstance(value, dict):
+        raise unexpected_window("expectedWindow must be an object")
+    app = value.get("app")
+    proc = value.get("processName")
+    title = value.get("windowTitle")
+    if (
+        not isinstance(app, str)
+        or not app.strip()
+        or len(app) > MAX_EXPECTED_FIELD
+        or has_unsafe_display_char(app)
+        or "/" in app
+        or "\\" in app
+        or ".." in app
+    ):
+        raise unexpected_window("expectedWindow.app is malformed")
+    if (
+        not isinstance(proc, str)
+        or not proc.strip()
+        or len(proc) > MAX_EXPECTED_FIELD
+        or has_unsafe_display_char(proc)
+        or "/" in proc
+        or "\\" in proc
+        or ".." in proc
+    ):
+        raise unexpected_window("expectedWindow.processName is malformed")
+    out: Dict[str, str] = {"app": app.strip(), "processName": proc.strip()}
+    if title is not None:
+        if (
+            not isinstance(title, str)
+            or not title.strip()
+            or len(title) > MAX_EXPECTED_FIELD
+            or has_unsafe_display_char(title)
+        ):
+            raise unexpected_window("expectedWindow.windowTitle is malformed")
+        out["windowTitle"] = title.strip()
+    return out
+
+
+def window_matches_expected(
+    expected: Dict[str, str], actual: Optional[Dict[str, Optional[str]]]
+) -> Optional[str]:
+    """Compare live window identity against `expectedWindow`.
+
+    Returns None when matched, else a concise mismatch reason."""
+    if actual is None:
+        return "no active window"
+    expected_app = expected["app"].strip().lower()
+    candidates = [
+        str(actual[k]).strip().lower()
+        for k in ("app", "instance", "className")
+        if isinstance(actual.get(k), str) and str(actual.get(k)).strip()
+    ]
+    if expected_app not in candidates:
+        got_app = actual.get("app") or "none"
+        return f"expected app '{expected['app']}', found '{got_app}'"
+    actual_proc = actual.get("processName")
+    if not isinstance(actual_proc, str) or not actual_proc.strip():
+        return f"expected process '{expected['processName']}', but active window process is unknown"
+    if actual_proc.strip().lower() != expected["processName"].strip().lower():
+        return f"expected process '{expected['processName']}', found '{actual_proc}'"
+    expected_title = expected.get("windowTitle")
+    if expected_title is not None:
+        actual_title = actual.get("title")
+        if not isinstance(actual_title, str) or actual_title.strip().lower() != expected_title.strip().lower():
+            return f"expected window title '{expected_title}', found '{actual_title or ''}'"
+    return None
+
+
+def _ascii_label(raw: Any, limit: int, fallback: str) -> str:
+    text = raw.strip() if isinstance(raw, str) else ""
+    text = text.replace("\u2014", "-").replace("\u2013", "-")
+    clean = "".join(c if 32 <= ord(c) < 127 else "?" for c in text)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    return clean[:limit] or fallback
+
+
+def recording_label(state: Optional[Dict[str, Any]]) -> str:
+    """Printable ASCII recording banner label, without duplicating 'Stop'."""
+    raw = state.get("label") if isinstance(state, dict) else None
+    text = _ascii_label(raw, INDICATOR_MAX_LABEL, "FluidGrids recording")
+    text = re.sub(r"(?:\s*-\s*Stop)+$", "", text, flags=re.IGNORECASE).strip()
+    return text or "FluidGrids recording"
+
+
+def overlay_text(
+    control: Optional[Dict[str, Any]],
+    viewing: Optional[Dict[str, Any]],
+    recording: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Combined banner text for control, live-view and recording states, or None when idle."""
+    control_mode = control.get("mode") if isinstance(control, dict) else None
+    control_recording = control_mode == "recording"
+    control_viewing = control_mode == "viewing"
+    if control is None and viewing is None and recording is None:
+        return None
+    if recording is not None:
+        rec = recording_label(recording)
+        parts: List[str] = [rec]
+        if control is not None and not control_recording and not control_viewing:
+            holder = _control_holder(control.get("stewardName"), control.get("holderKind"))
+            parts.append(f"{holder} is in control")
+        if viewing is not None:
+            labels = viewing_viewers(viewing.get("viewers"))
+            parts.append(f"being viewed ({', '.join(labels)})" if labels else "being viewed")
+        elif control_viewing:
+            parts.append("being viewed")
+        return f"{' - '.join(parts)} - Stop ({KILL_HOTKEY_LABEL})"
+    if control_recording and control is not None:
+        rec = _ascii_label(control.get("stewardName"), INDICATOR_MAX_LABEL, "FluidGrids recording")
+        rec = re.sub(r"(?:\s*-\s*Stop)+$", "", rec, flags=re.IGNORECASE).strip() or "FluidGrids recording"
+        if viewing is not None:
+            labels = viewing_viewers(viewing.get("viewers"))
+            viewed = f"being viewed ({', '.join(labels)})" if labels else "being viewed"
+            return f"{rec} - {viewed} - Stop ({KILL_HOTKEY_LABEL})"
+        return f"{rec} - Stop ({KILL_HOTKEY_LABEL})"
     if viewing is None:
+        assert control is not None
+        if control_viewing:
+            return f"Screen is being viewed. Stop: {KILL_HOTKEY_LABEL}"
         return indicator_text(control.get("stewardName"), control.get("holderKind"))
     labels = viewing_viewers(viewing.get("viewers"))
     viewed = f"being viewed ({', '.join(labels)})" if labels else "being viewed"
-    if control is None:
+    if control is None or control_viewing:
         return f"Screen is {viewed}. Stop: {KILL_HOTKEY_LABEL}"
     holder = _control_holder(control.get("stewardName"), control.get("holderKind"))
     return f"{holder} is in control - {viewed}. Stop: {KILL_HOTKEY_LABEL}"
+
+
+X11_POINTER_BUTTONS: Dict[int, str] = {1: "left", 2: "middle", 3: "right"}
+
+
+def x11_button_name(detail: int) -> Optional[str]:
+    """Map an X11 button detail (1/2/3) to DeskPointerButton, ignoring wheel (4..7)."""
+    return X11_POINTER_BUTTONS.get(detail)
+
+
+class DoubleClickTracker:
+    """Detect double-clicks (same button within DOUBLE_CLICK_S and DOUBLE_CLICK_PX)."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self.clock = clock
+        self.last: Optional[Tuple[str, int, int, float]] = None
+
+    def record(self, button: str, x: int, y: int) -> int:
+        now = self.clock()
+        if self.last is not None:
+            lb, lx, ly, lt = self.last
+            if (
+                lb == button
+                and now - lt <= DOUBLE_CLICK_S
+                and abs(x - lx) <= DOUBLE_CLICK_PX
+                and abs(y - ly) <= DOUBLE_CLICK_PX
+            ):
+                self.last = None
+                return 2
+        self.last = (button, x, y, now)
+        return 1
+
+    def reset(self) -> None:
+        self.last = None
+
+
+# Special keysyms (from X11/keysymdef.h) translated to logical DeskProviderRecordInput key names.
+_SPECIAL_KEYSYM_NAMES: Dict[int, str] = {
+    0xFF0D: "Enter",
+    0xFF8D: "Enter",
+    0xFF1B: "Escape",
+    0xFF09: "Tab",
+    0xFE20: "Tab",
+    0xFF08: "BackSpace",
+    0xFFFF: "Delete",
+    0xFF9F: "Delete",
+    0xFF63: "Insert",
+    0xFF50: "Home",
+    0xFF57: "End",
+    0xFF55: "PageUp",
+    0xFF56: "PageDown",
+    0xFF52: "ArrowUp",
+    0xFF54: "ArrowDown",
+    0xFF51: "ArrowLeft",
+    0xFF53: "ArrowRight",
+    0xFF67: "ContextMenu",
+    0xFF61: "PrintScreen",
+    0xFF13: "Pause",
+    **{0xFFBE + i: f"F{i + 1}" for i in range(24)},
+}
+_MODIFIER_KEYSYMS = frozenset(range(0xFFE1, 0xFFEF)) | frozenset({0xFE03, 0xFF7F, 0xFF14})
+_RECORD_MOD_ROWS: Tuple[Tuple[int, str], ...] = (
+    (2, "ctrl"),
+    (3, "alt"),
+    (0, "shift"),
+    (6, "meta"),
+)
+
+
+def keysym_to_char(sym: int) -> Optional[str]:
+    """Translate a printable X11 keysym to a single Unicode character, or None."""
+    if 0x20 <= sym <= 0x7E or 0xA0 <= sym <= 0xFF:
+        ch = chr(sym)
+    elif 0x01000000 <= sym <= 0x0110FFFF:
+        code = sym & 0x00FFFFFF
+        if code < 0x20 or code == 0x7F or 0xD800 <= code <= 0xDFFF:
+            return None
+        ch = chr(code)
+    else:
+        return None
+    if has_unsafe_display_char(ch):
+        return None
+    return ch
+
+
+class RecordKeyTracker:
+    """Classify XInput2 raw key presses into logical `key` or `text` record events.
+
+    Always filters out XTEST devices so injected input is never recorded."""
+
+    def __init__(
+        self,
+        first_keycode: int,
+        keysyms: Sequence[Sequence[int]],
+        modifier_rows: Sequence[Sequence[int]],
+    ) -> None:
+        self.first_keycode = first_keycode
+        self.keysyms = [tuple(row) for row in keysyms]
+        self.mod_rows: Dict[str, frozenset] = {
+            name: frozenset(c for c in modifier_rows[idx] if c) if idx < len(modifier_rows) else frozenset()
+            for idx, name in _RECORD_MOD_ROWS
+        }
+        self.all_mod_codes = frozenset().union(*self.mod_rows.values())
+        self.held: set = set()
+
+    def remap(
+        self,
+        first_keycode: int,
+        keysyms: Sequence[Sequence[int]],
+        modifier_rows: Sequence[Sequence[int]],
+    ) -> "RecordKeyTracker":
+        tracker = RecordKeyTracker(first_keycode, keysyms, modifier_rows)
+        tracker.held = {(m, s, c) for m, s, c in self.held if c in tracker.all_mod_codes}
+        return tracker
+
+    def forget(self) -> None:
+        self.held.clear()
+
+    def _keysym_for(self, keycode: int, shifted: bool) -> int:
+        idx = keycode - self.first_keycode
+        if idx < 0 or idx >= len(self.keysyms):
+            return 0
+        row = self.keysyms[idx]
+        if not row:
+            return 0
+        if shifted and len(row) > 1 and row[1]:
+            return int(row[1])
+        return int(row[0])
+
+    def feed(
+        self, evtype: int, data: Any, xtest_devices: frozenset
+    ) -> Optional[Tuple[str, Any]]:
+        """Process one raw key event; returns ('key', keys), ('text', char), or None."""
+        if evtype not in (XI_RAW_KEY_PRESS, XI_RAW_KEY_RELEASE):
+            return None
+        if not isinstance(data, (bytes, bytearray)) or len(data) < RAW_EVENT_HEAD.size:
+            return None
+        master, _time, detail, source = RAW_EVENT_HEAD.unpack_from(bytes(data))
+        if source in xtest_devices:
+            return None
+        if evtype == XI_RAW_KEY_RELEASE:
+            self.held.discard((master, source, detail))
+            return None
+        if detail in self.all_mod_codes:
+            self.held.add((master, source, detail))
+            return None
+        held_codes = frozenset(code for on, _src, code in self.held if on == master)
+        mods = [name for _idx, name in _RECORD_MOD_ROWS if not self.mod_rows[name].isdisjoint(held_codes)]
+        shift = "shift" in mods
+        non_shift = [m for m in mods if m != "shift"]
+        base_sym = self._keysym_for(detail, False)
+        if base_sym in _MODIFIER_KEYSYMS or base_sym == 0:
+            return None
+        if non_shift:
+            special = _SPECIAL_KEYSYM_NAMES.get(base_sym)
+            if special:
+                key_name = special
+            elif base_sym == 0x20:
+                key_name = "Space"
+            else:
+                ch = keysym_to_char(base_sym)
+                if ch is None:
+                    return None
+                key_name = ch.lower() if len(ch) == 1 else ch
+            return ("key", mods + [key_name])
+        sym = self._keysym_for(detail, shift)
+        special = _SPECIAL_KEYSYM_NAMES.get(sym) or _SPECIAL_KEYSYM_NAMES.get(base_sym)
+        if special:
+            return ("key", (["shift"] if shift else []) + [special])
+        ch = keysym_to_char(sym)
+        if ch is not None:
+            return ("text", ch)
+        return None
+
+
+PLAIN_TEXT_ROLES = frozenset(
+    {
+        "text",
+        "entry",
+        "combo box",
+        "spin button",
+        "document web",
+        "terminal",
+        "paragraph",
+    }
+)
+
+
+def classify_accessible_secret(
+    acc: Any,
+    role: str,
+    name: str,
+    states: Any,
+    attrs: Optional[Dict[str, Any]] = None,
+    atspi_mod: Any = None,
+    acc_pid: Optional[int] = None,
+    expected_pid: Optional[int] = None,
+) -> str:
+    """Classify an AT-SPI accessible for DR10 password masking (`secret` | `plain` | `unknown`).
+
+    Always fails closed:
+    - returns `secret` for `ROLE_PASSWORD_TEXT` / `"password text"`, secret-labelled value
+      fields, or password attributes;
+    - queries only supported `Atspi.StateType` enums (never passing raw strings to real
+      PyGObject `StateSet.contains()`, avoiding TypeError);
+    - returns `unknown` whenever attributes could not be read (`attrs is None`), when the
+      focused accessible's PID does not match `expected_pid`, or when AT-SPI state cannot
+      verify an active, showing, enabled, sensitive editable/text widget."""
+    if acc is None or states is None:
+        return "unknown"
+    mod = atspi_mod if atspi_mod is not None else Atspi
+
+    def has_state(state_name: str) -> bool:
+        if mod is not None and hasattr(mod, "StateType"):
+            enum_val = getattr(mod.StateType, state_name, None)
+            if enum_val is None:
+                return False
+            return bool(states.contains(enum_val))
+        return bool(states.contains(state_name))
+
+    if has_state("DEFUNCT"):
+        return "unknown"
+    if role == "password text":
+        return "secret"
+    if mod is not None and hasattr(mod, "Role") and hasattr(mod.Role, "PASSWORD_TEXT"):
+        try:
+            if acc.get_role() == mod.Role.PASSWORD_TEXT:
+                return "secret"
+        except Exception:  # noqa: BLE001
+            return "unknown"
+    if _is_secret(acc, role, name):
+        return "secret"
+    if attrs is None:
+        return "unknown"
+    if isinstance(attrs, dict):
+        for key in ("text-input-type", "input-type"):
+            val = attrs.get(key)
+            if isinstance(val, str) and val.strip().lower() == "password":
+                return "secret"
+        for key in ("is-password", "secret"):
+            val = attrs.get(key)
+            if isinstance(val, str) and val.strip().lower() == "true":
+                return "secret"
+    if not has_state("SENSITIVE") or not has_state("ENABLED") or not has_state("SHOWING"):
+        return "unknown"
+    if expected_pid is not None and acc_pid != expected_pid:
+        return "unknown"
+    if role in PLAIN_TEXT_ROLES or has_state("EDITABLE"):
+        return "plain"
+    return "unknown"
+
+
+def focused_field_secret(
+    expected_pid: Optional[int] = None, max_nodes: int = MAX_FOCUS_NODES
+) -> str:
+    """Query AT-SPI for the currently focused accessible and classify `fieldSecret`.
+
+    Never raises; fails closed to `unknown` when AT-SPI is unavailable, busy,
+    truncated before finding focus, PID mismatches `expected_pid`, or errors."""
+    if Atspi is None:
+        return "unknown"
+    if not ATSPI_LOCK.acquire(timeout=ATSPI_RECORD_TIMEOUT_S):
+        return "unknown"
+    try:
+        found: List[str] = []
+
+        def visit(node: Any, role: str, name: str, _app: str, _title: str, pid: Optional[int]) -> bool:
+            states = _states(node)
+            if _has(states, "FOCUSED"):
+                if expected_pid is not None and pid is not None and pid != expected_pid:
+                    return True
+                try:
+                    raw_attrs = node.get_attributes()
+                    attrs: Optional[Dict[str, Any]] = raw_attrs if isinstance(raw_attrs, dict) else {}
+                except Exception:  # noqa: BLE001 - treat attribute-read failure as unknown
+                    attrs = None
+                found.append(
+                    classify_accessible_secret(
+                        node,
+                        role,
+                        name,
+                        states,
+                        attrs,
+                        acc_pid=pid,
+                        expected_pid=expected_pid,
+                    )
+                )
+                return False
+            return True
+
+        walk_showing(visit, max_nodes=max_nodes)
+        return found[0] if found else "unknown"
+    except Exception:  # noqa: BLE001
+        return "unknown"
+    finally:
+        ATSPI_LOCK.release()
 
 
 def indicator_strips(width: int, height: int, border: int = INDICATOR_BORDER) -> List[Tuple[int, int, int, int]]:
@@ -1189,6 +1679,8 @@ class KeymapReader(threading.Thread):
         # Requests are numbered; each read says the newest it covers.
         self.asked = 0
         self.d: Any = None
+        self._table_lock = threading.Lock()
+        self.tables: Dict[int, Tuple[int, Sequence[Sequence[int]]]] = {}
 
     def request(self) -> int:
         """Ask for a read; returns the number a read covering it carries.
@@ -1207,6 +1699,7 @@ class KeymapReader(threading.Thread):
         info = self.d.display.info
         first = int(info.min_keycode)
         keysyms = self.d.get_keyboard_mapping(first, int(info.max_keycode) - first + 1)
+        self._last_read_table = (first, keysyms)
         xtest, known = input_devices_of(self.d)
         maps = kill_keycode(first, keysyms), self.d.get_modifier_mapping(), xtest, known
         # This connection selects nothing, but X still sends it every
@@ -1216,6 +1709,13 @@ class KeymapReader(threading.Thread):
             self.d.next_event()
         return maps
 
+    def take_table(self, ticket: int) -> Optional[Tuple[int, Sequence[Sequence[int]]]]:
+        with self._table_lock:
+            table = self.tables.get(ticket)
+            for old in [t for t in self.tables if t <= ticket]:
+                self.tables.pop(old, None)
+            return table
+
     def run(self) -> None:
         while True:
             self.wanted.wait()
@@ -1223,7 +1723,13 @@ class KeymapReader(threading.Thread):
             self.wanted.clear()
             ticket = self.asked
             try:
+                self._last_read_table: Optional[Tuple[int, Sequence[Sequence[int]]]] = None
                 code, rows, xtest, known = self.read()
+                if self._last_read_table is not None:
+                    with self._table_lock:
+                        self.tables[ticket] = self._last_read_table
+                        while len(self.tables) > 8:
+                            self.tables.pop(next(iter(self.tables)))
                 self.deliver((ticket, code, rows, xtest, known))
             except (xerror.ConnectionClosedError, BrokenPipeError, ConnectionError):
                 return  # the X server went away; the main connection reports it
@@ -1233,6 +1739,94 @@ class KeymapReader(threading.Thread):
                 # change, the controls thread ignores raw input.
                 time.sleep(KEYMAP_RETRY_S)
                 self.wanted.set()
+
+
+class RecorderWorker(threading.Thread):
+    """Offloads AT-SPI focus classification and record emission from the
+    `Controls` thread so the kill hotkey and Stop button can never be blocked
+    by slow D-Bus peers (H4). Enforces bounded queue, event-age expiry,
+    session-generation isolation (M4), and secret redaction (M2)."""
+
+    def __init__(self) -> None:
+        super().__init__(name="desk-recorder", daemon=True)
+        self.items: "queue.Queue[Tuple[int, float, Dict[str, Any]]]" = queue.Queue(maxsize=RECORD_QUEUE_MAX)
+        self._gen_lock = threading.Lock()
+        self.generation = 0
+
+    def set_generation(self, generation: int) -> None:
+        with self._gen_lock:
+            self.generation = generation
+        # Drain stale queued items from previous generations immediately.
+        while True:
+            try:
+                self.items.get_nowait()
+            except queue.Empty:
+                break
+
+    def current_generation(self) -> int:
+        with self._gen_lock:
+            return self.generation
+
+    def enqueue(self, generation: int, item: Dict[str, Any]) -> None:
+        if generation <= 0 or generation != self.current_generation():
+            return
+        entry = (generation, time.monotonic(), item)
+        try:
+            self.items.put_nowait(entry)
+        except queue.Full:
+            # Drop oldest so fresh events are preferred without blocking Controls.
+            try:
+                self.items.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.items.put_nowait(entry)
+            except queue.Full:
+                pass
+
+    def run(self) -> None:
+        while True:
+            gen, created_at, item = self.items.get()
+            if gen != self.current_generation():
+                continue
+            if time.monotonic() - created_at > RECORD_EVENT_MAX_AGE_S:
+                continue
+            kind = item.get("op")
+            if kind == "direct":
+                payload = item["payload"]
+                if gen == self.current_generation():
+                    emit("record", generation=gen, input=payload)
+            elif kind == "text":
+                expected_pid = item.get("expected_pid")
+                field_secret = focused_field_secret(expected_pid=expected_pid)
+                if gen != self.current_generation():
+                    continue
+                if time.monotonic() - created_at > RECORD_EVENT_MAX_AGE_S:
+                    continue
+                # Never export literal keystrokes when fieldSecret is secret or unknown (M2).
+                text_out = item["text"] if field_secret == "plain" else SECRET_MASK_CHAR
+                emit(
+                    "record",
+                    generation=gen,
+                    input={
+                        "kind": "text",
+                        "text": text_out,
+                        "fieldSecret": field_secret,
+                        "at": item["at"],
+                    },
+                )
+            elif kind == "key":
+                keys: List[str] = item["keys"]
+                expected_pid = item.get("expected_pid")
+                # Printable character chords in secret/unknown fields must not leak characters (M2).
+                has_printable_tail = bool(keys) and len(keys[-1]) == 1
+                if has_printable_tail:
+                    field_secret = focused_field_secret(expected_pid=expected_pid)
+                    if gen != self.current_generation():
+                        continue
+                    if field_secret != "plain":
+                        continue
+                emit("record", generation=gen, input={"kind": "key", "keys": keys, "at": item["at"]})
 
 
 class Controls(threading.Thread):
@@ -1253,18 +1847,31 @@ class Controls(threading.Thread):
         self.root = self.screen.root
         self.width = self.screen.width_in_pixels
         self.height = self.screen.height_in_pixels
-        self.commands: "queue.SimpleQueue[Tuple[Callable[[], Any], queue.SimpleQueue]]" = queue.SimpleQueue()
+        self.commands: "queue.SimpleQueue[Tuple[Callable[[], Any], queue.SimpleQueue, threading.Event]]" = queue.SimpleQueue()
         self.wake_r, self.wake_w = os.pipe()
         self.windows: List[Any] = []
         self.label: Optional[Any] = None
         self.label_text = ""
         self.label_bg: Optional[int] = None
+        self.label_has_stop = False
         self.control_state: Optional[Dict[str, Any]] = None
         self.viewing_state: Optional[Dict[str, Any]] = None
+        self.recording_state: Optional[Dict[str, Any]] = None
+        self.stop_button: Optional[Any] = None
+        self.stop_button_gc: Optional[Any] = None
+        self.stop_button_rect: Optional[Tuple[int, int, int, int]] = None
         self.font: Optional[Any] = None
         self.gc: Optional[Any] = None
         self.next_raise = 0.0
         self.watching = False
+        self.recording = False
+        self.record_gen = 0
+        self.recorder_worker = RecorderWorker()
+        self.recorder_worker.start()
+        self.record_keys: Optional[RecordKeyTracker] = None
+        self.record_clicks = DoubleClickTracker()
+        self.last_record_window: Optional[Tuple[str, str, Optional[str]]] = None
+        self.own_windows_check: Callable[[int], bool] = lambda _wid: False
         self.xi_opcode: Optional[int] = None
         self.xi_version: Tuple[int, int] = (0, 0)
         self.xtest_devices: frozenset = frozenset()
@@ -1287,17 +1894,29 @@ class Controls(threading.Thread):
         self.kill_code = 0
         self.orange = self._colour(INDICATOR_RGB)
         self.purple = self._colour(VIEWING_RGB)
+        self.red = self._colour(RECORDING_RGB)
+        self.red_button = self._colour(RECORDING_BUTTON_RGB)
+        self.atom_net_active_window = self.d.intern_atom("_NET_ACTIVE_WINDOW")
+        self.atom_net_wm_name = self.d.intern_atom("_NET_WM_NAME")
+        self.atom_utf8_string = self.d.intern_atom("UTF8_STRING")
+        self.atom_net_wm_pid = self.d.intern_atom("_NET_WM_PID")
+        self.atom_wm_state = self.d.intern_atom("WM_STATE")
+        self.atom_screensaver_status = self.d.intern_atom("_SCREENSAVER_STATUS")
+        self.atom_lock = self.d.intern_atom("LOCK")
+        self.res_version: Tuple[int, ...] = self._query_res_version()
 
     # -- requests from the main thread -------------------------------------
 
     def call(self, fn: Callable[[], Any]) -> Any:
         """Run `fn` on the controls thread and return its result."""
         done: "queue.SimpleQueue[Tuple[bool, Any]]" = queue.SimpleQueue()
-        self.commands.put((fn, done))
+        cancelled = threading.Event()
+        self.commands.put((fn, done, cancelled))
         os.write(self.wake_w, b"x")
         try:
             ok, value = done.get(timeout=CONTROLS_TIMEOUT_S)
         except queue.Empty:
+            cancelled.set()
             raise offline("the Steward indicator did not answer") from None
         if not ok:
             raise value
@@ -1309,8 +1928,36 @@ class Controls(threading.Thread):
     def show_viewing(self, state: Optional[Dict[str, Any]]) -> None:
         self.call(lambda: self._set_viewing(state))
 
+    def show_recording(self, state: Optional[Dict[str, Any]]) -> None:
+        self.call(lambda: self._set_recording(state))
+
     def watch(self, on: bool) -> None:
         self.call(lambda: self._watch(on))
+
+    def record_start(self, generation: int = 1) -> None:
+        self.call(lambda: self._set_recording_input(True, generation))
+
+    def record_stop(self, generation: Optional[int] = None) -> None:
+        self.call(lambda: self._set_recording_input(False, generation))
+
+    def cleanup(self) -> None:
+        try:
+            self.call(self._cleanup)
+        except Exception:  # noqa: BLE001 - best-effort shutdown cleanup
+            pass
+
+    def _cleanup(self) -> None:
+        if self.recording:
+            try:
+                self._set_recording_input(False, None)
+            except Exception:  # noqa: BLE001
+                self.recording = False
+                self.record_gen = 0
+                self.recorder_worker.set_generation(0)
+        self.control_state = None
+        self.viewing_state = None
+        self.recording_state = None
+        self._hide()
 
     # -- the thread ----------------------------------------------------------
 
@@ -1354,9 +2001,11 @@ class Controls(threading.Thread):
     def _commands(self) -> None:
         while True:
             try:
-                fn, done = self.commands.get_nowait()
+                fn, done, cancelled = self.commands.get_nowait()
             except queue.Empty:
                 return
+            if cancelled.is_set():
+                continue
             try:
                 done.put((True, fn()))
             except Exception as exc:  # noqa: BLE001 - handed back to the caller
@@ -1365,10 +2014,24 @@ class Controls(threading.Thread):
     def _events(self) -> None:
         while self.d.pending_events():
             ev = self.d.next_event()
+            stop_button = getattr(self, "stop_button", None)
+            recording = getattr(self, "recording", False)
             if ev.type == X.KeyPress and ev.detail == self.kill_code and self.kill_code:
                 self._kill()
             elif ev.type == X.Expose and self.label is not None and ev.window.id == self.label.id:
                 self._draw_label()
+            elif ev.type == X.Expose and stop_button is not None and ev.window.id == stop_button.id:
+                self._draw_stop_button()
+            elif ev.type == X.ButtonPress and stop_button is not None and ev.window.id == stop_button.id:
+                self._kill("recording-stop")
+            elif (
+                recording
+                and ev.type == X.PropertyNotify
+                and getattr(ev, "atom", None) == getattr(self, "atom_net_active_window", None)
+                and getattr(ev, "window", None) is not None
+                and ev.window.id == self.root.id
+            ):
+                self._emit_active_window()
             elif ev.type == X.MappingNotify:
                 # Reading the new maps waits for replies, which cannot come
                 # while the main connection holds the server for a scoped
@@ -1385,14 +2048,17 @@ class Controls(threading.Thread):
                     # and re-read the devices off this thread.
                     if self.chord is not None:
                         self.chord.forget()
+                    record_keys = getattr(self, "record_keys", None)
+                    if record_keys is not None:
+                        record_keys.forget()
                     if self.keymap is not None:
                         self.devices_pending = self.keymap.request()
                     continue
                 if self.devices_pending and not self._known_source(data):
                     # A device that came with the change may be a new
                     # master's XTEST device, so it never makes a kill (the
-                    # passive grab still sees the hotkey). Its input still
-                    # pauses a watched session, the safe reading.
+                    # passive grab still sees the hotkey) and is never recorded.
+                    # Its input still pauses a watched session, the safe reading.
                     if self.watching and evtype in (XI_RAW_KEY_PRESS, XI_RAW_BUTTON_PRESS, XI_RAW_MOTION):
                         kind = "keyboard" if evtype == XI_RAW_KEY_PRESS else "pointer"
                         if self.throttle.due(kind):
@@ -1401,12 +2067,15 @@ class Controls(threading.Thread):
                 # The passive grab sees the hotkey unless another client
                 # holds the keyboard; the raw events see it in both cases,
                 # and _kill drops the second report of one press.
-                if self.chord is not None and self.chord.feed(evtype, data, self.xtest_devices):
+                kill_triggered = self.chord is not None and self.chord.feed(evtype, data, self.xtest_devices)
+                if kill_triggered:
                     self._kill()
                 if self.watching:
                     kind = raw_input_kind(evtype, data, self.xtest_devices)
                     if kind is not None and self.throttle.due(kind):
                         emit("input", kind=kind)
+                if recording and not kill_triggered and not self.devices_pending:
+                    self._record_raw_event(evtype, data)
 
     def _known_source(self, data: Any) -> bool:
         """Is a raw event's source a device known before the pending read?"""
@@ -1430,23 +2099,33 @@ class Controls(threading.Thread):
         self.known_devices = known
         if self.chord is not None:
             self.chord = self.chord.remap(code, rows)
+        record_keys = getattr(self, "record_keys", None)
+        table = (
+            self.keymap.take_table(ticket)
+            if self.keymap is not None and hasattr(self.keymap, "take_table")
+            else None
+        )
+        if record_keys is not None and table is not None:
+            self.record_keys = record_keys.remap(table[0], table[1], rows)
         if self.devices_pending and ticket >= self.devices_pending:
             self.devices_pending = 0
             # Keys held on known keyboards during the read stay held; any held
             # on a device now known to be an XTEST device are dropped.
             if self.chord is not None:
                 self.chord.held = {key for key in self.chord.held if key[1] not in xtest}
+            if getattr(self, "record_keys", None) is not None:
+                self.record_keys.held = {key for key in self.record_keys.held if key[1] not in xtest}
 
     def _keymap_read(self, maps: KeymapRead) -> None:
         """From the keymap reader's thread: hand new maps to this one."""
         self.keymaps.put(maps)
         os.write(self.wake_w, b"k")
 
-    def _kill(self) -> None:
+    def _kill(self, source: str = "hotkey") -> None:
         now = time.monotonic()
         if now - self.last_kill >= KILL_REPEAT_S:
             self.last_kill = now
-            emit("kill", source="hotkey")
+            emit("kill", source=source)
 
     # -- the kill hotkey -----------------------------------------------------
 
@@ -1472,6 +2151,12 @@ class Controls(threading.Thread):
     def _kill_chord(self) -> KillChord:
         code = self.d.keysym_to_keycode(XK.string_to_keysym("k"))
         return KillChord(code, self.d.get_modifier_mapping())
+
+    def _record_key_tracker(self) -> RecordKeyTracker:
+        info = self.d.display.info
+        first = int(info.min_keycode)
+        keysyms = self.d.get_keyboard_mapping(first, int(info.max_keycode) - first + 1)
+        return RecordKeyTracker(first, keysyms, self.d.get_modifier_mapping())
 
     def _watch_kill_chord(self) -> None:
         """Select raw key events for the kill hotkey (BOFF-18819), so it is
@@ -1500,17 +2185,253 @@ class Controls(threading.Thread):
         self.xi_opcode = opcode
 
     def _select_raw(self) -> None:
-        """Select the raw events the kill chord and the input watch need."""
+        """Select the raw events the kill chord, input watch and recorder need."""
         mask = 0
         if self.chord is not None:
             mask |= xinput.RawKeyPressMask | xinput.RawKeyReleaseMask
         if self.watching:
             mask |= xinput.RawKeyPressMask | xinput.RawButtonPressMask | xinput.RawMotionMask
+        if getattr(self, "recording", False):
+            mask |= xinput.RawKeyPressMask | xinput.RawKeyReleaseMask | xinput.RawButtonPressMask
         selections = [(xinput.AllMasterDevices, mask)]
-        if self.chord is not None:
+        if self.chord is not None or getattr(self, "recording", False):
             selections.append((xinput.AllDevices, 1 << XI_HIERARCHY_CHANGED))
         self.root.xinput_select_events(selections)
         self.d.sync()
+
+    # -- native recorder (BOFF-19528) ---------------------------------------
+
+    def _query_res_version(self) -> Tuple[int, ...]:
+        if xres is None or not self.d.has_extension("X-Resource"):
+            return ()
+        try:
+            reply = self.d.res_query_version(1, 2)
+            return (int(reply.server_major), int(reply.server_minor))
+        except Exception:  # noqa: BLE001
+            return ()
+
+    def _controls_verified_pid(self, window: Any) -> Optional[int]:
+        if self.res_version >= (1, 2) and xres is not None:
+            try:
+                reply = self.d.res_query_client_ids([(window.id, xres.LocalClientPIDMask)])
+                for item in getattr(reply, "ids", ()):
+                    val = getattr(item, "value", ())
+                    if val and int(val[0]) > 0:
+                        return int(val[0])
+            except Exception:  # noqa: BLE001
+                return None
+            return None
+        try:
+            pid_prop = window.get_full_property(self.atom_net_wm_pid, Xatom.CARDINAL)
+            if pid_prop is not None and len(pid_prop.value) and int(pid_prop.value[0]) > 0:
+                return int(pid_prop.value[0])
+        except xerror.XError:
+            pass
+        return None
+
+    def _controls_locked_or_unknown(self) -> bool:
+        """Fail-closed lock check on the Controls X connection (M2, M11)."""
+        try:
+            status = self.root.get_full_property(self.atom_screensaver_status, X.AnyPropertyType)
+            if status is not None and len(status.value) and int(status.value[0]) == self.atom_lock:
+                return True
+            looked = 0
+            for window in reversed(self.root.query_tree().children):
+                if self.own_windows_check(window.id):
+                    continue
+                try:
+                    if window.get_attributes().map_state != X.IsViewable:
+                        continue
+                    looked += 1
+                    if looked > MAX_TOPLEVELS:
+                        return True  # unknown -> fail closed
+                    geometry = window.get_geometry()
+                    covers = (
+                        geometry.x <= 0
+                        and geometry.y <= 0
+                        and geometry.x + geometry.width >= self.width
+                        and geometry.y + geometry.height >= self.height
+                    )
+                    if not covers:
+                        continue
+                    wm_class = window.get_wm_class()
+                    names = [c.lower() for c in (wm_class or ()) if isinstance(c, str) and c]
+                    if any(n in LOCKER_CLASSES for n in names):
+                        return True
+                except WINDOW_GONE:
+                    continue
+                except xerror.XError:
+                    return True  # unreadable -> fail closed
+            return False
+        except Exception:  # noqa: BLE001
+            return True
+
+    def _focused_pid_for_record(self) -> Optional[int]:
+        try:
+            focus = self.d.get_input_focus().focus
+            if isinstance(focus, int) or focus.id == self.root.id:
+                return None
+            return self._controls_verified_pid(focus)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _set_recording_input(self, on: bool, generation: Optional[int] = None) -> None:
+        if on:
+            self._query_xi()
+            # XI 2.1+ is required so raw event sourceid is defined and reliable for XTEST filtering (M3).
+            if self.xi_version < (2, 1):
+                raise offline("the X server's XInput is older than 2.1, so local input cannot be safely recorded")
+            gen = generation if isinstance(generation, int) and generation > 0 else self.record_gen + 1
+            self.xtest_devices = self._xtest_devices()
+            self.record_keys = self._record_key_tracker()
+            self.record_clicks.reset()
+            self.last_record_window = self._read_active_window_tuple()
+            if self.keymap is None:
+                self.keymap = KeymapReader(self._keymap_read)
+                self.keymap.start()
+            # Drain pre-existing events before enabling recording.
+            prev_recording = self.recording
+            self.recording = False
+            self._events()
+            self.recording = True
+            self.record_gen = gen
+            self.recorder_worker.set_generation(gen)
+            try:
+                self._select_raw()
+                self.root.change_attributes(event_mask=X.PropertyChangeMask)
+                self.d.sync()
+            except Exception:
+                self.recording = prev_recording
+                self.record_gen = 0
+                self.recorder_worker.set_generation(0)
+                raise
+            return
+        # Stop recording (if a specific older generation is named and newer is active, ignore).
+        if generation is not None and self.record_gen and generation < self.record_gen:
+            return
+        self.recording = False
+        self.record_gen = 0
+        self.recorder_worker.set_generation(0)
+        self.record_keys = None
+        self.record_clicks.reset()
+        self.last_record_window = None
+        try:
+            self._select_raw()
+            self.root.change_attributes(event_mask=0)
+            self.d.sync()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _record_raw_event(self, evtype: int, data: Any) -> None:
+        if not isinstance(data, (bytes, bytearray)) or len(data) < RAW_EVENT_HEAD.size:
+            return
+        _master, _time, detail, source = RAW_EVENT_HEAD.unpack_from(bytes(data))
+        # Fail closed on XTEST devices AND any unknown device id (M3).
+        if source in self.xtest_devices or source not in self.known_devices:
+            return
+        # Suspend capture completely while screen is locked or lock state is unknown (M2).
+        if self._controls_locked_or_unknown():
+            return
+        gen = self.record_gen
+        if gen <= 0:
+            return
+        if evtype == XI_RAW_BUTTON_PRESS:
+            button = x11_button_name(detail)
+            if button is None:
+                return
+            try:
+                ptr = self.root.query_pointer()
+                x = max(-MAX_COORD, min(MAX_COORD, int(ptr.root_x)))
+                y = max(-MAX_COORD, min(MAX_COORD, int(ptr.root_y)))
+            except xerror.XError:
+                return
+            btn_rect = getattr(self, "stop_button_rect", None)
+            if btn_rect is not None:
+                bx, by, bw, bh = btn_rect
+                if bx <= x < bx + bw and by <= y < by + bh:
+                    return
+            count = self.record_clicks.record(button, x, y)
+            payload: Dict[str, Any] = {
+                "kind": "pointer",
+                "x": x,
+                "y": y,
+                "button": button,
+                "at": utc_iso_now(),
+            }
+            if count == 2:
+                payload["count"] = 2
+            self.recorder_worker.enqueue(gen, {"op": "direct", "payload": payload})
+            return
+        if evtype in (XI_RAW_KEY_PRESS, XI_RAW_KEY_RELEASE):
+            tracker = getattr(self, "record_keys", None)
+            if tracker is None:
+                return
+            result = tracker.feed(evtype, data, self.xtest_devices)
+            if result is None:
+                return
+            kind, value = result
+            expected_pid = self._focused_pid_for_record()
+            if kind == "key":
+                keys = [clean_display_str(k, 32) for k in value[:8]]
+                keys = [k for k in keys if k]
+                if keys:
+                    self.recorder_worker.enqueue(
+                        gen,
+                        {"op": "key", "keys": keys, "expected_pid": expected_pid, "at": utc_iso_now()},
+                    )
+            elif kind == "text" and isinstance(value, str) and value:
+                # Offload AT-SPI lookup & DR10 masking off Controls thread (H4, M2).
+                self.recorder_worker.enqueue(
+                    gen,
+                    {"op": "text", "text": value, "expected_pid": expected_pid, "at": utc_iso_now()},
+                )
+
+    def _read_active_window_tuple(self) -> Optional[Tuple[str, str, Optional[str]]]:
+        try:
+            prop = self.root.get_full_property(self.atom_net_active_window, Xatom.WINDOW)
+            if prop is None or not len(prop.value) or not prop.value[0]:
+                return None
+            window = self.d.create_resource_object("window", int(prop.value[0]))
+            if window.id == self.root.id:
+                return None
+            wm_class = window.get_wm_class()
+            app_info = app_from_wm_class(wm_class)
+            if app_info is None:
+                return None
+            app = clean_display_str(app_info["name"], MAX_SCOPE_APP)
+            if not app:
+                return None
+            name_prop = window.get_full_property(self.atom_net_wm_name, self.atom_utf8_string)
+            if name_prop is not None:
+                raw_title = name_prop.value
+                title_str = raw_title.decode("utf-8", "replace") if isinstance(raw_title, bytes) else str(raw_title)
+            else:
+                legacy = window.get_wm_name()
+                title_str = legacy.decode("latin-1") if isinstance(legacy, bytes) else (legacy or "")
+            title = clean_display_str(title_str, MAX_WINDOW_TITLE)
+            pid = self._controls_verified_pid(window)
+            proc = read_proc_comm(pid)
+            return (app, title, proc)
+        except xerror.XError:
+            return None
+
+    def _emit_active_window(self) -> None:
+        if self._controls_locked_or_unknown():
+            return
+        gen = self.record_gen
+        if gen <= 0:
+            return
+        current = self._read_active_window_tuple()
+        if current is None or current == self.last_record_window:
+            return
+        self.last_record_window = current
+        app, title, proc = current
+        payload: Dict[str, Any] = {"kind": "window", "app": app, "at": utc_iso_now()}
+        if title:
+            payload["title"] = title
+        if proc:
+            payload["processName"] = proc
+        self.recorder_worker.enqueue(gen, {"op": "direct", "payload": payload})
 
     # -- the indicator -------------------------------------------------------
 
@@ -1521,19 +2442,22 @@ class Controls(threading.Thread):
         except Exception:  # noqa: BLE001 - a read-only colour map
             return self.screen.white_pixel
 
-    def _overlay(self, x: int, y: int, w: int, h: int, bg: int, events: int = 0) -> Any:
+    def _overlay(
+        self, x: int, y: int, w: int, h: int, bg: int, events: int = 0, click_through: bool = True
+    ) -> Any:
         window = self.root.create_window(
             x, y, max(1, w), max(1, h), 0, self.screen.root_depth,
             X.InputOutput, X.CopyFromParent,
             background_pixel=bg, override_redirect=1, event_mask=events,
         )
-        try:
-            from Xlib.ext import shape
+        if click_through:
+            try:
+                from Xlib.ext import shape
 
-            # An empty input region: clicks go through to the app below.
-            window.shape_rectangles(shape.SO.Set, shape.SK.Input, X.Unsorted, 0, 0, [])
-        except Exception:  # noqa: BLE001 - no SHAPE: the strips are thin, the label small
-            pass
+                # An empty input region: clicks go through to the app below.
+                window.shape_rectangles(shape.SO.Set, shape.SK.Input, X.Unsorted, 0, 0, [])
+            except Exception:  # noqa: BLE001 - no SHAPE: the strips are thin, the label small
+                pass
         self.own(window.id, True)
         self.windows.append(window)
         return window
@@ -1554,21 +2478,39 @@ class Controls(threading.Thread):
         self.viewing_state = state
         self._render()
 
+    def _set_recording(self, state: Optional[Dict[str, Any]]) -> None:
+        self.recording_state = state
+        self._render()
+
     def _render(self) -> None:
-        text = overlay_text(self.control_state, self.viewing_state)
+        text = overlay_text(self.control_state, self.viewing_state, self.recording_state)
         if text is None:
             self._hide()
             return
-        if self.viewing_state is not None:
+        is_recording = self.recording_state is not None or (
+            isinstance(self.control_state, dict) and self.control_state.get("mode") == "recording"
+        )
+        is_viewing = self.viewing_state is not None or (
+            isinstance(self.control_state, dict) and self.control_state.get("mode") == "viewing"
+        )
+        if is_recording:
+            bg = self.red
+            fg = self.screen.black_pixel if bg == self.screen.white_pixel else self.screen.white_pixel
+        elif is_viewing:
             bg = self.purple
             fg = self.screen.black_pixel if bg == self.screen.white_pixel else self.screen.white_pixel
         else:
             bg = self.orange
             fg = self.screen.black_pixel
-        self._show(text, bg, fg)
+        self._show(text, bg, fg, show_stop_button=is_recording)
 
-    def _show(self, text: str, bg: int, fg: int) -> None:
-        if self.windows and text == self.label_text and bg == self.label_bg:
+    def _show(self, text: str, bg: int, fg: int, show_stop_button: bool = False) -> None:
+        if (
+            self.windows
+            and text == self.label_text
+            and bg == self.label_bg
+            and show_stop_button == self.label_has_stop
+        ):
             self._raise()
             return
         self._hide()
@@ -1581,20 +2523,46 @@ class Controls(threading.Thread):
             text_h = extents.font_ascent + extents.font_descent
         else:
             text_w, text_h = 7 * len(text), 13
-        w, h = min(self.width, text_w + 24), text_h + 10
-        self.label = self._overlay((self.width - w) // 2, INDICATOR_BORDER, w, h, bg, X.ExposureMask)
+        btn_w = 56 if show_stop_button else 0
+        gap = 4 if show_stop_button else 0
+        w = min(max(1, self.width - btn_w - gap), text_w + 24)
+        h = text_h + 10
+        total_w = w + gap + btn_w
+        start_x = max(0, (self.width - total_w) // 2)
+        self.label = self._overlay(start_x, INDICATOR_BORDER, w, h, bg, X.ExposureMask)
         self.label_text = text
         self.label_bg = bg
+        self.label_has_stop = show_stop_button
         self.gc = self.label.create_gc(
             foreground=fg,
             background=bg,
             **({"font": font} if font is not None else {}),
         )
+        if show_stop_button:
+            btn_x = start_x + w + gap
+            btn_y = INDICATOR_BORDER
+            self.stop_button = self._overlay(
+                btn_x,
+                btn_y,
+                btn_w,
+                h,
+                self.red_button,
+                X.ExposureMask | X.ButtonPressMask,
+                click_through=False,
+            )
+            self.stop_button_rect = (btn_x, btn_y, btn_w, h)
+            self.stop_button_gc = self.stop_button.create_gc(
+                foreground=fg,
+                background=self.red_button,
+                **({"font": font} if font is not None else {}),
+            )
         for window in self.windows:
             window.map()
         self._raise()
         self.d.sync()
         self._draw_label()
+        if show_stop_button:
+            self._draw_stop_button()
 
     def _draw_label(self) -> None:
         if self.label is None or self.gc is None:
@@ -1603,6 +2571,17 @@ class Controls(threading.Thread):
         ascent = font.query().font_ascent if font is not None else 10
         try:
             self.label.draw_text(self.gc, 12, 5 + ascent, self.label_text.encode("ascii"))
+            self.d.flush()
+        except xerror.XError:
+            pass
+
+    def _draw_stop_button(self) -> None:
+        if self.stop_button is None or self.stop_button_gc is None:
+            return
+        font = self.font
+        ascent = font.query().font_ascent if font is not None else 10
+        try:
+            self.stop_button.draw_text(self.stop_button_gc, 12, 5 + ascent, b"Stop")
             self.d.flush()
         except xerror.XError:
             pass
@@ -1626,12 +2605,21 @@ class Controls(threading.Thread):
         self.label = None
         self.label_text = ""
         self.label_bg = None
+        self.label_has_stop = False
+        self.stop_button = None
+        self.stop_button_rect = None
         if self.gc is not None:
             try:
                 self.gc.free()
             except xerror.XError:
                 pass
             self.gc = None
+        if self.stop_button_gc is not None:
+            try:
+                self.stop_button_gc.free()
+            except xerror.XError:
+                pass
+            self.stop_button_gc = None
         self.d.flush()
 
     # -- the input watch -----------------------------------------------------
@@ -1679,6 +2667,8 @@ class DeskServer:
             raise RuntimeError("the X server has no XTEST extension")
         # XShape regions of top-level windows (BOFF-18819); () without SHAPE.
         self.shape_version = self._query_shape_version()
+        # XRes 1.2 for server-verified local client PIDs (H2); () without XRes.
+        self.res_version = self._query_res_version()
         self.atspi_error = load_atspi()
         self.refs: Dict[str, Any] = {}
         # The app scope of the request being handled (BOFF-18156), else None.
@@ -1705,6 +2695,12 @@ class DeskServer:
         # its `w<id>` refs stay unknown, as before desk contract v3 (contract
         # section 2).
         self.window_refs: Dict[int, None] = {}
+        # Active pick_point worker state (BOFF-19528): at most one active grab.
+        self._pick_lock = threading.Lock()
+        self._pick_id: Optional[int] = None
+        self._pick_cancel: Optional[threading.Event] = None
+        self._pick_wake_w: Optional[int] = None
+        self._pick_thread: Optional[threading.Thread] = None
         self._load_keymap()
         # The indicator, kill hotkey and input watch (S-16567). Without a
         # second connection the desk still works; those operations refuse.
@@ -1712,6 +2708,7 @@ class DeskServer:
         self.controls_error: Optional[str] = None
         try:
             self.controls = Controls(self._own_window)
+            self.controls.own_windows_check = lambda wid: wid in self.own_windows
             self.controls.start()
         except Exception as exc:  # noqa: BLE001 - reported per request
             self.controls_error = f"the Steward controls could not start: {str(exc)[:160]}"
@@ -1748,6 +2745,129 @@ class DeskServer:
             raise not_found("on must be true or false")
         self._controls().watch(on)
         return {"watching": on}
+
+    def op_recording(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        state = req.get("state")
+        if state is not None and not isinstance(state, dict):
+            raise not_found("state must be an object or null")
+        self._controls().show_recording(state)
+        return {}
+
+    def op_record_start(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        gen = req.get("generation")
+        if gen is not None and (not isinstance(gen, int) or isinstance(gen, bool) or gen < 1):
+            raise not_found("generation must be a positive integer")
+        self._controls().record_start(gen if gen is not None else 1)
+        return {"recording": True}
+
+    def op_record_stop(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        gen = req.get("generation")
+        if gen is not None and (not isinstance(gen, int) or isinstance(gen, bool) or gen < 1):
+            raise not_found("generation must be a positive integer")
+        self._controls().record_stop(gen)
+        return {"recording": False}
+
+    def cancel_pick(self, pick_id: Optional[int] = None, wait: bool = False) -> None:
+        """Cancel an active pick_point pointer grab; optionally join until ungrab completes (M7)."""
+        with self._pick_lock:
+            if pick_id is not None and self._pick_id != pick_id:
+                return
+            cancel = self._pick_cancel
+            wake_w = self._pick_wake_w
+            thread = self._pick_thread
+        if cancel is not None:
+            cancel.set()
+        if wake_w is not None:
+            try:
+                os.write(wake_w, b"c")
+            except OSError:
+                pass
+        if wait and thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
+
+    def start_pick_point(self, rid: Any, req: Dict[str, Any]) -> None:
+        """Run `pick_point` on a dedicated thread and X connection so `pick_cancel`
+        can be read on stdin and immediately ungrab the pointer."""
+        raw_timeout = req.get("timeoutMs", 60_000)
+        if (
+            not isinstance(raw_timeout, (int, float))
+            or isinstance(raw_timeout, bool)
+            or not math.isfinite(float(raw_timeout))
+            or raw_timeout <= 0
+            or raw_timeout > PICK_TIMEOUT_MAX_MS
+        ):
+            write_line({"id": rid, "ok": True, "point": None})
+            return
+        raw_pick_id = req.get("pickId")
+        pick_id = raw_pick_id if isinstance(raw_pick_id, int) and not isinstance(raw_pick_id, bool) else None
+        timeout_ms = int(min(PICK_TIMEOUT_MAX_MS, max(1, round(float(raw_timeout)))))
+        deadline = time.monotonic() + max(0.001, timeout_ms / 1000.0)
+        with self._pick_lock:
+            if self._pick_thread is not None and self._pick_thread.is_alive():
+                write_line({"id": rid, "ok": True, "point": None})
+                return
+            cancel = threading.Event()
+            wake_r, wake_w = os.pipe()
+            self._pick_id = pick_id
+            self._pick_cancel = cancel
+            self._pick_wake_w = wake_w
+
+            def get_stop_rect() -> Optional[Tuple[int, int, int, int]]:
+                return getattr(self.controls, "stop_button_rect", None) if self.controls is not None else None
+
+            def on_stop() -> None:
+                if self.controls is not None:
+                    self.controls._kill("recording-stop")
+
+            def worker() -> None:
+                point: Optional[Dict[str, Any]] = None
+                try:
+                    point = pick_point_x11(
+                        timeout_ms,
+                        cancel,
+                        wake_r,
+                        deadline=deadline,
+                        get_stop_rect=get_stop_rect,
+                        on_stop=on_stop,
+                    )
+                except Exception:  # noqa: BLE001 - fail closed to null on X failure
+                    point = None
+                finally:
+                    with self._pick_lock:
+                        if self._pick_cancel is cancel:
+                            self._pick_id = None
+                            self._pick_cancel = None
+                            self._pick_wake_w = None
+                            self._pick_thread = None
+                    for fd in (wake_r, wake_w):
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    try:
+                        write_line({"id": rid, "ok": True, "point": point})
+                    except OSError:
+                        pass
+
+            thread = threading.Thread(target=worker, name="desk-pick", daemon=True)
+            self._pick_thread = thread
+            thread.start()
+
+    def op_pick_cancel(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        raw_pick_id = req.get("pickId")
+        pick_id = raw_pick_id if isinstance(raw_pick_id, int) and not isinstance(raw_pick_id, bool) else None
+        self.cancel_pick(pick_id=pick_id, wait=True)
+        return {"cancelled": True}
+
+    def cleanup(self) -> None:
+        """Release all active grabs, recording watches, and overlay windows on exit."""
+        self.cancel_pick()
+        try:
+            self._clear_outline()
+        except Exception:  # noqa: BLE001
+            pass
+        if self.controls is not None:
+            self.controls.cleanup()
 
     # -- keyboard ---------------------------------------------------------
 
@@ -2057,10 +3177,11 @@ class DeskServer:
         return (int(reply.major_version), int(reply.minor_version))
 
     @contextmanager
-    def _grabbed(self) -> Iterator[None]:
+    def _grabbed(self, force: bool = False) -> Iterator[None]:
         """Hold the X server, so no other client can map, move or restack a
-        window between a scope check and the input or image that follows."""
-        if self.scope is None:
+        window between a scope or expectedWindow check and the input or image
+        that follows."""
+        if not force and self.scope is None:
             yield
             return
         self.d.grab_server()
@@ -2218,7 +3339,8 @@ class DeskServer:
             reply["scoped"] = True
         if Atspi is not None:
             try:
-                rects, truncated = secret_rects()
+                with ATSPI_LOCK:
+                    rects, truncated = secret_rects()
                 reply["masked"] = mask_rects(rgb, self.width, self.height, rects)
             except Exception as exc:  # noqa: BLE001 - never return an unmasked frame silently
                 raise offline(f"secret fields could not be located: {str(exc)[:120]}") from None
@@ -2294,7 +3416,8 @@ class DeskServer:
                 text_size += len(name) + 1
             return True
 
-        truncated = walk_showing(visit)
+        with ATSPI_LOCK:
+            truncated = walk_showing(visit)
         self.refs = refs
         return {
             "snapshot": {
@@ -2362,12 +3485,310 @@ class DeskServer:
             )
         return focus
 
+    def _query_res_version(self) -> Tuple[int, ...]:
+        """XRes extension version for server-verified local client PIDs (H2), else ()."""
+        if xres is None or not self.d.has_extension("X-Resource"):
+            return ()
+        try:
+            reply = self.d.res_query_version(1, 2)
+            return (int(reply.server_major), int(reply.server_minor))
+        except Exception:  # noqa: BLE001
+            return ()
+
+    def _verified_pid_of(self, window: Any) -> Optional[int]:
+        """Server-verified local client PID via XRes 1.2 (never trusts client _NET_WM_PID) (H2)."""
+        if self.res_version < (1, 2) or xres is None:
+            return None
+        try:
+            reply = self.d.res_query_client_ids([(window.id, xres.LocalClientPIDMask)])
+            for item in getattr(reply, "ids", ()):
+                val = getattr(item, "value", ())
+                if val and int(val[0]) > 0:
+                    return int(val[0])
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    def _require_no_keyboard_grab(self) -> None:
+        """Refuse while another client holds an active keyboard grab, which would
+        steal XTEST keystrokes even while GetInputFocus names the expected window (H1).
+        Called under XGrabServer so no grab can slip in between probe and injection."""
+        status = self.root.grab_keyboard(False, X.GrabModeSync, X.GrabModeAsync, X.CurrentTime)
+        if status == X.GrabSuccess:
+            self.d.ungrab_keyboard(X.CurrentTime)
+            self.d.sync()
+            return
+        raise unexpected_window(
+            "another client holds an active keyboard grab, so bound keystrokes cannot be safely delivered",
+            {"reason": "keyboard_grabbed"},
+        )
+
+    def _canonical_client(self, window: Any) -> Any:
+        """Resolve a window, focused child, or WM frame to its canonical top-level client X window (M10)."""
+        if window is None or window.id == self.root.id:
+            return None
+        try:
+            cur = window
+            for _ in range(MAX_ANCESTORS):
+                if cur is None or cur.id == self.root.id:
+                    break
+                if cur.get_wm_class():
+                    return cur
+                parent = cur.query_tree().parent
+                cur = None if isinstance(parent, int) else parent
+            return self._client_in_frame(window)
+        except xerror.XError:
+            return None
+
+    def _window_identity(
+        self, window: Any, verified_pid_only: bool = False
+    ) -> Optional[Dict[str, Any]]:
+        """Live identity of an X client window.
+
+        When `verified_pid_only=True` (used for `expectedWindow`), uses ONLY XRes 1.2
+        server-verified PID (never client-controlled `_NET_WM_PID`) and keeps raw
+        unclipped strings plus canonical client XID for exact non-lossy matching (H2, M10)."""
+        client = self._canonical_client(window)
+        if client is None:
+            return None
+        try:
+            wm_class = client.get_wm_class()
+            app_info = app_from_wm_class(wm_class)
+            if app_info is None:
+                return None
+            raw_title = self._title(client)
+            pid = self._verified_pid_of(client) if verified_pid_only else (self._verified_pid_of(client) or self._pid_of(client))
+            proc = read_proc_comm(pid)
+            raw_class = wm_class[-1].strip() if wm_class and isinstance(wm_class[-1], str) else ""
+            raw_inst = wm_class[0].strip() if wm_class and isinstance(wm_class[0], str) else ""
+            raw_app = raw_class or raw_inst
+            return {
+                "xid": client.id,
+                "pid": pid,
+                "app": raw_app or None,
+                "instance": raw_inst or None,
+                "className": raw_class or None,
+                "title": raw_title.strip() or None,
+                "processName": proc,
+            }
+        except xerror.XError:
+            return None
+
+    def _active_window_identity(self, verified_pid_only: bool = False) -> Optional[Dict[str, Any]]:
+        """Identity of EWMH _NET_ACTIVE_WINDOW (or input focus when no WM sets it)."""
+        return self._window_identity(self._active_window(), verified_pid_only=verified_pid_only)
+
+    def _focus_window_identity(self, verified_pid_only: bool = False) -> Optional[Dict[str, Any]]:
+        """Identity of the real X input focus window (where XTEST keystrokes go)."""
+        focus = self.d.get_input_focus().focus
+        if isinstance(focus, int) or focus.id == self.root.id:
+            return None
+        return self._window_identity(focus, verified_pid_only=verified_pid_only)
+
+    def _lock_state(self) -> Tuple[str, Optional[str]]:
+        """Fail-closed screen-lock status: ('unlocked', None) | ('locked', name) | ('unknown', reason) (M11)."""
+        try:
+            status = self.root.get_full_property(self.atom("_SCREENSAVER_STATUS"), X.AnyPropertyType)
+            if status is not None and len(status.value) and int(status.value[0]) == self.atom("LOCK"):
+                return ("locked", "xscreensaver")
+            looked = 0
+            for window in reversed(self.root.query_tree().children):
+                if window.id in self.own_windows:
+                    continue
+                try:
+                    if window.get_attributes().map_state != X.IsViewable:
+                        continue
+                    looked += 1
+                    if looked > MAX_TOPLEVELS:
+                        return ("unknown", "too many windows to verify lock state")
+                    geometry = window.get_geometry()
+                    covers = (
+                        geometry.x <= 0
+                        and geometry.y <= 0
+                        and geometry.x + geometry.width >= self.width
+                        and geometry.y + geometry.height >= self.height
+                    )
+                    if not covers:
+                        continue
+                    client = self._client_of(window)
+                    wm_class = client.get_wm_class() if client is not None else None
+                except WINDOW_GONE:
+                    continue
+                except xerror.XError:
+                    return ("unknown", "a top-level window could not be read")
+                names = [c.lower() for c in (wm_class or ()) if isinstance(c, str) and c]
+                locker = next((n for n in names if n in LOCKER_CLASSES), None)
+                if locker is not None:
+                    return ("locked", locker)
+            return ("unlocked", None)
+        except Exception:  # noqa: BLE001
+            return ("unknown", "lock state could not be verified")
+
+    def _require_unlocked_for_expected(self) -> None:
+        state, detail = self._lock_state()
+        if state == "locked":
+            raise unexpected_window(f"the screen is locked ({clip(detail, 60)})", {"reason": "locked"})
+        if state != "unlocked":
+            raise unexpected_window(
+                f"screen lock state cannot be verified ({clip(detail, 60)})",
+                {"reason": "lock_unknown"},
+            )
+
+    def _pointer_clients(self, x: int, y: int) -> List[Optional[Any]]:
+        """Every client window that could receive a pointer click at `(x, y)` (M9),
+        respecting InputOnly windows, XShape bounding/input regions, and DoubtfulRegion.
+        None stands for a non-client window or the desktop."""
+        children = self.root.query_tree().children
+        if len(children) > MAX_ROOT_CHILDREN:
+            raise unexpected_window("too many windows on screen to verify pointer recipient")
+        clients: List[Optional[Any]] = []
+        looked = 0
+        for window in reversed(children):
+            if window.id in self.own_windows:
+                continue
+            try:
+                attrs = window.get_attributes()
+                if attrs.map_state != X.IsViewable:
+                    continue
+                looked += 1
+                if looked > MAX_TOPLEVELS:
+                    raise unexpected_window("too many viewable windows on screen to verify pointer recipient")
+                geometry = window.get_geometry()
+                border = geometry.border_width
+                box = (geometry.x, geometry.y, geometry.width + 2 * border, geometry.height + 2 * border)
+                lx, ly, lw, lh = box
+                if not (lx <= x < lx + lw and ly <= y < ly + lh):
+                    continue
+                bounding, pointer = self._shape_regions(window, geometry, box)
+                if not in_region(bounding, x, y):
+                    continue
+                client = self._client_of(window)
+            except WINDOW_GONE:
+                continue
+            except xerror.XError:
+                raise unexpected_window("a window at the target point could not be read") from None
+            if isinstance(pointer, DoubtfulRegion):
+                clients.append(client)
+                if in_region(pointer, x, y):
+                    return clients
+                continue
+            if in_region(pointer, x, y):
+                clients.append(client)
+                return clients
+        clients.append(None)
+        return clients
+
+    def _require_expected_window(
+        self, expected: Dict[str, str], pinned_xid: Optional[int] = None
+    ) -> int:
+        """Verify unlock state, no active keyboard grab, canonical active == focus (== pinned XID),
+        and server-verified identity matching `expectedWindow` (H1, H2, M10, M11)."""
+        self._require_unlocked_for_expected()
+        self._require_no_keyboard_grab()
+        active = self._active_window_identity(verified_pid_only=True)
+        active_reason = window_matches_expected(expected, active)
+        if active_reason is not None or active is None:
+            raise unexpected_window(f"active window mismatch: {active_reason or 'no active window'}")
+        focus = self._focus_window_identity(verified_pid_only=True)
+        focus_reason = window_matches_expected(expected, focus)
+        if focus_reason is not None or focus is None:
+            raise unexpected_window(f"focused window mismatch: {focus_reason or 'no focused window'}")
+        if active["xid"] != focus["xid"]:
+            raise unexpected_window("active window and keyboard focus belong to different windows")
+        if pinned_xid is not None and focus["xid"] != pinned_xid:
+            raise unexpected_window("focused window changed away from the bound window")
+        return int(focus["xid"])
+
+    def _require_pointer_expected(
+        self,
+        expected: Dict[str, str],
+        point: Tuple[int, int],
+        pinned_xid: Optional[int] = None,
+        expected_acc_pid: Optional[int] = None,
+    ) -> int:
+        """Verify inside XGrabServer (with zero D-Bus calls!) that no client holds a
+        pointer grab and EVERY possible pointer recipient at `point` is one canonical
+        client matching `expectedWindow`, `pinned_xid`, and `expected_acc_pid` (M9, M14)."""
+        self._require_unlocked_for_expected()
+        try:
+            self._require_no_pointer_grab()
+        except OpError as exc:
+            raise unexpected_window(exc.message, {"reason": "pointer_grabbed"}) from None
+        recipients = self._pointer_clients(*point)
+        resolved_xid: Optional[int] = None
+        for client in recipients:
+            ident = self._window_identity(client, verified_pid_only=True)
+            reason = window_matches_expected(expected, ident)
+            if reason is not None or ident is None:
+                raise unexpected_window(f"target window mismatch: {reason or 'no window at target'}")
+            xid = int(ident["xid"])
+            if resolved_xid is None:
+                resolved_xid = xid
+            elif resolved_xid != xid:
+                raise unexpected_window("pointer target sits on an ambiguous window boundary")
+            if pinned_xid is not None and xid != pinned_xid:
+                raise unexpected_window("target window is covered by another window")
+            if expected_acc_pid is not None and ident.get("pid") != expected_acc_pid:
+                raise unexpected_window("target element is covered by another process")
+        if resolved_xid is None:
+            raise unexpected_window("no verified window at target point")
+        return resolved_xid
+
     def op_type(self, req: Dict[str, Any]) -> Dict[str, Any]:
         text = str(req["text"])
         keysyms = [char_keysym(c) for c in text]
+        expected = parse_expected_window(req["expectedWindow"]) if "expectedWindow" in req else None
+        pinned_xid: Optional[int] = None
+        if expected is not None:
+            self._require_unlocked_for_expected()
         if req.get("target"):
-            x, y = self._scoped_point(req["target"])
-            with self._grabbed():
+            target = req["target"]
+            expected_acc_pid: Optional[int] = None
+            target_xid: Optional[int] = None
+            if expected is not None:
+                # Resolve target ownership BEFORE taking XGrabServer (zero D-Bus inside grab, M9, M14).
+                kind = target.get("by")
+                if kind == "window":
+                    win = self._find_window(str(target["app"]), target.get("title"))
+                    ident = self._window_identity(win, verified_pid_only=True)
+                    reason = window_matches_expected(expected, ident)
+                    if reason is not None or ident is None:
+                        raise unexpected_window(f"target window mismatch: {reason or 'no window'}")
+                    target_xid = int(ident["xid"])
+                    if self.scope is not None:
+                        self._require_window_in_scope(win)
+                    x, y = self._window_point(win)
+                elif kind == "ref":
+                    ref = str(target["ref"])
+                    if WINDOW_REF.fullmatch(ref):
+                        win = self._window_of_ref(ref)
+                        ident = self._window_identity(win, verified_pid_only=True)
+                        reason = window_matches_expected(expected, ident)
+                        if reason is not None or ident is None:
+                            raise unexpected_window(f"target window mismatch: {reason or 'no window'}")
+                        target_xid = int(ident["xid"])
+                        x, y = self._window_point(win)
+                    else:
+                        acc = self.refs.get(ref)
+                        if acc is None:
+                            raise not_found(f"ref {ref} is unknown; take a snapshot first", 0)
+                        with ATSPI_LOCK:
+                            try:
+                                expected_acc_pid = _process_id(acc.get_application())
+                            except Exception:  # noqa: BLE001
+                                expected_acc_pid = None
+                        if expected_acc_pid is None:
+                            raise unexpected_window("target element owner process could not be verified")
+                        x, y = self._scoped_point(target)
+                else:
+                    x, y = self._scoped_point(target)
+            else:
+                x, y = self._scoped_point(target)
+            with self._grabbed(force=expected is not None):
+                if expected is not None:
+                    pinned_xid = self._require_pointer_expected(
+                        expected, (x, y), pinned_xid=target_xid, expected_acc_pid=expected_acc_pid
+                    )
                 self._require_at(x, y)
                 clicked = self._layer_app(x, y) if self.scope is not None else None
                 self._move(x, y)
@@ -2376,19 +3797,44 @@ class DeskServer:
             # then, which must be approved and must not change while typing.
             self._front_after_click(clicked)
             focus = self._focus_after_click(clicked)
+            if expected is not None:
+                deadline = time.monotonic() + WINDOW_SETTLE_S
+                while time.monotonic() < deadline:
+                    if self._lock_state()[0] != "unlocked":
+                        break
+                    act_id = self._active_window_identity(verified_pid_only=True)
+                    foc_id = self._focus_window_identity(verified_pid_only=True)
+                    if (
+                        act_id is not None
+                        and foc_id is not None
+                        and act_id["xid"] == foc_id["xid"] == pinned_xid
+                        and window_matches_expected(expected, foc_id) is None
+                    ):
+                        break
+                    time.sleep(WINDOW_SETTLE_STEP_S)
+                with self._grabbed(force=True):
+                    pinned_xid = self._require_expected_window(expected, pinned_xid=pinned_xid)
         else:
             self._check_front(None)
             focus = self._check_keys(None)
+            if expected is not None:
+                with self._grabbed(force=True):
+                    pinned_xid = self._require_expected_window(expected)
         # The recipient is fixed before any remap. Every character is then
         # checked against it with the server held, after its keys were
         # remapped, and injected before the server is let go: no focus change
-        # can slip between check and key.
+        # or keyboard grab can slip between check and key.
+        if not keysyms:
+            return {"typed": 0}
         for segment in self._segments(keysyms):
             remapped = self._remap(list(dict.fromkeys(k for k in segment if k not in self.keymap)))
             try:
                 for keysym in segment:
                     code, index = self._code_of(keysym, remapped)
-                    with self._grabbed():
+                    with self._grabbed(force=expected is not None):
+                        if expected is not None:
+                            # Lock + keyboard grab + canonical window check BEFORE scope check (M11).
+                            pinned_xid = self._require_expected_window(expected, pinned_xid=pinned_xid)
                         focus = self._check_keys(focus)
                         self._tap(code, index, shift_held=False)
                         self.d.sync()
@@ -2965,21 +4411,90 @@ class DeskServer:
             return "window", window
         raise unsupported("this desk resolves ref, point and window targets only")
 
-    def _require_acc_in_scope(self, acc: Any) -> None:
-        """An element may be read or outlined only when its process owns a
-        window of an approved app (BOFF-18156)."""
-        assert self.scope is not None
+    def _acc_top_frame_title(self, acc: Any) -> Optional[str]:
+        """Title of `acc`'s owning AT-SPI top-level frame/window, or None."""
+        cur = acc
+        for _ in range(MAX_TREE_DEPTH):
+            if cur is None:
+                return None
+            try:
+                if role_name(cur) in WINDOW_ROLES:
+                    return (cur.get_name() or "").strip() or None
+                cur = cur.get_parent()
+            except Exception:  # noqa: BLE001
+                return None
+        return None
+
+    def _window_for_acc(self, acc: Any, box: Optional[Tuple[int, int, int, int]] = None) -> Any:
+        """Correlate an AT-SPI accessible to ONE verified owning X client window (M12).
+
+        Returns None when ownership is ambiguous or cannot be proven (never falls
+        back to an arbitrary window of the same PID or an unverified PID)."""
         try:
             pid = _process_id(acc.get_application())
-        except Exception:  # noqa: BLE001 - no application: not provably approved
+        except Exception:  # noqa: BLE001
             pid = None
-        if pid is not None:
-            for layer in self._layers():
-                if layer[5] == pid and scope_allows(self.scope, layer[4]):
-                    return
+        if pid is None:
+            return None
+        frame_title = self._acc_top_frame_title(acc)
+        if box is not None:
+            cx = min(max(box[0] + box[2] // 2, 0), self.width - 1)
+            cy = min(max(box[1] + box[3] // 2, 0), self.height - 1)
+            try:
+                at_point = self._client_at(cx, cy)
+                win_pid = self._verified_pid_of(at_point) or self._pid_of(at_point)
+                if win_pid == pid and (
+                    frame_title is None or self._title(at_point).strip() == frame_title
+                ):
+                    return at_point
+            except OpError:
+                pass
+        same_pid = []
+        for window in self._client_windows():
+            try:
+                win_pid = self._verified_pid_of(window) or self._pid_of(window)
+                if win_pid == pid:
+                    same_pid.append(window)
+            except xerror.XError:
+                continue
+        if len(same_pid) == 1:
+            return same_pid[0]
+        if frame_title is not None:
+            exact = [w for w in same_pid if self._title(w).strip() == frame_title]
+            if len(exact) == 1:
+                return exact[0]
+        return None
+
+    def _require_acc_in_scope(self, acc: Any) -> None:
+        """An element may be read or outlined only when its correlated owning window
+        belongs to an approved app (BOFF-18156, M12)."""
+        assert self.scope is not None
+        try:
+            box = _extents(acc)
+        except Exception:  # noqa: BLE001
+            box = None
+        owner = self._window_for_acc(acc, box)
+        if owner is not None:
+            self._require_window_in_scope(owner)
+            return
         raise refused(f"app '{describe_app(None)}' is not on the allow list")
 
-    def _acc_match(self, ref: str, acc: Any) -> Dict[str, Any]:
+    def _match_window_meta(self, window: Any) -> Optional[Dict[str, str]]:
+        """Sanitized EWMH / WM_CLASS metadata for `DeskMatch.window` (`{app, title, processName, className}`)."""
+        ident = self._window_identity(window, verified_pid_only=False)
+        if ident is None:
+            return None
+        limits = {"app": MAX_SCOPE_APP, "title": MAX_WINDOW_TITLE, "processName": 64, "className": 256}
+        meta: Dict[str, str] = {}
+        for key, limit in limits.items():
+            val = ident.get(key)
+            if isinstance(val, str) and val:
+                cleaned = clean_display_str(val, limit)
+                if cleaned:
+                    meta[key] = cleaned
+        return meta or None
+
+    def _acc_match(self, ref: str, acc: Any, window: Any = None) -> Dict[str, Any]:
         states = _states(acc)
         box = _extents(acc)
         if box is None:
@@ -2994,6 +4509,13 @@ class DeskServer:
         name = clip(acc.get_name(), MAX_NAME)
         if name:
             match["name"] = name
+        owner = window if window is not None else self._window_for_acc(acc, box)
+        if owner is not None:
+            if self.scope is not None:
+                self._require_window_in_scope(owner)
+            meta = self._match_window_meta(owner)
+            if meta:
+                match["window"] = meta
         return match
 
     def _window_match(self, window: Any) -> Dict[str, Any]:
@@ -3010,7 +4532,123 @@ class DeskServer:
         wm_class = window.get_wm_class()
         if wm_class and wm_class[-1]:
             match["className"] = clip(wm_class[-1], MAX_NAME)
+        meta = self._match_window_meta(window)
+        if meta:
+            match["window"] = meta
         return match
+
+    def _register_ref(self, acc: Any) -> str:
+        """Store `acc` in the bounded ref cache (`MAX_REFS`), evicting oldest entries (M13)."""
+        existing = self._ref_for(acc, {})
+        if existing:
+            return existing
+        seq = getattr(self, "_ref_seq", len(self.refs)) + 1
+        self._ref_seq = seq
+        ref = f"e{seq}"
+        self.refs[ref] = acc
+        while len(self.refs) > MAX_REFS:
+            self.refs.pop(next(iter(self.refs)), None)
+        return ref
+
+    def _acc_at_point(
+        self, x: int, y: int, pid: Optional[int], window_title: Optional[str] = None
+    ) -> Optional[Any]:
+        """Deepest showing AT-SPI accessible containing `(x, y)` inside `pid`'s
+        matching window frame (M12), if any."""
+        if Atspi is None or pid is None:
+            return None
+        best: Optional[Tuple[int, Any]] = None
+        wanted_title = window_title.strip() if isinstance(window_title, str) and window_title.strip() else None
+
+        def visit(node: Any, role: str, _name: str, _app: str, title: str, npid: Optional[int]) -> bool:
+            nonlocal best
+            if npid != pid:
+                return True
+            if wanted_title is not None and title.strip() and title.strip() != wanted_title:
+                return True
+            if role not in INTERACTIVE_ROLES and role not in READABLE_ROLES:
+                return True
+            box = _extents(node)
+            if box is None:
+                return True
+            bx, by, bw, bh = box
+            if bx <= x < bx + bw and by <= y < by + bh:
+                area = bw * bh
+                if best is None or area <= best[0]:
+                    best = (area, node)
+            return True
+
+        with ATSPI_LOCK:
+            walk_showing(visit, max_nodes=MAX_NODES)
+        return best[1] if best is not None else None
+
+    def op_find(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        max_matches = req.get("max", FIND_MAX_DEFAULT)
+        if (
+            not isinstance(max_matches, int)
+            or isinstance(max_matches, bool)
+            or not 1 <= max_matches <= FIND_MAX
+        ):
+            raise not_found(f"max must be 1 to {FIND_MAX}")
+        target = req["target"]
+        kind = target.get("by")
+        if kind == "window":
+            app = str(target["app"])
+            title = target.get("title")
+            self._require_app_in_scope(app)
+            windows = self._matching_windows(app, None if title is None else str(title))
+            allowed = []
+            for window in windows:
+                self._require_window_in_scope(window)
+                allowed.append(window)
+            truncated = len(allowed) > max_matches
+            chosen = allowed[:max_matches]
+            matches = [self._window_match(w) for w in chosen]
+            for w in chosen:
+                self._issue_window_ref(w)
+            return {"matches": matches, "truncated": truncated}
+        if kind == "ref":
+            try:
+                resolved_kind, found = self._resolve(target)
+            except OpError as exc:
+                if exc.code == "TARGET_NOT_FOUND":
+                    return {"matches": [], "truncated": False}
+                raise
+            if resolved_kind == "acc":
+                try:
+                    with ATSPI_LOCK:
+                        match = self._acc_match(self._ref_for(found, target), found)
+                except OpError as exc:
+                    if exc.code == "TARGET_NOT_FOUND":
+                        return {"matches": [], "truncated": False}
+                    raise
+                except Exception:  # noqa: BLE001 - element went away
+                    return {"matches": [], "truncated": False}
+                return {"matches": [match], "truncated": False}
+            self._issue_window_ref(found)
+            return {"matches": [self._window_match(found)], "truncated": False}
+        if kind == "point":
+            x, y = int(target["x"]), int(target["y"])
+            try:
+                window = self._client_at(x, y)
+            except OpError as exc:
+                if exc.code == "TARGET_NOT_FOUND":
+                    return {"matches": [], "truncated": False}
+                raise
+            self._require_window_in_scope(window)
+            pid = self._verified_pid_of(window) or self._pid_of(window)
+            acc = self._acc_at_point(x, y, pid, window_title=self._title(window))
+            if acc is not None:
+                ref = self._register_ref(acc)
+                try:
+                    with ATSPI_LOCK:
+                        match = self._acc_match(ref, acc, window=window)
+                    return {"matches": [match], "truncated": False}
+                except Exception:  # noqa: BLE001 - fall back to window match
+                    pass
+            self._issue_window_ref(window)
+            return {"matches": [self._window_match(window)], "truncated": False}
+        raise unsupported("this desk resolves ref, point and window targets only")
 
     def _ref_for(self, acc: Any, target: Dict[str, Any]) -> str:
         if target.get("by") == "ref":
@@ -3300,67 +4938,68 @@ class DeskServer:
             if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= top:
                 raise not_found(f"{label} must be 1 to {top}")
         names = self._attribute_names(req)
-        roots, xwin = self._tree_roots(req)
         scope = self.scope
         layers = self._layers() if scope is not None else []
         refs: Dict[str, Any] = {}
         nodes: List[Dict[str, Any]] = []
         truncated = False
         visited = 0
-        for root, pid in roots:
-            # (node, depth, nearest included ancestor's ref)
-            stack: List[Tuple[Any, int, Optional[str]]] = [(root, 0, None)]
-            while stack:
-                node, depth, parent_ref = stack.pop()
-                visited += 1
-                if visited > MAX_MASK_NODES:
-                    truncated = True
-                    break
-                try:
-                    states = _states(node)
-                    if not _has(states, "SHOWING") or _has(states, "DEFUNCT"):
-                        continue
-                    box = _extents(node)
-                    ref = parent_ref
-                    if box is not None and (scope is None or element_in_scope(layers, scope, box, pid)):
-                        if len(nodes) >= max_nodes:
-                            truncated = True
-                            break
-                        ref = f"e{len(nodes) + 1}"
-                        role = role_name(node)
-                        name = clip(node.get_name(), MAX_NAME)
-                        entry: Dict[str, Any] = {
-                            "ref": ref,
-                            "role": role,
-                            "enabled": _has(states, "ENABLED") and _has(states, "SENSITIVE"),
-                            "visible": True,
-                            "bounds": {"x": box[0], "y": box[1], "w": box[2], "h": box[3]},
-                            "depth": depth,
-                        }
-                        if name:
-                            entry["name"] = name
-                        if parent_ref is not None:
-                            entry["parentRef"] = parent_ref
-                        if role in VALUE_ROLES and not _is_secret(node, role, name):
-                            value = _text_of(node)
-                            if value:
-                                entry["value"] = clip(value, MAX_VALUE)
-                        if names is not None:
-                            # Only the asked-for AT-SPI attributes (contract v3 section 5.2).
-                            entry["attributes"] = self._acc_attributes(node, names)
-                        nodes.append(entry)
-                        refs[ref] = node
-                    if depth >= depth_limit - 1:
-                        continue
-                    total = node.get_child_count()
-                    if total > MAX_CHILDREN:
+        with ATSPI_LOCK:
+            roots, xwin = self._tree_roots(req)
+            for root, pid in roots:
+                # (node, depth, nearest included ancestor's ref)
+                stack: List[Tuple[Any, int, Optional[str]]] = [(root, 0, None)]
+                while stack:
+                    node, depth, parent_ref = stack.pop()
+                    visited += 1
+                    if visited > MAX_MASK_NODES:
                         truncated = True
-                    children = [node.get_child_at_index(i) for i in range(min(total, MAX_CHILDREN))]
-                except Exception:  # noqa: BLE001 - nodes vanish while we walk
-                    continue
-                stack.extend((c, depth + 1, ref) for c in reversed(children) if c is not None)
-            if truncated:
-                break
+                        break
+                    try:
+                        states = _states(node)
+                        if not _has(states, "SHOWING") or _has(states, "DEFUNCT"):
+                            continue
+                        box = _extents(node)
+                        ref = parent_ref
+                        if box is not None and (scope is None or element_in_scope(layers, scope, box, pid)):
+                            if len(nodes) >= max_nodes:
+                                truncated = True
+                                break
+                            ref = f"e{len(nodes) + 1}"
+                            role = role_name(node)
+                            name = clip(node.get_name(), MAX_NAME)
+                            entry: Dict[str, Any] = {
+                                "ref": ref,
+                                "role": role,
+                                "enabled": _has(states, "ENABLED") and _has(states, "SENSITIVE"),
+                                "visible": True,
+                                "bounds": {"x": box[0], "y": box[1], "w": box[2], "h": box[3]},
+                                "depth": depth,
+                            }
+                            if name:
+                                entry["name"] = name
+                            if parent_ref is not None:
+                                entry["parentRef"] = parent_ref
+                            if role in VALUE_ROLES and not _is_secret(node, role, name):
+                                value = _text_of(node)
+                                if value:
+                                    entry["value"] = clip(value, MAX_VALUE)
+                            if names is not None:
+                                # Only the asked-for AT-SPI attributes (contract v3 section 5.2).
+                                entry["attributes"] = self._acc_attributes(node, names)
+                            nodes.append(entry)
+                            refs[ref] = node
+                        if depth >= depth_limit - 1:
+                            continue
+                        total = node.get_child_count()
+                        if total > MAX_CHILDREN:
+                            truncated = True
+                        children = [node.get_child_at_index(i) for i in range(min(total, MAX_CHILDREN))]
+                    except Exception:  # noqa: BLE001 - nodes vanish while we walk
+                        continue
+                    stack.extend((c, depth + 1, ref) for c in reversed(children) if c is not None)
+                if truncated:
+                    break
         self.refs = refs
         reply: Dict[str, Any] = {"nodes": nodes, "truncated": truncated}
         if xwin is not None:
@@ -3484,17 +5123,22 @@ class DeskServer:
         "list_windows": op_list_windows,
         "close_app": op_close_app,
         "window_state": op_window_state,
+        "find": op_find,
         "get": op_get,
         "highlight": op_highlight,
         "tree": op_tree,
         "indicator": op_indicator,
         "viewing": op_viewing,
+        "recording": op_recording,
         "watch_input": op_watch_input,
+        "record_start": op_record_start,
+        "record_stop": op_record_stop,
+        "pick_cancel": op_pick_cancel,
     }
 
     # Contract v3 operations: refused while the screen is locked (section 9).
     # The version 2 operations keep their behaviour.
-    V3_OPS = frozenset({"list_windows", "close_app", "window_state", "get", "highlight", "tree"})
+    V3_OPS = frozenset({"find", "list_windows", "close_app", "window_state", "get", "highlight", "tree"})
 
     def handle(self, req: Dict[str, Any]) -> Dict[str, Any]:
         name = str(req.get("op"))
@@ -3510,6 +5154,248 @@ class DeskServer:
             raise not_found(f"malformed request: {str(exc)[:120]}") from None
         finally:
             self.scope = None
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def pick_point_on_display(
+    d: Any,
+    timeout_ms: int,
+    cancel: threading.Event,
+    wake_r: Optional[int] = None,
+    clock: Callable[[], float] = time.monotonic,
+    deadline: Optional[float] = None,
+    get_stop_rect: Optional[Callable[[], Optional[Tuple[int, int, int, int]]]] = None,
+    on_stop: Optional[Callable[[], None]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Active pointer grab (`XGrabPointer`) with crosshair cursor that swallows
+    the next physical click (`ButtonPress` + matching `ButtonRelease`) so the
+    target X11 app never receives either event (M6, M7, M8).
+
+    - Ignores XTEST synthetic clicks when XI2 is available.
+    - Clicking the recording Stop button triggers `on_stop()` and cancels the pick.
+    - Returns coordinates ONLY after consuming the matching `ButtonRelease` (and
+      drains any pressed buttons briefly on Escape/cancel/timeout before ungrabbing).
+    - ALWAYS calls `XUngrabPointer` in `finally`."""
+    end_at = deadline if deadline is not None else clock() + max(0.001, timeout_ms / 1000.0)
+    if cancel.is_set() or clock() >= end_at:
+        return None
+    root = d.screen().root
+    cursor_font: Any = None
+    cursor: Any = X.NONE
+    grabbed_pointer = False
+    grabbed_esc = False
+    esc_code = 0
+    xi_opcode: Optional[int] = None
+    xtest_devices: frozenset = frozenset()
+    try:
+        try:
+            if d.has_extension("XInputExtension"):
+                op = d.query_extension("XInputExtension").major_opcode
+                ver = xinput.XIQueryVersion(display=d.display, opcode=op, major_version=2, minor_version=2)
+                if (int(ver.major_version), int(ver.minor_version)) >= (2, 1):
+                    xi_opcode = op
+                    xtest_devices, _known = input_devices_of(d)
+                    root.xinput_select_events([(xinput.AllMasterDevices, xinput.RawButtonPressMask)])
+        except Exception:  # noqa: BLE001 - unit-test fake display or no XI2
+            xi_opcode = None
+            xtest_devices = frozenset()
+        try:
+            cursor_font = d.open_font("cursor")
+            cursor = cursor_font.create_glyph_cursor(
+                cursor_font,
+                XC_CROSSHAIR,
+                XC_CROSSHAIR + 1,
+                (0, 0, 0),
+                (65535, 65535, 65535),
+            )
+        except Exception:  # noqa: BLE001 - minimal X server without cursor font
+            cursor = X.NONE
+        status = root.grab_pointer(
+            False,
+            X.ButtonPressMask | X.ButtonReleaseMask,
+            X.GrabModeAsync,
+            X.GrabModeAsync,
+            X.NONE,
+            cursor,
+            X.CurrentTime,
+        )
+        if status != X.GrabSuccess:
+            return None
+        grabbed_pointer = True
+        try:
+            esc_code = d.keysym_to_keycode(XK.string_to_keysym("Escape"))
+            if esc_code:
+                catch = xerror.CatchError(xerror.BadAccess)
+                for extra in (0, X.LockMask, X.Mod2Mask, X.LockMask | X.Mod2Mask):
+                    root.grab_key(esc_code, extra, False, X.GrabModeAsync, X.GrabModeAsync, onerror=catch)
+                d.sync()
+                if not catch.get_error():
+                    grabbed_esc = True
+        except Exception:  # noqa: BLE001 - escape grab optional if taken
+            grabbed_esc = False
+        d.sync()
+
+        candidate: Optional[Dict[str, Any]] = None
+        candidate_detail: Optional[int] = None
+        release_deadline = 0.0
+        down_buttons: set = set()
+        synthetic_pending: List[int] = []
+        aborted = False
+
+        sel: Optional[selectors.BaseSelector] = None
+        try:
+            x_fd = d.fileno()
+        except Exception:  # noqa: BLE001 - fake display in unit tests
+            x_fd = None
+        if isinstance(x_fd, int) and x_fd >= 0:
+            sel = selectors.DefaultSelector()
+            sel.register(x_fd, selectors.EVENT_READ, "x")
+            if wake_r is not None:
+                sel.register(wake_r, selectors.EVENT_READ, "wake")
+
+        def drain_releases() -> None:
+            """Briefly swallow remaining releases for buttons pressed during grab (M6)."""
+            if not down_buttons:
+                return
+            drain_end = clock() + PICK_CANCEL_DRAIN_S
+            while down_buttons and clock() < drain_end:
+                while d.pending_events():
+                    ev2 = d.next_event()
+                    if ev2.type == X.ButtonRelease:
+                        down_buttons.discard(int(ev2.detail))
+                if not down_buttons or sel is None:
+                    break
+                rem = drain_end - clock()
+                if rem > 0:
+                    sel.select(min(rem, 0.02))
+
+        try:
+            while not cancel.is_set() and not aborted:
+                while d.pending_events():
+                    ev = d.next_event()
+                    if (
+                        xi_opcode is not None
+                        and ev.type == GENERIC_EVENT
+                        and getattr(ev, "extension", None) == xi_opcode
+                        and getattr(ev, "evtype", -1) == XI_RAW_BUTTON_PRESS
+                    ):
+                        raw_data = getattr(ev, "data", None)
+                        if isinstance(raw_data, (bytes, bytearray)) and len(raw_data) >= RAW_EVENT_HEAD.size:
+                            _m, _t, rdetail, rsource = RAW_EVENT_HEAD.unpack_from(bytes(raw_data))
+                            if rsource in xtest_devices:
+                                synthetic_pending.append(int(rdetail))
+                        continue
+                    if ev.type == X.KeyPress and esc_code and ev.detail == esc_code:
+                        aborted = True
+                        break
+                    if ev.type == X.ButtonPress:
+                        detail = int(ev.detail)
+                        button = x11_button_name(detail)
+                        if button is None:
+                            continue  # ignore wheel buttons 4..7
+                        down_buttons.add(detail)
+                        if detail in synthetic_pending:
+                            synthetic_pending.remove(detail)
+                            continue  # ignore XTEST synthetic clicks (M8)
+                        x = max(-MAX_COORD, min(MAX_COORD, int(ev.root_x)))
+                        y = max(-MAX_COORD, min(MAX_COORD, int(ev.root_y)))
+                        stop_rect = get_stop_rect() if get_stop_rect is not None else None
+                        if stop_rect is not None:
+                            bx, by, bw, bh = stop_rect
+                            if bx <= x < bx + bw and by <= y < by + bh:
+                                if on_stop is not None:
+                                    on_stop()
+                                aborted = True
+                                break
+                        if candidate is None:
+                            candidate = {"x": x, "y": y, "button": button}
+                            candidate_detail = detail
+                            release_deadline = min(end_at, clock() + PICK_RELEASE_WAIT_S)
+                    elif ev.type == X.ButtonRelease:
+                        detail = int(ev.detail)
+                        down_buttons.discard(detail)
+                        if candidate is not None and detail == candidate_detail and not down_buttons:
+                            return candidate
+                if aborted or cancel.is_set():
+                    break
+                now = clock()
+                limit = release_deadline if candidate is not None else end_at
+                remaining = limit - now
+                if remaining <= 0:
+                    # Never return coordinates without consuming the matching ButtonRelease (M6).
+                    break
+                if sel is not None:
+                    for key, _ in sel.select(min(remaining, 0.05)):
+                        if key.data == "wake" and wake_r is not None:
+                            try:
+                                os.read(wake_r, 4096)
+                            except OSError:
+                                pass
+                else:
+                    # Unit-test path without a real X socket fd.
+                    if not d.pending_events():
+                        break
+            drain_releases()
+            return None
+        finally:
+            if sel is not None:
+                sel.close()
+    finally:
+        if grabbed_pointer:
+            try:
+                d.ungrab_pointer(X.CurrentTime)
+            except Exception:  # noqa: BLE001
+                pass
+        if grabbed_esc and esc_code:
+            try:
+                for extra in (0, X.LockMask, X.Mod2Mask, X.LockMask | X.Mod2Mask):
+                    root.ungrab_key(esc_code, extra)
+            except Exception:  # noqa: BLE001
+                pass
+        if cursor != X.NONE:
+            try:
+                cursor.free()
+            except Exception:  # noqa: BLE001
+                pass
+        if cursor_font is not None:
+            try:
+                cursor_font.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            d.sync()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def pick_point_x11(
+    timeout_ms: int,
+    cancel: threading.Event,
+    wake_r: Optional[int] = None,
+    deadline: Optional[float] = None,
+    get_stop_rect: Optional[Callable[[], Optional[Tuple[int, int, int, int]]]] = None,
+    on_stop: Optional[Callable[[], None]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Open a dedicated X connection for `pick_point_on_display` and close it in `finally`."""
+    pick_d = xdisplay.Display()
+    try:
+        return pick_point_on_display(
+            pick_d,
+            timeout_ms,
+            cancel,
+            wake_r,
+            deadline=deadline,
+            get_stop_rect=get_stop_rect,
+            on_stop=on_stop,
+        )
+    finally:
+        try:
+            pick_d.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 # Replies (main thread) and events (controls thread) share stdout.
@@ -3551,50 +5437,59 @@ def main() -> None:
         return
     write_line({"ready": True, **server.op_info({})})
 
+    # Keep default SIGTERM termination so aborted input actions stop immediately
+    # and X connection teardown releases server-side grabs and overlay windows (H3).
     sel = selectors.DefaultSelector()
     sel.register(0, selectors.EVENT_READ, "stdin")
     sel.register(server.d.fileno(), selectors.EVENT_READ, "x")
     buffer = b""
-    while True:
-        server.pump()
-        # Wake up to take a highlight outline down when its time is up.
-        for key, _ in sel.select(server.expire_outline()):
-            if key.data == "x":
-                continue  # handled by pump() on the next turn
-            chunk = os.read(0, 1 << 16)
-            if not chunk:
-                return  # the agent went away
-            buffer += chunk
-            while b"\n" in buffer:
-                line, buffer = buffer.split(b"\n", 1)
-                if not line.strip():
-                    continue
-                try:
-                    req = json.loads(line)
-                    if not isinstance(req, dict):
-                        raise ValueError("request is not an object")
-                except ValueError:
-                    write_line({"id": None, "ok": False, "code": "DESK_OFFLINE", "message": "malformed request line"})
-                    continue
-                rid = req.get("id")
-                try:
-                    reply = server.handle(req)
-                    write_line({"id": rid, "ok": True, **reply})
-                except OpError as exc:
-                    write_line(
-                        {
-                            "id": rid,
-                            "ok": False,
-                            "code": exc.code,
-                            "message": exc.message,
-                            **({"detail": exc.detail} if exc.detail else {}),
-                        }
-                    )
-                except (xerror.ConnectionClosedError, BrokenPipeError, ConnectionError) as exc:
-                    write_line({"id": rid, "ok": False, "code": "DESK_OFFLINE", "message": "the X connection closed"})
-                    fatal(f"the X connection closed: {str(exc)[:120]}")
-                except Exception as exc:  # noqa: BLE001 - keep serving after one bad request
-                    write_line({"id": rid, "ok": False, "code": "DESK_OFFLINE", "message": str(exc)[:200]})
+    try:
+        while True:
+            server.pump()
+            # Wake up to take a highlight outline down when its time is up.
+            for key, _ in sel.select(server.expire_outline()):
+                if key.data == "x":
+                    continue  # handled by pump() on the next turn
+                chunk = os.read(0, 1 << 16)
+                if not chunk:
+                    return  # the agent went away
+                buffer += chunk
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    if not line.strip():
+                        continue
+                    try:
+                        req = json.loads(line, parse_constant=_reject_json_constant)
+                        if not isinstance(req, dict):
+                            raise ValueError("request is not an object")
+                    except ValueError:
+                        write_line({"id": None, "ok": False, "code": "DESK_OFFLINE", "message": "malformed request line"})
+                        continue
+                    rid = req.get("id")
+                    try:
+                        if req.get("op") == "pick_point":
+                            server.start_pick_point(rid, req)
+                            continue
+                        reply = server.handle(req)
+                        write_line({"id": rid, "ok": True, **reply})
+                    except OpError as exc:
+                        write_line(
+                            {
+                                "id": rid,
+                                "ok": False,
+                                "code": exc.code,
+                                "message": exc.message,
+                                **({"detail": exc.detail} if exc.detail else {}),
+                            }
+                        )
+                    except (xerror.ConnectionClosedError, BrokenPipeError, ConnectionError) as exc:
+                        write_line({"id": rid, "ok": False, "code": "DESK_OFFLINE", "message": "the X connection closed"})
+                        fatal(f"the X connection closed: {str(exc)[:120]}")
+                    except Exception as exc:  # noqa: BLE001 - keep serving after one bad request
+                        write_line({"id": rid, "ok": False, "code": "DESK_OFFLINE", "message": str(exc)[:200]})
+    finally:
+        sel.close()
+        server.cleanup()
 
 
 if __name__ == "__main__":

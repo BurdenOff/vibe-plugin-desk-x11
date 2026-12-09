@@ -118,25 +118,33 @@ export function createDeskX11Plugin(
           await read(DESK_X11_CONFIG.display),
           env,
         );
-        // The kill hotkey presses the desk meta's kill switch. Only pressing
-        // is offered: releasing it stays with the person (`vibe desk resume`).
-        const onEvent = (event: Exclude<HelperEvent, { event: "input" }>) => {
+        // The kill hotkey (and recording Stop button) presses the desk meta's
+        // kill switch. Only pressing is offered: releasing it stays with the
+        // person (`vibe desk resume`).
+        const onEvent = (
+          event: Exclude<HelperEvent, { event: "input" | "record" }>,
+        ) => {
           if (event.event === "notice") {
             log.warn(event.message);
             return;
           }
+          backend?.stopLocalRecording();
           const kill = host.serviceRegistry?.getService?.<DeskKillService>(
             "desk",
             "kill",
           );
           if (!kill) {
             log.error(
-              "the kill hotkey was pressed but the desk plugin is not loaded; run `vibe desk kill`",
+              "the kill switch was triggered on this machine but the desk plugin is not loaded; run `vibe desk kill`",
             );
             return;
           }
-          log.warn("kill switch pressed on this machine (hotkey)");
-          kill.kill("x11-hotkey");
+          const source =
+            event.source === "recording-stop"
+              ? "x11-recording-stop"
+              : "x11-hotkey";
+          log.warn(`kill switch pressed on this machine (${event.source})`);
+          kill.kill(source);
         };
         const candidate = new X11DeskBackend({
           onEvent,
@@ -209,6 +217,7 @@ export {
   X11_ACTIONS,
   type X11AppInfo,
   type X11IndicatorState,
+  type X11RecordingState,
   type X11UserInput,
   type X11ViewerKind,
   type X11ViewingState,

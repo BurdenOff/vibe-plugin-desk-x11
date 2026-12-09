@@ -31,7 +31,7 @@
     "test:x11": "bash scripts/test-x11.sh"
   },
   "dependencies": {
-    "@vibecontrols/plugin-sdk": "2026.1203.4"
+    "@vibecontrols/plugin-sdk": "2026.1209.1"
   },
   "devDependencies": {
     "@burdenoff/toolchain": "2026.1203.2",
