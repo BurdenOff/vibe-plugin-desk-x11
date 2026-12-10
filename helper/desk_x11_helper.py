@@ -293,8 +293,8 @@ def unsupported(message: str) -> OpError:
     return OpError("UNSUPPORTED_ON_DESK", message)
 
 
-def offline(message: str) -> OpError:
-    return OpError("DESK_OFFLINE", message)
+def offline(message: str, detail: Optional[Dict[str, Any]] = None) -> OpError:
+    return OpError("DESK_OFFLINE", message, detail)
 
 
 def refused(message: str) -> OpError:
@@ -2354,7 +2354,10 @@ class Controls(threading.Thread):
             ok, value = done.get(timeout=CONTROLS_TIMEOUT_S)
         except queue.Empty:
             cancelled.set()
-            raise offline("the Steward indicator did not answer") from None
+            raise offline(
+                "the Steward indicator did not answer",
+                {"reason": "controls_timeout"},
+            ) from None
         if not ok:
             raise value
         return value
@@ -2426,11 +2429,16 @@ class Controls(threading.Thread):
                         self.next_raise = now + INDICATOR_RAISE_S
                     if timeout is None:
                         timeout = max(0.0, self.next_raise - time.monotonic())
+                retry_at = getattr(self, "_stop_redraw_at", 0.0)
+                if retry_at > 0.0:
+                    rem = max(0.0, retry_at - time.monotonic())
+                    timeout = rem if timeout is None else min(timeout, rem)
                 for key, _ in sel.select(timeout):
                     if key.data == "wake":
                         os.read(self.wake_r, 4096)
                 self._apply_keymaps()
                 self._flush_pending_stop_cleanup()
+                self._retry_stop_redraw()
                 self._commands()
             except (xerror.ConnectionClosedError, BrokenPipeError, ConnectionError):
                 return  # the X server went away; the main connection reports it
@@ -2657,12 +2665,47 @@ class Controls(threading.Thread):
             self.control_state = None
         try:
             self._render()
+            self._stop_redraw_retries = 0
+            self._stop_redraw_at = 0.0
         except Exception:  # noqa: BLE001
             if self.viewing_state is None and self.control_state is None:
+                self._stop_redraw_retries = 0
+                self._stop_redraw_at = 0.0
                 try:
                     self._hide()
                 except Exception:  # noqa: BLE001
                     pass
+            else:
+                # Preserve surviving viewing/control warning and schedule bounded redraw retries.
+                self._stop_redraw_retries = 1
+                self._stop_redraw_at = time.monotonic() + 0.1
+
+    def _retry_stop_redraw(self) -> None:
+        retry_at = getattr(self, "_stop_redraw_at", 0.0)
+        if retry_at <= 0.0 or time.monotonic() < retry_at:
+            return
+        self._stop_redraw_at = 0.0
+        if self.recording_state is not None or (
+            isinstance(self.control_state, dict) and self.control_state.get("mode") == "recording"
+        ):
+            self._stop_redraw_retries = 0
+            return
+        try:
+            self._render()
+            self._stop_redraw_retries = 0
+        except Exception:  # noqa: BLE001
+            retries = getattr(self, "_stop_redraw_retries", 0)
+            if self.viewing_state is None and self.control_state is None:
+                self._stop_redraw_retries = 0
+                try:
+                    self._hide()
+                except Exception:  # noqa: BLE001
+                    pass
+            elif retries < 3:
+                self._stop_redraw_retries = retries + 1
+                self._stop_redraw_at = time.monotonic() + 0.1
+            else:
+                self._stop_redraw_retries = 0
 
     # -- the kill hotkey -----------------------------------------------------
 

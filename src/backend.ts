@@ -837,7 +837,14 @@ export class X11DeskBackend implements DeskBackend {
       const reply = await helper.request(op, args, ctrl.signal);
       return { ok: true, reply };
     } catch (error: unknown) {
-      return { ok: false, error, timedOut: ctrl.signal.aborted };
+      const helperTimedOut =
+        error instanceof HelperError &&
+        error.detail?.["reason"] === "controls_timeout";
+      return {
+        ok: false,
+        error,
+        timedOut: ctrl.signal.aborted || helperTimedOut,
+      };
     } finally {
       clearTimeout(timer);
     }
@@ -1356,9 +1363,13 @@ export class X11DeskBackend implements DeskBackend {
           if (res.timedOut) {
             // Ambiguous outcome: always invalidate cached confirmation (even across a Stop
             // epoch) so a removed control warning is never falsely skipped on re-request;
-            // mark ambiguous ONLY if the previous overlay could be recording.
+            // mark ambiguous whenever a non-null timeout (or same-epoch clear) could have
+            // replaced a recording overlay.
             st.indicatorKey = "unknown";
-            if (mayShowRec && st.stopEpoch === beforeEpoch) {
+            if (
+              mayShowRec &&
+              (wantIndKey !== "null" || st.stopEpoch === beforeEpoch)
+            ) {
               st.indicatorOverlay = "ambiguous";
             }
           } else if (
