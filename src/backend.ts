@@ -534,6 +534,9 @@ export class X11DeskBackend implements DeskBackend {
       uncertainCaptureGen: number | null;
     }
   >();
+  /** Monotonic call counters so explicit retries during an active run are never swallowed. */
+  private indicatorCallSeq = 0;
+  private recordingCallSeq = 0;
   /** True while a native `pickPoint` pointer grab (or its cleanup) is in flight. */
   private picking = false;
   /** Monotonic pick request id for scoped cancellation (M7). */
@@ -717,6 +720,7 @@ export class X11DeskBackend implements DeskBackend {
     const wasRecordingMode = this.indicator?.mode === "recording";
     const isRecordingMode = state?.mode === "recording";
     this.indicator = state ? { ...state } : null;
+    this.indicatorCallSeq += 1;
     if (wasRecordingMode && !isRecordingMode && this.recording === null) {
       this.activeRecordGen = null;
       this.recordListeners.clear();
@@ -750,6 +754,7 @@ export class X11DeskBackend implements DeskBackend {
       this.activeRecordGen = null;
       this.recordListeners.clear();
       this.recording = null;
+      this.recordingCallSeq += 1;
       if (this.closed) return;
       this.scheduleRecordReconcile();
       return;
@@ -757,6 +762,7 @@ export class X11DeskBackend implements DeskBackend {
     const parsed = parseDeskRecordingState(state);
     if (!parsed.ok) return;
     this.recording = parsed.value;
+    this.recordingCallSeq += 1;
     if (this.closed) return;
     this.scheduleRecordReconcile();
   }
@@ -1004,12 +1010,16 @@ export class X11DeskBackend implements DeskBackend {
     let retryGen: number | null = this.activeRecordGen;
     let lastHelper: X11Helper | null = null;
     let failedControlKey: string | null = null;
+    let failedControlCallSeq = -1;
     let failedStartGen: number | null = null;
     let failedRecClear = false;
+    let failedRecClearCallSeq = -1;
     const maxBannerRetries = 4;
 
     while (this.reconcileDirty && !this.closed) {
       this.reconcileDirty = false;
+      const snapIndCall = this.indicatorCallSeq;
+      const snapRecCall = this.recordingCallSeq;
       const wantIndArgs = this.indicatorArgs();
       const wantIndKey = JSON.stringify(wantIndArgs["state"]);
       const wantIndRec = this.indicator?.mode === "recording";
@@ -1034,18 +1044,29 @@ export class X11DeskBackend implements DeskBackend {
         const mayShowRecIndicator =
           est.indicatorOverlay === "recording" ||
           est.indicatorOverlay === "ambiguous";
+        const safetyBannerRemovalStop =
+          (mayShowRecIndicator || est.recordingKey !== "null") &&
+          !wantAnyRecBanner;
         const needStop =
           activeOrUncertainGen !== 0 &&
           (est.uncertainCaptureGen !== null ||
             wantGen === null ||
             wantGen !== activeOrUncertainGen ||
-            ((mayShowRecIndicator || est.recordingKey !== "null") &&
-              !wantAnyRecBanner));
+            safetyBannerRemovalStop);
         if (needStop) {
           const stopped = await this.stopHelperCapture(activeOrUncertainGen);
           if (!stopped) return; // fail closed: never clear banners while capture may still run
           est.captureGen = 0;
           est.uncertainCaptureGen = null;
+          if (
+            safetyBannerRemovalStop &&
+            wantGen !== null &&
+            wantGen === activeOrUncertainGen
+          ) {
+            // Do not immediately re-arm the same generation while an unresolved
+            // recording/ambiguous overlay is still preventing safe standalone capture.
+            failedStartGen = wantGen;
+          }
           this.reconcileDirty = true;
           continue;
         }
@@ -1059,6 +1080,19 @@ export class X11DeskBackend implements DeskBackend {
       if (existing?.alive) {
         helper = existing;
       } else if (needHelper) {
+        if (this.helperStarts > 0) {
+          // Route crash recovery through the restart cooldown so repeated banner-draw
+          // crashes cannot respawn helpers in a tight loop.
+          const every = this.options.restartEveryMs ?? RESTART_EVERY_MS;
+          if (
+            this.restartTimer !== null ||
+            Date.now() < this.lastRestart + every
+          ) {
+            this.scheduleRestart();
+            return;
+          }
+          this.lastRestart = Date.now();
+        }
         try {
           helper = await this.ensureHelper();
         } catch (err: unknown) {
@@ -1099,16 +1133,21 @@ export class X11DeskBackend implements DeskBackend {
         lastHelper = helper;
         bannerRetries = 0;
         failedControlKey = null;
+        failedControlCallSeq = -1;
         failedStartGen = null;
         failedRecClear = false;
+        failedRecClearCallSeq = -1;
       }
-      if (wantIndKey !== failedControlKey) {
+      if (
+        wantIndKey !== failedControlKey ||
+        snapIndCall !== failedControlCallSeq
+      ) {
         failedControlKey = null;
       }
       if (wantGen !== failedStartGen) {
         failedStartGen = null;
       }
-      if (wantRecActive) {
+      if (wantRecActive || snapRecCall !== failedRecClearCallSeq) {
         failedRecClear = false;
       }
       const st = this.helperBannerState(helper);
@@ -1232,6 +1271,7 @@ export class X11DeskBackend implements DeskBackend {
         } else {
           st.recordingKey = "unknown";
           failedRecClear = true;
+          failedRecClearCallSeq = snapRecCall;
           if (!this.closed && this.helper === helper && helper.alive) {
             this.safeEmitEvent({
               event: "notice",
@@ -1275,15 +1315,21 @@ export class X11DeskBackend implements DeskBackend {
             st.indicatorOverlay = wantIndKey === "null" ? "none" : "control";
           } else {
             st.indicatorKey = "unknown";
-            st.indicatorOverlay = "ambiguous";
+            if (mayShowRec) {
+              st.indicatorOverlay = "ambiguous";
+            }
           }
         } else {
           failedControlKey = wantIndKey;
+          failedControlCallSeq = snapIndCall;
           if (res.timedOut) {
-            // Ambiguous outcome: helper may have already applied the new control indicator.
-            // Invalidate confirmation so a later switch back redraws, and do not blindly clear.
+            // Ambiguous outcome: invalidate cached confirmation so a later switch back
+            // redraws, and mark ambiguous ONLY if the previous overlay could be recording
+            // (a control-to-control timeout can never produce a recording overlay).
             st.indicatorKey = "unknown";
-            st.indicatorOverlay = "ambiguous";
+            if (mayShowRec) {
+              st.indicatorOverlay = "ambiguous";
+            }
           } else if (
             wantIndKey !== "null" &&
             st.indicatorOverlay === "recording" &&
@@ -1293,7 +1339,10 @@ export class X11DeskBackend implements DeskBackend {
             JSON.stringify(this.indicatorArgs()["state"]) === wantIndKey
           ) {
             // Definite rejection preserved a confirmed recording overlay; clear it cleanly.
+            // Invalidate confirmation before sending so an inconclusive clear can never
+            // leave the old recording payload cached as confirmed.
             const clearEpoch = st.stopEpoch;
+            st.indicatorKey = "unknown";
             const cleared = await this.boundedRequestResult(
               helper,
               "indicator",
@@ -1302,6 +1351,8 @@ export class X11DeskBackend implements DeskBackend {
             if (cleared.ok && st.stopEpoch === clearEpoch) {
               st.indicatorKey = "null";
               st.indicatorOverlay = "none";
+            } else {
+              st.indicatorOverlay = "ambiguous";
             }
           }
         }

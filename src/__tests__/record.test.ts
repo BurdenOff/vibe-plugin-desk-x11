@@ -1935,5 +1935,149 @@ describe("recording banner convergence and stale-update guards", () => {
       expect(observed.visibleRec).toBe(false);
       await b.close();
     }
+
+    // 17. Timed-out/failed fallback clear invalidates recording indicator confirmation so reuse redraws.
+    {
+      let visibleIndRec = false;
+      const startBannerStates: boolean[] = [];
+      let failControl = true;
+      let failFallbackClear = true;
+      const fake = {
+        alive: true,
+        async request(
+          op: string,
+          args: Record<string, unknown> = {},
+        ): Promise<Record<string, unknown>> {
+          if (op === "indicator") {
+            const st = args["state"] as
+              { stewardName?: string; mode?: string } | null | undefined;
+            if (st?.stewardName === "Control 2" && failControl) {
+              failControl = false;
+              throw new Error("control rejected");
+            }
+            if (st === null && failFallbackClear) {
+              failFallbackClear = false;
+              // Helper actually applied the clear before the reply timed out/failed.
+              visibleIndRec = false;
+              throw new Error("fallback clear timed out");
+            }
+            visibleIndRec = st?.mode === "recording";
+          }
+          if (op === "record_start") {
+            startBannerStates.push(visibleIndRec);
+          }
+          return {};
+        },
+        kill(): void {
+          fake.alive = false;
+        },
+        async killAndWait(): Promise<boolean> {
+          fake.alive = false;
+          return true;
+        },
+      };
+      const b = new X11DeskBackend({
+        display: ":99",
+        // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+        start: async () => fake as unknown as X11Helper,
+      });
+      b.showIndicator(recInd);
+      const stop1 = b.onRecordInput(() => undefined);
+      await flushSync(b);
+      b.showIndicator(control2);
+      await flushSync(b);
+      stop1();
+      // Reusing exact same recInd payload must redraw it before record_start.
+      b.showIndicator(recInd);
+      const stop2 = b.onRecordInput(() => undefined);
+      await flushSync(b);
+      expect(startBannerStates).toEqual([true, true]);
+      stop2();
+      await b.close();
+    }
+
+    // 18. Repeated banner-draw crashes respect the restart cooldown instead of spinning.
+    {
+      let startCalls = 0;
+      const b = new X11DeskBackend({
+        display: ":99",
+        restartEveryMs: 60_000,
+        start: async () => {
+          startCalls += 1;
+          const fake = {
+            alive: true,
+            async request(op: string): Promise<Record<string, unknown>> {
+              if (op === "recording") {
+                fake.alive = false;
+                throw new Error("helper crashed");
+              }
+              return {};
+            },
+            kill(): void {
+              fake.alive = false;
+            },
+            async killAndWait(): Promise<boolean> {
+              fake.alive = false;
+              return true;
+            },
+          };
+          // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+          return fake as unknown as X11Helper;
+        },
+      });
+      b.showRecording(rec);
+      await flushSync(b);
+      // Cold start + at most 1 immediate crash retry; 2nd crash must wait for cooldown.
+      expect(startCalls).toBeLessThanOrEqual(2);
+      await b.close();
+    }
+
+    // 19. Explicit showRecording(null) invoked from clear-failure notice retries immediately in same run.
+    {
+      let clearAttempts = 0;
+      const observed = { visibleRec: false };
+      let bRef: X11DeskBackend | null = null;
+      const fake = {
+        alive: true,
+        async request(
+          op: string,
+          args: Record<string, unknown> = {},
+        ): Promise<Record<string, unknown>> {
+          if (op === "recording") {
+            if (args["state"] === null) {
+              clearAttempts += 1;
+              if (clearAttempts === 1) throw new Error("clear failed once");
+            }
+            observed.visibleRec = args["state"] !== null;
+          }
+          return {};
+        },
+        kill(): void {
+          fake.alive = false;
+        },
+        async killAndWait(): Promise<boolean> {
+          fake.alive = false;
+          return true;
+        },
+      };
+      const b = new X11DeskBackend({
+        display: ":99",
+        // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+        start: async () => fake as unknown as X11Helper,
+        onEvent: (ev) => {
+          if (ev.event === "notice" && ev.message.includes("failed to hide")) {
+            bRef?.showRecording(null);
+          }
+        },
+      });
+      bRef = b;
+      b.showRecording(rec);
+      await flushSync(b);
+      b.showRecording(null);
+      await flushSync(b);
+      expect(clearAttempts).toBe(2);
+      expect(observed.visibleRec).toBe(false);
+      await b.close();
+    }
   });
 });
