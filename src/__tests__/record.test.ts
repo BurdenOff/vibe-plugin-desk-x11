@@ -954,4 +954,80 @@ describe("recording banner convergence and stale-update guards", () => {
     expect(indicatorStates).toEqual(["Original"]);
     await backend.close();
   });
+
+  test("superseded generation A exhaustion does not cancel newer generation B", async () => {
+    const trace: Array<[string, unknown]> = [];
+    const notices: string[] = [];
+    let sendCount = 0;
+    let backendRef: X11DeskBackend | null = null;
+    let stopA: (() => void) | null = null;
+    const stopBList: Array<() => void> = [];
+    const fake = {
+      alive: true,
+      async request(
+        op: string,
+        args: Record<string, unknown> = {},
+      ): Promise<Record<string, unknown>> {
+        const st = args["state"] as { label?: string } | null | undefined;
+        trace.push([
+          op,
+          op === "record_start" ? args["generation"] : (st?.label ?? null),
+        ]);
+        if (op === "recording" && st) {
+          sendCount += 1;
+          if (sendCount < 4) {
+            backendRef?.showRecording({
+              recordingId: `rec-a-${sendCount}`,
+              since: `2026-12-10T00:00:0${sendCount}Z`,
+              label: `A-${sendCount}`,
+              holderKind: "workflow",
+            });
+          } else if (sendCount === 4) {
+            // While gen A awaits its 4th ACK, A unsubscribes and gen B starts with fresh banner B-1.
+            stopA?.();
+            backendRef?.showRecording({
+              recordingId: "rec-b-1",
+              since: "2026-12-10T00:00:10Z",
+              label: "B-1",
+              holderKind: "workflow",
+            });
+            const unsubB = backendRef?.onRecordInput(() => undefined);
+            if (unsubB) stopBList.push(unsubB);
+          }
+        }
+        return {};
+      },
+      kill(): void {
+        fake.alive = false;
+      },
+      async killAndWait(): Promise<boolean> {
+        fake.alive = false;
+        return true;
+      },
+    };
+    const backend = new X11DeskBackend({
+      display: ":99",
+      // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+      start: async () => fake as unknown as X11Helper,
+      onEvent: (ev) => {
+        if (ev.event === "notice") notices.push(ev.message);
+      },
+    });
+    backendRef = backend;
+    backend.showRecording({
+      recordingId: "rec-a-0",
+      since: "2026-12-10T00:00:00Z",
+      label: "A-0",
+      holderKind: "workflow",
+    });
+    stopA = backend.onRecordInput(() => undefined);
+    await flushSync(backend);
+
+    expect(notices).toEqual([]);
+    const starts = trace.filter(([op]) => op === "record_start");
+    expect(starts).toEqual([["record_start", 2]]);
+    expect(backend.recordingState?.label).toBe("B-1");
+    for (const unsub of stopBList) unsub();
+    await backend.close();
+  });
 });
