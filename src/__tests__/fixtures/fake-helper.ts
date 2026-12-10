@@ -86,9 +86,10 @@ const DEFAULT_MATCH_WINDOW = {
 };
 let recordingInput = false;
 let recordGen: number | null = null;
+const completedPickIds = new Set<number>();
 let pendingPick: {
   id: number;
-  pickId?: string;
+  pickId: number | null;
   timer: ReturnType<typeof setTimeout>;
 } | null = null;
 const DEFAULT_WINDOWS = [
@@ -485,9 +486,16 @@ process.stdin.on("data", (chunk: Buffer) => {
           typeof req["timeoutMs"] === "number" ? req["timeoutMs"] : 5_000;
         const pickId = req.id;
         const clientPickId =
-          typeof req["pickId"] === "string" ? req["pickId"] : undefined;
+          typeof req["pickId"] === "number" &&
+          Number.isSafeInteger(req["pickId"]) &&
+          req["pickId"] >= 1
+            ? req["pickId"]
+            : null;
         const timer = setTimeout(() => {
           if (pendingPick?.id === pickId) {
+            if (pendingPick.pickId !== null) {
+              completedPickIds.add(pendingPick.pickId);
+            }
             pendingPick = null;
             write({ id: pickId, ok: true, point: null });
           }
@@ -500,24 +508,43 @@ process.stdin.on("data", (chunk: Buffer) => {
           write({ id: req.id, ok: true, cancelled: false });
           break;
         }
-        const wanted =
-          typeof req["pickId"] === "string" ? req["pickId"] : undefined;
+        const wanted = req["pickId"];
         if (
-          pendingPick &&
-          (wanted === undefined || pendingPick.pickId === wanted)
+          typeof wanted !== "number" ||
+          !Number.isSafeInteger(wanted) ||
+          wanted < 1
         ) {
+          write({ id: req.id, ok: true, cancelled: false });
+          break;
+        }
+        if (pendingPick && pendingPick.pickId === wanted) {
           clearTimeout(pendingPick.timer);
           const pickId = pendingPick.id;
+          completedPickIds.add(wanted);
           pendingPick = null;
           write({ id: pickId, ok: true, point: null });
+          write({ id: req.id, ok: true, cancelled: true });
+          break;
         }
-        write({ id: req.id, ok: true, cancelled: true });
+        if (completedPickIds.has(wanted)) {
+          write({
+            id: req.id,
+            ok: true,
+            cancelled: true,
+            alreadyCompleted: true,
+          });
+          break;
+        }
+        write({ id: req.id, ok: true, cancelled: false });
         break;
       }
       case "complete_pick":
         if (pendingPick) {
           clearTimeout(pendingPick.timer);
           const pickId = pendingPick.id;
+          if (pendingPick.pickId !== null) {
+            completedPickIds.add(pendingPick.pickId);
+          }
           pendingPick = null;
           write({ id: pickId, ok: true, point: req["point"] ?? null });
         }

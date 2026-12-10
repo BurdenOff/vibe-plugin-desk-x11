@@ -503,10 +503,13 @@ export class X11DeskBackend implements DeskBackend {
   private recording: DeskRecordingState | null = null;
   /** The desk meta's `onUserInput` listeners (S-16567). */
   private readonly inputListeners = new Set<(input: X11UserInput) => void>();
-  /** The desk meta's `onRecordInput` listeners (BOFF-19528). */
-  private readonly recordListeners = new Set<
+  /** The desk meta's `onRecordInput` listeners keyed by unique subscription token (BOFF-19528, L3). */
+  private readonly recordListeners = new Map<
+    number,
     (event: DeskProviderRecordInput) => void
   >();
+  /** Monotonic token for each `onRecordInput` subscription (L3). */
+  private nextRecordListenerId = 0;
   /** Serializes record_start / record_stop transitions to the helper. */
   private recordSync: Promise<void> = Promise.resolve();
   /** Monotonic recording session generation for stale-frame rejection (M4). */
@@ -694,26 +697,53 @@ export class X11DeskBackend implements DeskBackend {
    */
   showIndicator(state: X11IndicatorState | null): void {
     const wasRecordingMode = this.indicator?.mode === "recording";
+    const isRecordingMode = state?.mode === "recording";
     this.indicator = state;
     if (state === null && wasRecordingMode && this.recording === null) {
-      this.stopLocalRecording();
+      const hadGen = this.activeRecordGen;
+      this.activeRecordGen = null;
+      this.recordListeners.clear();
+      if (this.closed) return;
+      this.enqueueRecordSync(async () => {
+        await this.stopHelperCapture(hadGen);
+        if (this.closed) return;
+        const helper = this.helper;
+        if (helper?.alive) {
+          await helper
+            .request("indicator", this.indicatorArgs())
+            .catch(() => undefined);
+        }
+      });
+      return;
     }
     if (this.closed) return;
-    const isRecordingMode = state?.mode === "recording";
+    if (isRecordingMode || wasRecordingMode) {
+      this.enqueueRecordSync(async () => {
+        if (this.closed) return;
+        try {
+          const helper = await this.ensureHelper();
+          if (this.closed) return;
+          await helper.request("indicator", this.indicatorArgs());
+        } catch (err: unknown) {
+          if (isRecordingMode && !this.closed) {
+            this.stopLocalRecording();
+            this.options.onEvent?.({
+              event: "notice",
+              message:
+                `recording indicator failed; local capture stopped: ${err instanceof Error ? err.message : String(err)}`.slice(
+                  0,
+                  500,
+                ),
+            });
+          }
+        }
+      });
+      return;
+    }
     void this.ensureHelper()
       .then((helper) => helper.request("indicator", this.indicatorArgs()))
-      .catch((err: unknown) => {
-        if (isRecordingMode && !this.closed) {
-          this.stopLocalRecording();
-          this.options.onEvent?.({
-            event: "notice",
-            message:
-              `recording indicator failed; local capture stopped: ${err instanceof Error ? err.message : String(err)}`.slice(
-                0,
-                500,
-              ),
-          });
-        }
+      .catch(() => {
+        /* the helper is down; a restarted one shows the indicator again */
       });
   }
 
@@ -739,25 +769,35 @@ export class X11DeskBackend implements DeskBackend {
    */
   showRecording(state: DeskRecordingState | null): void {
     if (state === null) {
-      // Stop local capture before clearing the visible recording banner (H1).
-      if (this.activeRecordGen !== null) {
-        const hadGen = this.activeRecordGen;
-        this.activeRecordGen = null;
-        this.recordListeners.clear();
-        this.queueRecordOp("stop", hadGen);
-      }
+      // Stop local capture and wait for acknowledgement BEFORE clearing the banner (M4).
+      const hadGen = this.activeRecordGen;
+      this.activeRecordGen = null;
+      this.recordListeners.clear();
       this.recording = null;
-    } else {
-      const parsed = parseDeskRecordingState(state);
-      if (!parsed.ok) return;
-      this.recording = parsed.value;
+      if (this.closed) return;
+      this.enqueueRecordSync(async () => {
+        await this.stopHelperCapture(hadGen);
+        if (this.closed) return;
+        const helper = await this.ensureHelper().catch(() => null);
+        if (!helper?.alive || this.closed) return;
+        await helper
+          .request("recording", this.recordingArgs())
+          .catch(() => undefined);
+      });
+      return;
     }
+    const parsed = parseDeskRecordingState(state);
+    if (!parsed.ok) return;
+    this.recording = parsed.value;
     if (this.closed) return;
-    const expectedActive = this.recording !== null;
-    void this.ensureHelper()
-      .then((helper) => helper.request("recording", this.recordingArgs()))
-      .catch((err: unknown) => {
-        if (expectedActive && !this.closed) {
+    this.enqueueRecordSync(async () => {
+      if (this.closed || this.recording === null) return;
+      try {
+        const helper = await this.ensureHelper();
+        if (this.closed || this.recording === null) return;
+        await helper.request("recording", this.recordingArgs());
+      } catch (err: unknown) {
+        if (!this.closed) {
           this.stopLocalRecording();
           this.options.onEvent?.({
             event: "notice",
@@ -768,33 +808,54 @@ export class X11DeskBackend implements DeskBackend {
               ),
           });
         }
-      });
+      }
+    });
+  }
+
+  private enqueueRecordSync(task: () => Promise<void>): void {
+    this.recordSync = this.recordSync.then(task, task);
+  }
+
+  private async stopHelperCapture(generation: number | null): Promise<void> {
+    if (generation === null || this.closed) return;
+    const helper = this.helper;
+    if (!helper?.alive) return;
+    try {
+      await helper.request("record_stop", { generation });
+    } catch {
+      // If native stop is not acknowledged, terminate the helper so capture cannot linger.
+      if (helper.alive) await helper.killAndWait();
+    }
   }
 
   /** Stop local recording capture and clear both recording banners on kill/failure (M4, M5). */
   stopLocalRecording(): void {
     const hadGen = this.activeRecordGen;
+    const hadRecording = this.recording !== null;
+    const hadRecIndicator = this.indicator?.mode === "recording";
     this.activeRecordGen = null;
     this.recordListeners.clear();
-    if (hadGen !== null) {
-      this.queueRecordOp("stop", hadGen);
+    this.recording = null;
+    if (hadRecIndicator) {
+      this.indicator = null;
     }
-    if (this.recording !== null) {
-      this.recording = null;
-      if (!this.closed && this.helper?.alive) {
-        void this.helper
+    if (this.closed) return;
+    this.enqueueRecordSync(async () => {
+      await this.stopHelperCapture(hadGen);
+      if (this.closed) return;
+      const helper = this.helper;
+      if (!helper?.alive) return;
+      if (hadRecording) {
+        await helper
           .request("recording", { state: null })
           .catch(() => undefined);
       }
-    }
-    if (this.indicator?.mode === "recording") {
-      this.indicator = null;
-      if (!this.closed && this.helper?.alive) {
-        void this.helper
+      if (hadRecIndicator) {
+        await helper
           .request("indicator", { state: null })
           .catch(() => undefined);
       }
-    }
+    });
   }
 
   private recordingArgs(): Record<string, unknown> {
@@ -887,7 +948,8 @@ export class X11DeskBackend implements DeskBackend {
   ): () => void {
     if (this.closed) return () => undefined;
     const first = this.recordListeners.size === 0;
-    this.recordListeners.add(listener);
+    const token = ++this.nextRecordListenerId;
+    this.recordListeners.set(token, listener);
     if (first) {
       const gen = ++this.recordGen;
       this.activeRecordGen = gen;
@@ -897,7 +959,7 @@ export class X11DeskBackend implements DeskBackend {
     return () => {
       if (!active) return;
       active = false;
-      if (!this.recordListeners.delete(listener)) return;
+      if (!this.recordListeners.delete(token)) return;
       if (this.recordListeners.size === 0) {
         const gen = this.activeRecordGen;
         this.activeRecordGen = null;
@@ -909,17 +971,10 @@ export class X11DeskBackend implements DeskBackend {
   }
 
   private queueRecordOp(kind: "start" | "stop", generation: number): void {
-    const run = async (): Promise<void> => {
+    this.enqueueRecordSync(async () => {
       if (this.closed) return;
       if (kind === "stop") {
-        const helper = this.helper;
-        if (!helper?.alive) return;
-        try {
-          await helper.request("record_stop", { generation });
-        } catch {
-          // If native stop is not acknowledged, terminate the helper so capture cannot linger (M4).
-          if (helper.alive) helper.kill();
-        }
+        await this.stopHelperCapture(generation);
         return;
       }
       if (this.activeRecordGen !== generation) return;
@@ -946,8 +1001,7 @@ export class X11DeskBackend implements DeskBackend {
           });
         }
       }
-    };
-    this.recordSync = this.recordSync.then(run, run);
+    });
   }
 
   /**
@@ -966,6 +1020,7 @@ export class X11DeskBackend implements DeskBackend {
       Math.ceil(options.timeoutMs),
       DESK_V3_LIMITS.pickTimeoutMaxMs,
     );
+    const deadline = Date.now() + timeoutMs;
     this.picking = true;
     const pickId = ++this.nextPickId;
     const controller = new AbortController();
@@ -976,33 +1031,60 @@ export class X11DeskBackend implements DeskBackend {
       controller.abort();
       if (activeHelper?.alive) {
         const h = activeHelper;
-        cancelPromise = h.request("pick_cancel", { pickId }).then(
-          async (reply) => {
-            // If native ungrab was not confirmed, terminate and wait for exit (M6).
-            if (reply["cancelled"] !== true && h.alive) {
-              await h.killAndWait();
-            }
-          },
-          async () => {
-            if (h.alive) await h.killAndWait();
-          },
-        );
+        const cancelCtrl = new AbortController();
+        const cancelTimer = setTimeout(() => cancelCtrl.abort(), 1_500);
+        cancelTimer.unref?.();
+        cancelPromise = h
+          .request("pick_cancel", { pickId }, cancelCtrl.signal)
+          .then(
+            async (reply) => {
+              clearTimeout(cancelTimer);
+              // If native ungrab was not confirmed, terminate and wait for confirmed exit (M8).
+              if (reply["cancelled"] !== true && h.alive) {
+                await h.killAndWait(1_500);
+              }
+            },
+            async () => {
+              clearTimeout(cancelTimer);
+              if (h.alive) await h.killAndWait(1_500);
+            },
+          );
       }
     };
     this.activePickAbort = cancel;
     const onExternalAbort = () => cancel();
     options.signal?.addEventListener("abort", onExternalAbort, { once: true });
-    // Safety timer slightly past the helper's own timeout so the helper answers
-    // cleanly first while still guaranteeing bounded completion if stalled.
+    // Single end-to-end deadline covering helper startup and the pick itself (M8).
     const timer = setTimeout(cancel, timeoutMs + 50);
     timer.unref?.();
     try {
-      const helper = await this.ensureHelper();
+      const helper = await new Promise<X11Helper | null>((resolve, reject) => {
+        if (controller.signal.aborted) {
+          resolve(null);
+          return;
+        }
+        const onStartAbort = () => resolve(null);
+        controller.signal.addEventListener("abort", onStartAbort, {
+          once: true,
+        });
+        this.ensureHelper().then(
+          (h) => {
+            controller.signal.removeEventListener("abort", onStartAbort);
+            resolve(h);
+          },
+          (err: unknown) => {
+            controller.signal.removeEventListener("abort", onStartAbort);
+            reject(err);
+          },
+        );
+      });
+      if (!helper || this.closed || controller.signal.aborted) return null;
       activeHelper = helper;
-      if (this.closed || controller.signal.aborted) return null;
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) return null;
       const reply = await helper.request(
         "pick_point",
-        { timeoutMs, pickId },
+        { timeoutMs: remainingMs, pickId },
         controller.signal,
       );
       if (this.closed || controller.signal.aborted) return null;
@@ -1074,7 +1156,7 @@ export class X11DeskBackend implements DeskBackend {
       ) {
         return;
       }
-      for (const listener of [...this.recordListeners]) {
+      for (const listener of [...this.recordListeners.values()]) {
         try {
           listener(event.input);
         } catch {
@@ -1187,7 +1269,7 @@ export class X11DeskBackend implements DeskBackend {
           // A helper that restarted shows the indicator and watches the
           // person's input again before any action.
           if (this.helperStarts > 1) {
-            if (this.indicator) {
+            if (this.indicator && this.indicator.mode !== "recording") {
               void helper
                 .request("indicator", this.indicatorArgs())
                 .catch(() => {
@@ -1199,46 +1281,68 @@ export class X11DeskBackend implements DeskBackend {
                 /* reported by the next action */
               });
             }
-            // On helper restart, confirm any active recording banner BEFORE re-enabling capture (H1).
-            const replayRecordingAndCapture = async (): Promise<void> => {
-              if (this.recording) {
-                try {
-                  await helper.request("recording", this.recordingArgs());
-                } catch (err: unknown) {
-                  if (!this.closed) {
-                    this.stopLocalRecording();
-                    this.options.onEvent?.({
-                      event: "notice",
-                      message:
-                        `recording indicator replay failed; local capture stopped: ${err instanceof Error ? err.message : String(err)}`.slice(
-                          0,
-                          500,
-                        ),
-                    });
-                  }
-                  return;
-                }
-              }
-              if (this.activeRecordGen !== null && !this.closed) {
-                const gen = this.activeRecordGen;
-                try {
-                  await helper.request("record_start", { generation: gen });
-                } catch (err: unknown) {
-                  if (this.activeRecordGen === gen && !this.closed) {
-                    this.options.onEvent?.({
-                      event: "notice",
-                      message:
-                        `native input recording restart failed: ${err instanceof Error ? err.message : String(err)}`.slice(
-                          0,
-                          500,
-                        ),
-                    });
+            // On helper restart, confirm every active recording banner BEFORE re-enabling capture (M4).
+            if (
+              this.recording ||
+              this.indicator?.mode === "recording" ||
+              this.activeRecordGen !== null
+            ) {
+              this.enqueueRecordSync(async () => {
+                if (this.closed || !helper.alive) return;
+                if (this.indicator?.mode === "recording") {
+                  try {
+                    await helper.request("indicator", this.indicatorArgs());
+                  } catch (err: unknown) {
+                    if (!this.closed) {
+                      this.stopLocalRecording();
+                      this.options.onEvent?.({
+                        event: "notice",
+                        message:
+                          `recording indicator replay failed; local capture stopped: ${err instanceof Error ? err.message : String(err)}`.slice(
+                            0,
+                            500,
+                          ),
+                      });
+                    }
+                    return;
                   }
                 }
-              }
-            };
-            if (this.recording || this.activeRecordGen !== null) {
-              void replayRecordingAndCapture();
+                if (this.recording) {
+                  try {
+                    await helper.request("recording", this.recordingArgs());
+                  } catch (err: unknown) {
+                    if (!this.closed) {
+                      this.stopLocalRecording();
+                      this.options.onEvent?.({
+                        event: "notice",
+                        message:
+                          `recording indicator replay failed; local capture stopped: ${err instanceof Error ? err.message : String(err)}`.slice(
+                            0,
+                            500,
+                          ),
+                      });
+                    }
+                    return;
+                  }
+                }
+                if (this.activeRecordGen !== null && !this.closed) {
+                  const gen = this.activeRecordGen;
+                  try {
+                    await helper.request("record_start", { generation: gen });
+                  } catch (err: unknown) {
+                    if (this.activeRecordGen === gen && !this.closed) {
+                      this.options.onEvent?.({
+                        event: "notice",
+                        message:
+                          `native input recording restart failed: ${err instanceof Error ? err.message : String(err)}`.slice(
+                            0,
+                            500,
+                          ),
+                      });
+                    }
+                  }
+                }
+              });
             }
             if (this.inputListeners.size > 0) {
               void helper.request("watch_input", { on: true }).catch(() => {

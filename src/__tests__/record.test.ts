@@ -157,6 +157,7 @@ describe("parseHelperEvent BOFF-19528 frames", () => {
       event: "record",
       input: { kind: "key", keys: ["ctrl", "s"] },
     });
+    // Non-plain text frames (secret or unknown) are redacted at the TS boundary (M3).
     expect(
       parseHelperEvent({
         event: "record",
@@ -164,7 +165,26 @@ describe("parseHelperEvent BOFF-19528 frames", () => {
       }),
     ).toEqual({
       event: "record",
-      input: { kind: "text", text: "secret-pass", fieldSecret: "secret" },
+      input: { kind: "text", text: "\u2022", fieldSecret: "secret" },
+    });
+    expect(
+      parseHelperEvent({
+        event: "record",
+        input: { kind: "text", text: "ambiguous", fieldSecret: "unknown" },
+      }),
+    ).toEqual({
+      event: "record",
+      input: { kind: "text", text: "\u2022", fieldSecret: "unknown" },
+    });
+    // Explicitly verified plain text preserves its characters.
+    expect(
+      parseHelperEvent({
+        event: "record",
+        input: { kind: "text", text: "plain-ok", fieldSecret: "plain" },
+      }),
+    ).toEqual({
+      event: "record",
+      input: { kind: "text", text: "plain-ok", fieldSecret: "plain" },
     });
     // Missing fieldSecret on text fails closed to "unknown" with text masked.
     expect(
@@ -294,20 +314,37 @@ describe("onRecordInput native hook", () => {
     expect(
       resolveDeskFieldSecret(received[0] as { fieldSecret: "secret" }),
     ).toBe("secret");
+    expect((received[0] as { text: string }).text).toBe("\u2022");
     expect(
       resolveDeskFieldSecret(received[1] as { fieldSecret: "unknown" }),
     ).toBe("unknown");
+    expect((received[1] as { text: string }).text).toBe("\u2022");
     expect(
       resolveDeskFieldSecret(received[2] as { fieldSecret: "plain" }),
     ).toBe("plain");
+    expect((received[2] as { text: string }).text).toBe("b");
 
+    // Reusing the same callback after stop: old unsubscribe cannot remove the new token (L3).
+    const reused: DeskProviderRecordInput[] = [];
+    const cb = (ev: DeskProviderRecordInput) => void reused.push(ev);
+    const oldUnsub = backend.onRecordInput(cb);
+    backend.stopLocalRecording();
+    const newUnsub = backend.onRecordInput(cb);
+    oldUnsub(); // must not affect newUnsub
+    await waitUntil(
+      () => sent.filter(([op]) => op === "record_start").length >= 2,
+    );
+    await (
+      await helperOf(backend)
+    ).request("emit_record", {
+      input: { kind: "text", text: "ok", fieldSecret: "plain" },
+    });
+    expect(reused).toHaveLength(1);
+    newUnsub();
     unsub1();
     unsub1(); // idempotent
-    await Bun.sleep(30);
-    expect(sent.map(([op]) => op)).toEqual(["record_start"]);
     unsub2();
     await waitUntil(() => sent.some(([op]) => op === "record_stop"));
-    expect(sent.map(([op]) => op)).toEqual(["record_start", "record_stop"]);
     await backend.close();
   });
 
@@ -422,6 +459,22 @@ describe("pickPoint native click-swallowing hook", () => {
     await (await helperOf(backend)).request("die").catch(() => undefined);
     expect(await crashing).toBeNull();
     await backend.close();
+
+    // Unacknowledged pick_cancel kills the helper cleanly so grabs cannot leak (M8, L4).
+    const stuck = new X11DeskBackend({
+      display: ":99",
+      env: { PATH: process.env.PATH },
+      start: fakeStarter("ready", [], { FAKE_PICK_CANCEL_FAIL: "1" }),
+    });
+    const acStuck = new AbortController();
+    const stuckPick = stuck.pickPoint({
+      timeoutMs: 2_000,
+      signal: acStuck.signal,
+    });
+    await Bun.sleep(30);
+    acStuck.abort();
+    expect(await stuckPick).toBeNull();
+    await stuck.close();
 
     // Malformed point frame fails closed to null.
     const bad = new X11DeskBackend({

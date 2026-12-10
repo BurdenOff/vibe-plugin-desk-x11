@@ -172,8 +172,8 @@ export function parseHelperEvent(
     let input: DeskProviderRecordInput = parsed.value;
     if (input.kind === "text") {
       const secret = resolveDeskFieldSecret(input);
-      if (input.fieldSecret === undefined) {
-        // Missing fieldSecret fails closed to "unknown" AND masks raw text at the boundary (M2).
+      if (secret !== "plain") {
+        // Enforce boundary invariant: never forward unredacted text unless explicitly verified "plain" (M3).
         input = { ...input, text: "\u2022", fieldSecret: secret };
       }
     }
@@ -554,17 +554,29 @@ export class X11Helper {
     }
   }
 
-  /** Stop the helper and wait briefly for the OS process to exit (H3). */
-  async killAndWait(timeoutMs = 500): Promise<void> {
+  /**
+   * Stop the helper and wait up to `timeoutMs` for confirmed OS process exit,
+   * escalating SIGTERM -> SIGKILL within the deadline. Returns `true` when exit
+   * was confirmed before the deadline (M8).
+   */
+  async killAndWait(timeoutMs = 1_500): Promise<boolean> {
     const child = this.child;
-    const running =
+    const isRunning = () =>
       child !== null && child.exitCode === null && child.signalCode === null;
     this.kill();
-    if (!running) return;
-    await new Promise<void>((resolve) => {
+    if (!isRunning()) return true;
+    const killAfterMs = Math.max(50, Math.min(400, Math.floor(timeoutMs / 2)));
+    const sigkillTimer = setTimeout(() => {
+      if (isRunning()) {
+        child?.kill("SIGKILL");
+      }
+    }, killAfterMs);
+    sigkillTimer.unref?.();
+    return new Promise<boolean>((resolve) => {
       const done = () => {
         clearTimeout(timer);
-        resolve();
+        clearTimeout(sigkillTimer);
+        resolve(!isRunning());
       };
       const timer = setTimeout(done, timeoutMs);
       timer.unref?.();

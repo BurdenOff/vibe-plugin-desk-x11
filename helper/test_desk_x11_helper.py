@@ -1977,6 +1977,16 @@ class Boff19528Test(unittest.TestCase):
         self.assertEqual(tracker.feed(h.XI_RAW_KEY_PRESS, raw(9, 7), xtest), ("key", ["ctrl", "s"]))
         self.assertIsNone(tracker.feed(h.XI_RAW_KEY_RELEASE, raw(11, 7), xtest))
 
+        # Caps Lock via live modifier mask produces uppercase without Shift (M11).
+        self.assertEqual(
+            tracker.feed(h.XI_RAW_KEY_PRESS, raw(8, 7), xtest, mask=h.X.LockMask),
+            ("text", "A"),
+        )
+        # Seeded modifier mask is respected on first press (M11).
+        tracker.seed_mask(h.X.ControlMask)
+        self.assertEqual(tracker.feed(h.XI_RAW_KEY_PRESS, raw(9, 7), xtest), ("key", ["ctrl", "s"]))
+        tracker.forget()
+
     def test_double_click_tracker(self):
         now = [10.0]
         dc = h.DoubleClickTracker(clock=lambda: now[0])
@@ -2067,11 +2077,34 @@ class Boff19528Test(unittest.TestCase):
             h.classify_accessible_secret(Acc(60), "text", "Name", active_states, {}, Mod, acc_pid=10, expected_pid=20),
             "unknown",
         )
+        # Terminal role MUST fail closed to unknown even if editable + PID matched (H3).
+        self.assertEqual(
+            h.classify_accessible_secret(Acc(60), "terminal", "bash", active_states, {}, Mod, acc_pid=10, expected_pid=10),
+            "unknown",
+        )
+        # Non-editable text widget fails closed to unknown (H3).
+        non_editable_text = StrictStates([2, 3, 4])
+        self.assertEqual(
+            h.classify_accessible_secret(Acc(60), "text", "ReadOnly", non_editable_text, {}, Mod, acc_pid=10, expected_pid=10),
+            "unknown",
+        )
         # Verified plain active text entry with matching PID -> plain (no TypeError!)
         self.assertEqual(
             h.classify_accessible_secret(Acc(60), "text", "Name", active_states, {}, Mod, acc_pid=10, expected_pid=10),
             "plain",
         )
+        # RecorderWorker sandwich check fails closed on field switch, focus_seq bump, or stale pre-check (H1).
+        worker = h.RecorderWorker(lambda: False, lambda: 42)
+        worker.set_generation(1)
+        seq = worker.current_focus_seq()
+        self.assertFalse(worker._verify_sandwich_plain(42, 10, 100.0, seq, (10, "text", "Name", (0,))))
+        worker.last_field = (42, 10, (10, "password text", "Pass", (1,)), "secret", 99.9)
+        self.assertFalse(worker._verify_sandwich_plain(42, 10, 100.0, seq, (10, "text", "Name", (0,))))
+        worker.last_field = (42, 10, (10, "text", "Name", (0,)), "plain", 99.9)
+        self.assertTrue(worker._verify_sandwich_plain(42, 10, 100.0, seq, (10, "text", "Name", (0,))))
+        self.assertFalse(worker._verify_sandwich_plain(42, 10, 105.0, seq, (10, "text", "Name", (0,))))
+        worker.bump_focus_seq()
+        self.assertFalse(worker._verify_sandwich_plain(42, 10, 100.0, seq, (10, "text", "Name", (0,))))
         # AT-SPI unavailable -> unknown
         prev = h.Atspi
         h.Atspi = None
@@ -2092,9 +2125,16 @@ class Boff19528Test(unittest.TestCase):
         actual = {"app": "Mousepad", "instance": "mousepad", "className": "Mousepad", "title": "Notes", "processName": "mousepad"}
         self.assertIsNone(h.window_matches_expected(parsed, actual))
         self.assertIsNotNone(h.window_matches_expected(parsed, None))
-        self.assertIsNotNone(h.window_matches_expected(parsed, {**actual, "app": "Firefox", "instance": "firefox", "className": "Firefox"}))
+        app_err = h.window_matches_expected(parsed, {**actual, "app": "Firefox", "instance": "firefox", "className": "Firefox"})
+        self.assertIsNotNone(app_err)
+        self.assertNotIn("Firefox", app_err)  # non-disclosing by default (M2)
         self.assertIsNotNone(h.window_matches_expected(parsed, {**actual, "processName": None}))
-        self.assertIsNotNone(h.window_matches_expected(parsed, {**actual, "title": "Other"}))
+        title_err = h.window_matches_expected(parsed, {**actual, "title": "SecretTitle"})
+        self.assertIsNotNone(title_err)
+        self.assertNotIn("SecretTitle", title_err)  # non-disclosing by default (M2)
+        # verified_process_name reads /proc/<pid>/exe and never falls back to comm (M1).
+        self.assertIsNotNone(h.verified_process_name(h.os.getpid()))
+        self.assertIsNone(h.verified_process_name(999_999_999))
 
     def test_pick_point_on_display_grabs_swallows_and_always_ungrabs(self):
         import threading
@@ -2156,9 +2196,13 @@ class Boff19528Test(unittest.TestCase):
             def sync(self):
                 self.synced += 1
 
-        # Swallows wheel, captures ButtonPress + ButtonRelease, always ungrabs.
+        # Swallows wheel pair, rejects SendEvent, captures ButtonPress + ButtonRelease, always ungrabs.
+        ev_synth = Ev(h.X.ButtonPress, detail=1, root_x=1, root_y=1)
+        ev_synth.send_event = True
         d = FakeDisplay([
+            ev_synth,
             Ev(h.X.ButtonPress, detail=4, root_x=1, root_y=2),
+            Ev(h.X.ButtonRelease, detail=4, root_x=1, root_y=2),
             Ev(h.X.ButtonPress, detail=1, root_x=320, root_y=180),
             Ev(h.X.ButtonRelease, detail=1, root_x=320, root_y=180),
         ])
