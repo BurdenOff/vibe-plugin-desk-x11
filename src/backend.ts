@@ -883,6 +883,8 @@ export class X11DeskBackend implements DeskBackend {
     this.recordingCallSeq += 1;
     if (this.indicator?.mode === "recording") {
       this.indicator = null;
+    }
+    if (this.indicator === null) {
       this.indicatorCallSeq += 1;
     }
     if (this.closed) return;
@@ -1257,7 +1259,12 @@ export class X11DeskBackend implements DeskBackend {
 
       // Step D: Clear or replace non-recording banners ONLY AFTER Step A stopped capture
       // and Step C confirmed any replacement recording banner.
-      if (!wantRecActive && st.recordingKey !== "null" && !failedRecClear) {
+      if (
+        !wantRecActive &&
+        st.recordingKey !== "null" &&
+        !failedRecClear &&
+        recClearRetries < maxClearRetries
+      ) {
         if (
           (st.captureGen !== 0 || st.uncertainCaptureGen !== null) &&
           !(wantIndRec && st.indicatorKey === wantIndKey)
@@ -1270,9 +1277,10 @@ export class X11DeskBackend implements DeskBackend {
           state: null,
         });
         if (res.ok) {
-          st.recordingKey = st.stopEpoch === beforeEpoch ? "null" : "unknown";
+          // Both recording(null) and native Stop clear recording; neither can draw a banner.
+          st.recordingKey = "null";
           recClearRetries = 0;
-        } else {
+        } else if (st.stopEpoch === beforeEpoch) {
           st.recordingKey = "unknown";
           recClearRetries += 1;
           failedRecClear = true;
@@ -1295,7 +1303,8 @@ export class X11DeskBackend implements DeskBackend {
       if (
         !wantIndRec &&
         st.indicatorKey !== wantIndKey &&
-        wantIndKey !== failedControlKey
+        wantIndKey !== failedControlKey &&
+        controlRetries < maxClearRetries
       ) {
         const mayShowRec =
           st.indicatorOverlay === "recording" ||
@@ -1316,16 +1325,21 @@ export class X11DeskBackend implements DeskBackend {
         );
         if (res.ok) {
           controlRetries = 0;
-          if (st.stopEpoch === beforeEpoch) {
+          if (wantIndKey === "null") {
+            // Clear-only request succeeded: neither indicator(null) nor native Stop can
+            // install a recording overlay, so the indicator is definitively gone.
+            st.indicatorKey = "null";
+            st.indicatorOverlay = "none";
+          } else if (st.stopEpoch === beforeEpoch) {
             st.indicatorKey = wantIndKey;
-            st.indicatorOverlay = wantIndKey === "null" ? "none" : "control";
+            st.indicatorOverlay = "control";
           } else {
             st.indicatorKey = "unknown";
             if (mayShowRec) {
               st.indicatorOverlay = "ambiguous";
             }
           }
-        } else {
+        } else if (wantIndKey !== "null" || st.stopEpoch === beforeEpoch) {
           controlRetries += 1;
           failedControlKey = wantIndKey;
           failedControlCallSeq = snapIndCall;
