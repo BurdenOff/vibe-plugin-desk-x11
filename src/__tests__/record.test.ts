@@ -556,6 +556,41 @@ describe("showRecording and recording Stop button", () => {
     expect(stopIdx).toBeGreaterThan(-1);
     expect(stopIdx).toBeLessThan(clearRecIdx);
     unsubCap();
+
+    // Replacing unified recording-mode indicator with non-null control indicator stops capture first (H4).
+    sent.length = 0;
+    backend.showIndicator({
+      stewardId: "s-1",
+      stewardName: "FluidGrids",
+      since: "2026-12-09T12:00:00.000Z",
+      mode: "recording",
+    });
+    const unsubUnified = backend.onRecordInput(() => undefined);
+    await waitUntil(() => sent.some(([op]) => op === "record_start"));
+    backend.showIndicator({
+      stewardId: "s-1",
+      stewardName: "Steward",
+      since: "2026-12-09T12:01:00.000Z",
+      mode: "control",
+    });
+    await waitUntil(
+      () =>
+        sent.some(([op]) => op === "record_stop") &&
+        sent.some(
+          ([op, args]) =>
+            op === "indicator" &&
+            (args as { state?: { mode?: string } }).state?.mode === "control",
+        ),
+    );
+    const uStopIdx = sent.findIndex(([op]) => op === "record_stop");
+    const uCtrlIdx = sent.findLastIndex(
+      ([op, args]) =>
+        op === "indicator" &&
+        (args as { state?: { mode?: string } }).state?.mode === "control",
+    );
+    expect(uStopIdx).toBeGreaterThan(-1);
+    expect(uStopIdx).toBeLessThan(uCtrlIdx);
+    unsubUnified();
     await backend.close();
 
     // Recording indicator failure stops active local recording and emits notice (M5).

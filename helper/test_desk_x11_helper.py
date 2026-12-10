@@ -2088,6 +2088,18 @@ class Boff19528Test(unittest.TestCase):
             h.classify_accessible_secret(Acc(60), "text", "ReadOnly", non_editable_text, {}, Mod, acc_pid=10, expected_pid=10),
             "unknown",
         )
+        # Exhausted or failing ancestor walk fails closed to unknown (H1).
+        class DeepAcc(Acc):
+            def get_parent(self):
+                return self
+
+            def get_role_name(self):
+                return "panel"
+
+        self.assertEqual(
+            h.classify_accessible_secret(DeepAcc(60), "text", "Name", active_states, {}, Mod, acc_pid=10, expected_pid=10),
+            "unknown",
+        )
         # Verified plain active text entry with matching PID -> plain (no TypeError!)
         self.assertEqual(
             h.classify_accessible_secret(Acc(60), "text", "Name", active_states, {}, Mod, acc_pid=10, expected_pid=10),
@@ -2217,7 +2229,7 @@ class Boff19528Test(unittest.TestCase):
         self.assertIsNone(h.pick_point_on_display(d_half, 1000, threading.Event()))
         self.assertEqual(d_half.ungrabbed, 1)
 
-        # Clicking the recording Stop button triggers on_stop and cancels pick (M8).
+        # Clicking the recording Stop button with primary button 1 triggers on_stop and cancels pick.
         stopped = []
         d_stop = FakeDisplay([
             Ev(h.X.ButtonPress, detail=1, root_x=510, root_y=10),
@@ -2234,6 +2246,24 @@ class Boff19528Test(unittest.TestCase):
         )
         self.assertEqual(stopped, [True])
         self.assertEqual(d_stop.ungrabbed, 1)
+
+        # Right-click (detail=3) on the Stop rectangle must NOT trigger Stop (M6).
+        stopped_r = []
+        d_stop_r = FakeDisplay([
+            Ev(h.X.ButtonPress, detail=3, root_x=510, root_y=10),
+            Ev(h.X.ButtonRelease, detail=3, root_x=510, root_y=10),
+        ])
+        self.assertEqual(
+            h.pick_point_on_display(
+                d_stop_r,
+                1000,
+                threading.Event(),
+                get_stop_rect=lambda: (500, 4, 56, 24),
+                on_stop=lambda: stopped_r.append(True),
+            ),
+            {"x": 510, "y": 10, "button": "right"},
+        )
+        self.assertEqual(stopped_r, [])
 
         # Multi-button press: releasing the second button before the candidate button must NOT return candidate early.
         d_multi = FakeDisplay([

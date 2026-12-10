@@ -1093,26 +1093,29 @@ def _acc_field_key(acc: Any, pid: Optional[int], role: str, name: str) -> Tuple[
 
 
 def _ancestor_secret_override(acc: Any) -> Optional[str]:
-    """Check ancestors up to depth 8: password ancestor -> 'secret', terminal -> 'unknown' (H3)."""
+    """Check ancestors up to depth 8: password ancestor -> 'secret', terminal/incomplete/error -> 'unknown' (H1, H3)."""
     if not hasattr(acc, "get_parent"):
         return None
     cur = acc
     for _ in range(8):
         try:
             cur = cur.get_parent()
-        except Exception:  # noqa: BLE001
-            return None
+        except Exception:  # noqa: BLE001 - fail closed on failed ancestry read
+            return "unknown"
         if cur is None:
             return None
         try:
             r = role_name(cur)
-        except Exception:  # noqa: BLE001
-            return None
+        except Exception:  # noqa: BLE001 - fail closed on unreadable ancestor role
+            return "unknown"
         if r == "password text":
             return "secret"
         if r in AMBIGUOUS_CONTAINER_ROLES:
             return "unknown"
-    return None
+        if r in ("application", "desktop frame"):
+            return None
+    # Exhausted depth without reaching top of tree: fail closed (H1).
+    return "unknown"
 
 
 def classify_accessible_secret(
@@ -1199,12 +1202,23 @@ def focused_field_identity_and_secret(
         return None, "unknown"
     try:
         found: List[Tuple[Tuple[Any, ...], str]] = []
+        same_pid_has_secret = False
 
         def visit(node: Any, role: str, name: str, _app: str, _title: str, pid: Optional[int]) -> bool:
+            nonlocal same_pid_has_secret
+            if expected_pid is not None and pid is not None and pid != expected_pid:
+                return True
             states = _states(node)
+            is_node_secret = role == "password text" or _is_secret(node, role, name)
+            if not is_node_secret and Atspi is not None and hasattr(Atspi, "Role") and hasattr(Atspi.Role, "PASSWORD_TEXT"):
+                try:
+                    if node.get_role() == Atspi.Role.PASSWORD_TEXT:
+                        is_node_secret = True
+                except Exception:  # noqa: BLE001
+                    pass
+            if is_node_secret:
+                same_pid_has_secret = True
             if _has(states, "FOCUSED"):
-                if expected_pid is not None and pid is not None and pid != expected_pid:
-                    return True
                 try:
                     raw_attrs = node.get_attributes()
                     attrs: Optional[Dict[str, Any]] = raw_attrs if isinstance(raw_attrs, dict) else {}
@@ -1219,6 +1233,8 @@ def focused_field_identity_and_secret(
                     acc_pid=pid,
                     expected_pid=expected_pid,
                 )
+                if result == "secret":
+                    same_pid_has_secret = True
                 found.append((_acc_field_key(node, pid, role, name), result))
                 if result == "secret":
                     return False
@@ -1234,7 +1250,12 @@ def focused_field_identity_and_secret(
             return key, "secret"
         if len(found) > 1 or truncated:
             return None, "unknown"
-        return found[0]
+        key, cls = found[0]
+        # If any showing password/secret field exists in the same process, fail closed so
+        # a programmatic same-window plain->password->plain focus bounce cannot leak text (H1).
+        if cls == "plain" and same_pid_has_secret:
+            return key, "unknown"
+        return key, cls
     except Exception:  # noqa: BLE001
         return None, "unknown"
     finally:
@@ -2072,6 +2093,10 @@ class RecorderWorker(threading.Thread):
                 payload = item["payload"]
                 if self._still_valid(gen, created_at) and not self.is_locked_fn():
                     emit("record", generation=gen, input=payload)
+                # Refresh focused-field observation after clicks/window switches without queuing
+                # a separate probe item behind input events (H1, M9).
+                if item.get("refresh_focus"):
+                    self._refresh_field(item.get("focus_xid"), item.get("expected_pid"), item_seq)
             elif kind == "text":
                 expected_pid = item.get("expected_pid")
                 focus_xid = item.get("focus_xid")
@@ -2123,6 +2148,8 @@ class RecorderWorker(threading.Thread):
                     if field_secret != "plain" or not self._verify_sandwich_plain(
                         focus_xid, expected_pid, created_at, item_seq, field_key
                     ):
+                        self.bump_focus_seq()
+                        self.last_field = None
                         continue
                 if not self._still_valid(gen, created_at):
                     continue
@@ -2132,6 +2159,24 @@ class RecorderWorker(threading.Thread):
                     self.drain()
                     continue
                 emit("record", generation=gen, input={"kind": "key", "keys": keys, "at": item["at"]})
+                # A shortcut/navigation key may move focus; advance seq and refresh observation cleanly (M9).
+                new_seq = self.bump_focus_seq()
+                self._refresh_field(focus_xid, expected_pid, new_seq)
+
+    def _refresh_field(self, focus_xid: Optional[int], expected_pid: Optional[int], expected_seq: int) -> None:
+        if focus_xid is None or expected_pid is None:
+            self.last_field = None
+            return
+        cur_key, cur_cls = focused_field_identity_and_secret(expected_pid=expected_pid)
+        if (
+            cur_key is not None
+            and self.current_focus_xid_fn() == focus_xid
+            and self.current_focus_seq() == expected_seq
+            and not self.is_locked_fn()
+        ):
+            self.last_field = (focus_xid, expected_pid, cur_key, cur_cls, time.monotonic())
+        else:
+            self.last_field = None
 
 
 class Controls(threading.Thread):
@@ -2173,15 +2218,18 @@ class Controls(threading.Thread):
         self.record_gen = 0
         self._stop_lock = threading.Lock()
         self._pending_stop_cleanup = False
-        self._last_xtest_btn_at = 0.0
-        self._last_human_btn_at = 0.0
+        self._recent_raw_presses: List[Tuple[int, int, int]] = []
+        self._pointer_mapping: List[int] = []
+        try:
+            self._pointer_mapping = [int(b) for b in self.d.get_pointer_mapping()]
+        except Exception:  # noqa: BLE001
+            self._pointer_mapping = []
         self.worker_d: Any = None
         self.recorder_worker = RecorderWorker(
             self._worker_locked_or_unknown, self._worker_focus_xid
         )
         self.recorder_worker.start()
         self.record_keys: Optional[RecordKeyTracker] = None
-        self.record_clicks = DoubleClickTracker()
         self.last_record_window: Optional[Tuple[str, str, Optional[str]]] = None
         self.own_windows_check: Callable[[int], bool] = lambda _wid: False
         self.click_through_cb: Callable[[int, bool], None] = lambda _wid, _ct: None
@@ -2325,28 +2373,83 @@ class Controls(threading.Thread):
             except Exception as exc:  # noqa: BLE001 - handed back to the caller
                 done.put((False, exc if isinstance(exc, OpError) else offline(str(exc)[:200])))
 
+    def _map_controls_button(self, phys: int) -> int:
+        mapping = getattr(self, "_pointer_mapping", None)
+        if mapping and 1 <= phys <= len(mapping):
+            return int(mapping[phys - 1])
+        return phys
+
+    def _verify_stop_click_source(self, ev: Any) -> bool:
+        """Per-event source check for Stop button: primary button 1, no SendEvent,
+        and matching non-XTEST XI2 raw press by mapped button and server timestamp (M6)."""
+        if getattr(ev, "send_event", False) or int(getattr(ev, "detail", 0)) != 1:
+            return False
+        if getattr(self, "xi_version", (0, 0)) < (2, 1):
+            return True
+        ev_time = getattr(ev, "time", None)
+        buf = getattr(self, "_recent_raw_presses", [])
+        matches: List[int] = []
+        for idx, (logical_btn, rtime, _rsrc) in enumerate(buf):
+            if logical_btn != 1:
+                continue
+            if ev_time is not None:
+                diff = (int(ev_time) - int(rtime)) & 0xFFFFFFFF
+                if diff >= 0x80000000:
+                    diff -= 0x100000000
+                if abs(diff) > 30:
+                    continue
+            matches.append(idx)
+        if not matches:
+            return False
+        sources = {buf[i][2] for i in matches}
+        for idx in reversed(matches):
+            buf.pop(idx)
+        if len(sources) != 1:
+            return False
+        src = next(iter(sources))
+        return src not in self.xtest_devices and src in self.known_devices
+
     def _events(self) -> None:
+        # Drain queued events first and process kill hotkey + Stop button in a priority pass
+        # so Stop is never delayed behind raw recording lookups (M5).
+        batch: List[Any] = []
         while self.d.pending_events():
-            ev = self.d.next_event()
-            stop_button = getattr(self, "stop_button", None)
-            recording = getattr(self, "recording", False)
+            batch.append(self.d.next_event())
+        if not batch:
+            return
+        stop_button = getattr(self, "stop_button", None)
+        # First capture XI2 raw button press timestamps so Stop clicks verify per-event source (M6).
+        raw_press_buf = getattr(self, "_recent_raw_presses", None)
+        for ev in batch:
+            if (
+                ev.type == GENERIC_EVENT
+                and self.xi_opcode is not None
+                and getattr(ev, "extension", None) == self.xi_opcode
+                and getattr(ev, "evtype", -1) == XI_RAW_BUTTON_PRESS
+            ):
+                data = getattr(ev, "data", None)
+                if raw_press_buf is not None and isinstance(data, (bytes, bytearray)) and len(data) >= RAW_EVENT_HEAD.size:
+                    _m, rtime, rdet, rsrc = RAW_EVENT_HEAD.unpack_from(bytes(data))
+                    if len(raw_press_buf) >= 64:
+                        raw_press_buf.pop(0)
+                    raw_press_buf.append((self._map_controls_button(int(rdet)), int(rtime), int(rsrc)))
+        # Priority pass: handle kill hotkey and Stop button immediately.
+        remaining: List[Any] = []
+        for ev in batch:
             if ev.type == X.KeyPress and ev.detail == self.kill_code and self.kill_code:
                 self._kill()
-            elif ev.type == X.Expose and self.label is not None and ev.window.id == self.label.id:
+            elif ev.type == X.ButtonPress and stop_button is not None and ev.window.id == stop_button.id:
+                if self._verify_stop_click_source(ev):
+                    self._stop_button_pressed()
+            else:
+                remaining.append(ev)
+        for ev in remaining:
+            stop_button = getattr(self, "stop_button", None)
+            recording = getattr(self, "recording", False)
+            if ev.type == X.Expose and self.label is not None and ev.window.id == self.label.id:
                 self._draw_label()
             elif ev.type == X.Expose and stop_button is not None and ev.window.id == stop_button.id:
                 self._draw_stop_button()
-            elif ev.type == X.ButtonPress and stop_button is not None and ev.window.id == stop_button.id:
-                # Reject synthetic SendEvent, wheel buttons, non-primary clicks, and XTEST clicks (M6).
-                if getattr(ev, "send_event", False) or int(getattr(ev, "detail", 0)) != 1:
-                    continue
-                now = time.monotonic()
-                if now - getattr(self, "_last_xtest_btn_at", 0.0) < 0.08:
-                    continue
-                if getattr(self, "xi_version", (0, 0)) >= (2, 1):
-                    if now - getattr(self, "_last_human_btn_at", 0.0) > 0.25:
-                        continue
-                self._stop_button_pressed()
             elif (
                 recording
                 and ev.type == X.PropertyNotify
@@ -2356,6 +2459,11 @@ class Controls(threading.Thread):
             ):
                 self._emit_active_window()
             elif ev.type == X.MappingNotify:
+                if hasattr(self.d, "get_pointer_mapping"):
+                    try:
+                        self._pointer_mapping = [int(b) for b in self.d.get_pointer_mapping()]
+                    except Exception:  # noqa: BLE001
+                        pass
                 # Reading the new maps waits for replies, which cannot come
                 # while the main connection holds the server for a scoped
                 # check; the kill chord must be seen meanwhile. So the maps
@@ -2387,13 +2495,6 @@ class Controls(threading.Thread):
                         if self.throttle.due(kind):
                             emit("input", kind=kind)
                     continue
-                if evtype == XI_RAW_BUTTON_PRESS and isinstance(data, (bytes, bytearray)) and len(data) >= RAW_EVENT_HEAD.size:
-                    _m, _t, _det, src = RAW_EVENT_HEAD.unpack_from(bytes(data))
-                    now_btn = time.monotonic()
-                    if src in self.xtest_devices:
-                        self._last_xtest_btn_at = now_btn
-                    elif src in self.known_devices:
-                        self._last_human_btn_at = now_btn
                 # The passive grab sees the hotkey unless another client
                 # holds the keyboard; the raw events see it in both cases,
                 # and _kill drops the second report of one press.
@@ -2696,7 +2797,6 @@ class Controls(threading.Thread):
                 self.record_keys.seed_mask(int(self.root.query_pointer().mask))
             except Exception:  # noqa: BLE001
                 pass
-            self.record_clicks.reset()
             self.last_record_window = self._read_active_window_tuple()
             if self.keymap is None:
                 self.keymap = KeymapReader(self._keymap_read)
@@ -2734,7 +2834,6 @@ class Controls(threading.Thread):
         self.record_gen = 0
         self.recorder_worker.set_generation(0)
         self.record_keys = None
-        self.record_clicks.reset()
         self.last_record_window = None
         try:
             self._select_raw()
@@ -2772,7 +2871,7 @@ class Controls(threading.Thread):
                 bx, by, bw, bh = btn_rect
                 if bx <= x < bx + bw and by <= y < by + bh:
                     return
-            # Clicks can move focus between fields: bump focus_seq and probe new focus (H1).
+            # Clicks can move focus between fields: bump focus_seq and refresh in worker (H1, M9).
             new_seq = self.recorder_worker.bump_focus_seq()
             payload: Dict[str, Any] = {
                 "kind": "pointer",
@@ -2782,12 +2881,17 @@ class Controls(threading.Thread):
                 "count": 1,
                 "at": utc_iso_now(),
             }
-            self.recorder_worker.enqueue(gen, ingress_at, {"op": "direct", "payload": payload}, seq=new_seq)
             focus_xid, expected_pid = self._focused_xid_and_pid()
             self.recorder_worker.enqueue(
                 gen,
                 ingress_at,
-                {"op": "probe_focus", "focus_xid": focus_xid, "expected_pid": expected_pid},
+                {
+                    "op": "direct",
+                    "payload": payload,
+                    "refresh_focus": True,
+                    "focus_xid": focus_xid,
+                    "expected_pid": expected_pid,
+                },
                 seq=new_seq,
             )
             return
@@ -2809,8 +2913,9 @@ class Controls(threading.Thread):
             keys = [clean_display_str(k, 32) for k in value[:8]]
             keys = [k for k in keys if k]
             if keys:
-                # Special keys / chords can move focus between password and plain fields (H1).
-                new_seq = self.recorder_worker.bump_focus_seq()
+                # Pass current seq so printable chords pass sandwich check; worker bumps seq
+                # and refreshes focus right after emitting without queuing a blocking probe (M9).
+                cur_seq = self.recorder_worker.current_focus_seq()
                 self.recorder_worker.enqueue(
                     gen,
                     ingress_at,
@@ -2821,13 +2926,7 @@ class Controls(threading.Thread):
                         "expected_pid": expected_pid,
                         "at": utc_iso_now(),
                     },
-                    seq=new_seq,
-                )
-                self.recorder_worker.enqueue(
-                    gen,
-                    ingress_at,
-                    {"op": "probe_focus", "focus_xid": focus_xid, "expected_pid": expected_pid},
-                    seq=new_seq,
+                    seq=cur_seq,
                 )
         elif kind == "text" and isinstance(value, str) and value:
             cur_seq = self.recorder_worker.current_focus_seq()
@@ -2890,12 +2989,17 @@ class Controls(threading.Thread):
         if proc:
             payload["processName"] = proc
         new_seq = self.recorder_worker.bump_focus_seq()
-        self.recorder_worker.enqueue(gen, ingress_at, {"op": "direct", "payload": payload}, seq=new_seq)
         focus_xid, expected_pid = self._focused_xid_and_pid()
         self.recorder_worker.enqueue(
             gen,
             ingress_at,
-            {"op": "probe_focus", "focus_xid": focus_xid, "expected_pid": expected_pid},
+            {
+                "op": "direct",
+                "payload": payload,
+                "refresh_focus": True,
+                "focus_xid": focus_xid,
+                "expected_pid": expected_pid,
+            },
             seq=new_seq,
         )
 
@@ -2909,7 +3013,15 @@ class Controls(threading.Thread):
             return self.screen.white_pixel
 
     def _overlay(
-        self, x: int, y: int, w: int, h: int, bg: int, events: int = 0, click_through: bool = True
+        self,
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+        bg: int,
+        events: int = 0,
+        click_through: bool = True,
+        target_list: Optional[List[Any]] = None,
     ) -> Any:
         window = self.root.create_window(
             x, y, max(1, w), max(1, h), 0, self.screen.root_depth,
@@ -2928,7 +3040,7 @@ class Controls(threading.Thread):
                 confirmed_click_through = False
         self.own(window.id, True)
         self.click_through_cb(window.id, confirmed_click_through)
-        self.windows.append(window)
+        (target_list if target_list is not None else self.windows).append(window)
         return window
 
     def _load_font(self) -> Any:
@@ -2988,6 +3100,18 @@ class Controls(threading.Thread):
             fg = self.screen.black_pixel
         self._show(text, bg, fg, show_stop_button=is_recording)
 
+    def _destroy_windows(self, windows: Sequence[Any]) -> None:
+        for window in windows:
+            self.own(window.id, False)
+            try:
+                window.destroy()
+            except xerror.XError:
+                pass
+        try:
+            self.d.flush()
+        except xerror.XError:
+            pass
+
     def _show(self, text: str, bg: int, fg: int, show_stop_button: bool = False) -> None:
         if (
             self.windows
@@ -2997,65 +3121,88 @@ class Controls(threading.Thread):
         ):
             self._raise()
             return
-        self._hide()
-        for x, y, w, h in indicator_strips(self.width, self.height):
-            self._overlay(x, y, w, h, bg)
-        font = self._load_font()
-        if font is not None:
-            extents = font.query_text_extents(text.encode("ascii"))
-            text_w = extents.overall_width
-            text_h = extents.font_ascent + extents.font_descent
-        else:
-            text_w, text_h = 7 * len(text), 13
-        btn_w = 56 if show_stop_button else 0
-        gap = 4 if show_stop_button else 0
-        w = min(max(1, self.width - btn_w - gap), text_w + 24)
-        h = text_h + 10
-        total_w = w + gap + btn_w
-        start_x = max(0, (self.width - total_w) // 2)
-        self.label = self._overlay(start_x, INDICATOR_BORDER, w, h, bg, X.ExposureMask)
+        # Build, map, and verify replacement windows BEFORE destroying old ones so a failed
+        # redraw can never drop an active recording banner (H4).
+        new_windows: List[Any] = []
+        new_label: Optional[Any] = None
+        new_gc: Optional[Any] = None
+        new_stop_button: Optional[Any] = None
+        new_stop_gc: Optional[Any] = None
+        new_stop_rect: Optional[Tuple[int, int, int, int]] = None
+        try:
+            for x, y, w, h in indicator_strips(self.width, self.height):
+                self._overlay(x, y, w, h, bg, target_list=new_windows)
+            font = self._load_font()
+            if font is not None:
+                extents = font.query_text_extents(text.encode("ascii"))
+                text_w = extents.overall_width
+                text_h = extents.font_ascent + extents.font_descent
+            else:
+                text_w, text_h = 7 * len(text), 13
+            btn_w = 56 if show_stop_button else 0
+            gap = 4 if show_stop_button else 0
+            w = min(max(1, self.width - btn_w - gap), text_w + 24)
+            h = text_h + 10
+            total_w = w + gap + btn_w
+            start_x = max(0, (self.width - total_w) // 2)
+            new_label = self._overlay(
+                start_x, INDICATOR_BORDER, w, h, bg, X.ExposureMask, target_list=new_windows
+            )
+            new_gc = new_label.create_gc(
+                foreground=fg,
+                background=bg,
+                **({"font": font} if font is not None else {}),
+            )
+            if show_stop_button:
+                btn_x = start_x + w + gap
+                btn_y = INDICATOR_BORDER
+                new_stop_button = self._overlay(
+                    btn_x,
+                    btn_y,
+                    btn_w,
+                    h,
+                    self.red_button,
+                    X.ExposureMask | X.ButtonPressMask,
+                    click_through=False,
+                    target_list=new_windows,
+                )
+                new_stop_rect = (btn_x, btn_y, btn_w, h)
+                new_stop_gc = new_stop_button.create_gc(
+                    foreground=fg,
+                    background=self.red_button,
+                    **({"font": font} if font is not None else {}),
+                )
+            for window in new_windows:
+                window.map()
+                try:
+                    window.configure(stack_mode=X.Above)
+                except xerror.XError:
+                    pass
+            self.d.sync()
+            if new_label is None or new_label.get_attributes().map_state != X.IsViewable:
+                raise offline("indicator banner failed to map")
+            if show_stop_button and (
+                new_stop_button is None or new_stop_button.get_attributes().map_state != X.IsViewable
+            ):
+                raise offline("recording Stop button failed to map")
+        except Exception:
+            self._destroy_windows(new_windows)
+            raise
+        old_windows = self.windows
+        self.windows = new_windows
+        self.label = new_label
         self.label_text = text
         self.label_bg = bg
         self.label_has_stop = show_stop_button
-        self.gc = self.label.create_gc(
-            foreground=fg,
-            background=bg,
-            **({"font": font} if font is not None else {}),
-        )
-        if show_stop_button:
-            btn_x = start_x + w + gap
-            btn_y = INDICATOR_BORDER
-            self.stop_button = self._overlay(
-                btn_x,
-                btn_y,
-                btn_w,
-                h,
-                self.red_button,
-                X.ExposureMask | X.ButtonPressMask,
-                click_through=False,
-            )
-            self.stop_button_rect = (btn_x, btn_y, btn_w, h)
-            self.stop_button_gc = self.stop_button.create_gc(
-                foreground=fg,
-                background=self.red_button,
-                **({"font": font} if font is not None else {}),
-            )
-        for window in self.windows:
-            window.map()
-        self._raise()
-        self.d.sync()
-        # Verify banner and Stop button actually mapped before claiming success (M4).
-        if self.label is None or self.label.get_attributes().map_state != X.IsViewable:
-            self._hide()
-            raise offline("indicator banner failed to map")
-        if show_stop_button and (
-            self.stop_button is None or self.stop_button.get_attributes().map_state != X.IsViewable
-        ):
-            self._hide()
-            raise offline("recording Stop button failed to map")
+        self.gc = new_gc
+        self.stop_button = new_stop_button
+        self.stop_button_rect = new_stop_rect
+        self.stop_button_gc = new_stop_gc
         self._draw_label()
         if show_stop_button:
             self._draw_stop_button()
+        if old_windows:
+            self._destroy_windows(old_windows)
 
     def _draw_label(self) -> None:
         if self.label is None or self.gc is None:
@@ -3597,8 +3744,33 @@ class DeskServer:
             return toplevel
         return self._client_in_frame(toplevel)
 
+    def _read_wm_class_bounded(self, window: Any, strict: bool = False) -> Optional[Tuple[str, str]]:
+        """Read WM_CLASS bounded to MAX_PROP_WORDS so an oversized client property
+        cannot stall a server grab; fails closed when `strict=True` and truncated (M10)."""
+        wm_class_atom = getattr(Xatom, "WM_CLASS", None) or self.atom("WM_CLASS")
+        prop = read_bounded_property(window, wm_class_atom, Xatom.STRING, 128)
+        if prop is None:
+            return None
+        if strict and getattr(prop, "bytes_after", 0) > 0:
+            return None
+        raw = getattr(prop, "value", None)
+        if isinstance(raw, bytes):
+            parts = raw.split(b"\x00")
+            if len(parts) >= 2:
+                return (parts[0].decode("latin-1", "replace"), parts[1].decode("latin-1", "replace"))
+            return None
+        if isinstance(raw, str):
+            parts_s = raw.split("\x00")
+            if len(parts_s) >= 2:
+                return (parts_s[0], parts_s[1])
+            return None
+        # Fallback for unit-test mocks that only implement get_wm_class().
+        if hasattr(window, "get_wm_class"):
+            return window.get_wm_class()
+        return None
+
     def _pid_of(self, window: Any) -> Optional[int]:
-        prop = window.get_full_property(self.atom("_NET_WM_PID"), Xatom.CARDINAL)
+        prop = read_bounded_property(window, self.atom("_NET_WM_PID"), Xatom.CARDINAL, 4)
         if prop is None or not len(prop.value):
             return None
         pid = int(prop.value[0])
@@ -4057,25 +4229,108 @@ class DeskServer:
             {"reason": "keyboard_grabbed"},
         )
 
-    def _deepest_window_at(self, x: int, y: int, deadline: Optional[float] = None) -> Optional[Any]:
-        """Walk from root down to the deepest mapped child containing `(x, y)` (H4)."""
+    def _require_no_passive_key_grab(self, keycode: int, mod_mask: int, windows: Sequence[Any]) -> None:
+        """Under XGrabServer, probe `GrabKey` on `root` and ancestor windows along the
+        delivery path to detect any pre-existing third-party passive key grab that would
+        intercept this XTEST keystroke (H3)."""
+        if not keycode:
+            return
+        seen: set = set()
+        for win in windows:
+            if win is None or win.id in seen:
+                continue
+            seen.add(win.id)
+            catch = xerror.CatchError(xerror.BadAccess)
+            grabbed = False
+            try:
+                win.grab_key(keycode, mod_mask, False, X.GrabModeAsync, X.GrabModeAsync, onerror=catch)
+                self.d.sync()
+                if catch.get_error() is not None:
+                    raise unexpected_window(
+                        "another client holds a passive key grab for this keystroke",
+                        {"reason": "passive_key_grab"},
+                    )
+                grabbed = True
+            except OpError:
+                raise
+            except xerror.XError:
+                raise unexpected_window(
+                    "passive key grab check could not be verified",
+                    {"reason": "passive_key_grab"},
+                ) from None
+            finally:
+                if grabbed:
+                    try:
+                        win.ungrab_key(keycode, mod_mask)
+                        self.d.sync()
+                    except xerror.XError:
+                        pass
+
+    def _require_no_passive_button_grab(self, button: int, mod_mask: int) -> None:
+        """Under XGrabServer, probe `GrabButton` on `root` to detect a pre-existing
+        passive button grab that would intercept a preparatory bound click (H3)."""
+        catch = xerror.CatchError(xerror.BadAccess)
+        grabbed = False
+        try:
+            self.root.grab_button(
+                button,
+                mod_mask,
+                False,
+                X.ButtonPressMask,
+                X.GrabModeAsync,
+                X.GrabModeAsync,
+                X.NONE,
+                X.NONE,
+                onerror=catch,
+            )
+            self.d.sync()
+            if catch.get_error() is not None:
+                raise unexpected_window(
+                    "another client holds a passive button grab at the target",
+                    {"reason": "passive_button_grab"},
+                )
+            grabbed = True
+        except OpError:
+            raise
+        except xerror.XError:
+            raise unexpected_window(
+                "passive button grab check could not be verified",
+                {"reason": "passive_button_grab"},
+            ) from None
+        finally:
+            if grabbed:
+                try:
+                    self.root.ungrab_button(button, mod_mask)
+                    self.d.sync()
+                except xerror.XError:
+                    pass
+
+    def _deepest_window_at(
+        self, x: int, y: int, deadline: Optional[float] = None
+    ) -> Tuple[str, Optional[Any]]:
+        """Walk from root down to the deepest mapped child containing `(x, y)` (H2).
+
+        Returns `("ok", leaf_or_None)` when the walk completed cleanly, or
+        `("error", None)` when the walk hit an X error, depth limit, or deadline
+        so callers fail closed instead of confusing lookup failure with no child."""
         cur = self.root
         cx, cy = x, y
         try:
             for _ in range(MAX_ANCESTORS):
                 if deadline is not None and time.monotonic() > deadline:
-                    return None
+                    return ("error", None)
                 reply = cur.translate_coords(cur, cx, cy)
                 child = getattr(reply, "child", X.NONE)
                 if not child or (isinstance(child, int) and child == X.NONE):
-                    return None if cur.id == self.root.id else cur
+                    return ("ok", None if cur.id == self.root.id else cur)
                 next_win = self.d.create_resource_object("window", int(child)) if isinstance(child, int) else child
-                rel = self.root.translate_coords(next_win, x, y)
+                # In python-xlib, receiver is destination and argument is source (H2).
+                rel = next_win.translate_coords(self.root, x, y)
                 cur = next_win
                 cx, cy = int(rel.x), int(rel.y)
-            return None
+            return ("error", None)
         except xerror.XError:
-            return None
+            return ("error", None)
 
     def _verify_xres_owner_chain(
         self,
@@ -4125,16 +4380,18 @@ class DeskServer:
         except xerror.XError:
             return True
 
-    def _canonical_client(self, window: Any) -> Any:
+    def _canonical_client(self, window: Any, deadline: Optional[float] = None) -> Any:
         """Resolve a window, focused child, or WM frame to its canonical top-level client X window (M10)."""
         if window is None or window.id == self.root.id:
             return None
         try:
             cur = window
             for _ in range(MAX_ANCESTORS):
+                if deadline is not None and time.monotonic() > deadline:
+                    return None
                 if cur is None or cur.id == self.root.id:
                     break
-                if cur.get_wm_class():
+                if self._read_wm_class_bounded(cur, strict=deadline is not None):
                     return cur
                 parent = cur.query_tree().parent
                 cur = None if isinstance(parent, int) else parent
@@ -4143,22 +4400,42 @@ class DeskServer:
             return None
 
     def _window_identity(
-        self, window: Any, verified_pid_only: bool = False
+        self, window: Any, verified_pid_only: bool = False, deadline: Optional[float] = None
     ) -> Optional[Dict[str, Any]]:
         """Live identity of an X client window.
 
         When `verified_pid_only=True` (used for `expectedWindow`), uses ONLY XRes 1.2
-        server-verified PID (never client-controlled `_NET_WM_PID`) and keeps raw
-        unclipped strings plus canonical client XID for exact non-lossy matching (H2, M10)."""
-        client = self._canonical_client(window)
+        server-verified PID, bounded property reads (rejecting truncated replies), and
+        immutable `/proc/<pid>/exe` identity (H2, M1, M10)."""
+        client = self._canonical_client(window, deadline=deadline)
         if client is None:
             return None
         try:
-            wm_class = client.get_wm_class()
+            wm_class = self._read_wm_class_bounded(client, strict=verified_pid_only)
             app_info = app_from_wm_class(wm_class)
             if app_info is None:
                 return None
-            raw_title = self._title(client)
+            if verified_pid_only:
+                name_prop = read_bounded_property(
+                    client, self.atom("_NET_WM_NAME"), self.atom("UTF8_STRING"), MAX_PROP_WORDS
+                )
+                if name_prop is not None:
+                    if getattr(name_prop, "bytes_after", 0) > 0:
+                        return None
+                    val = name_prop.value
+                    raw_title = val.decode("utf-8", "replace") if isinstance(val, bytes) else str(val)
+                else:
+                    wm_name_atom = getattr(Xatom, "WM_NAME", None) or self.atom("WM_NAME")
+                    legacy_prop = read_bounded_property(client, wm_name_atom, X.AnyPropertyType, MAX_PROP_WORDS)
+                    if legacy_prop is not None:
+                        if getattr(legacy_prop, "bytes_after", 0) > 0:
+                            return None
+                        lval = legacy_prop.value
+                        raw_title = lval.decode("latin-1", "replace") if isinstance(lval, bytes) else str(lval)
+                    else:
+                        raw_title = ""
+            else:
+                raw_title = self._title(client)
             pid = self._verified_pid_of(client) if verified_pid_only else (self._verified_pid_of(client) or self._pid_of(client))
             exe_info = read_proc_exe_info(pid) if verified_pid_only else None
             proc = exe_info[0] if exe_info is not None else (None if verified_pid_only else read_proc_comm(pid))
@@ -4180,9 +4457,11 @@ class DeskServer:
         except xerror.XError:
             return None
 
-    def _active_window_identity(self, verified_pid_only: bool = False) -> Optional[Dict[str, Any]]:
+    def _active_window_identity(
+        self, verified_pid_only: bool = False, deadline: Optional[float] = None
+    ) -> Optional[Dict[str, Any]]:
         """Identity of EWMH _NET_ACTIVE_WINDOW (or input focus when no WM sets it)."""
-        return self._window_identity(self._active_window(), verified_pid_only=verified_pid_only)
+        return self._window_identity(self._active_window(), verified_pid_only=verified_pid_only, deadline=deadline)
 
     def _focus_window_identity(self, verified_pid_only: bool = False) -> Optional[Dict[str, Any]]:
         """Identity of the real X input focus window (where XTEST keystrokes go)."""
@@ -4245,16 +4524,20 @@ class DeskServer:
                 {"reason": "lock_unknown"},
             )
 
-    def _pointer_clients(self, x: int, y: int) -> List[Optional[Any]]:
-        """Every client window that could receive a pointer click at `(x, y)` (M9),
+    def _pointer_clients(
+        self, x: int, y: int, deadline: Optional[float] = None
+    ) -> List[Optional[Any]]:
+        """Every client window that could receive a pointer click at `(x, y)` (M9, M10),
         respecting InputOnly windows, XShape bounding/input regions, and DoubtfulRegion.
         None stands for a non-client window or the desktop."""
         children = self.root.query_tree().children
-        if len(children) > MAX_ROOT_CHILDREN:
+        if len(children) > MAX_SCAN_WINDOWS:
             raise unexpected_window("too many windows on screen to verify pointer recipient")
         clients: List[Optional[Any]] = []
         looked = 0
         for window in reversed(children):
+            if deadline is not None and time.monotonic() > deadline:
+                raise unexpected_window("pointer recipient verification exceeded time budget")
             # Exclude ONLY helper windows whose empty XShape input region was confirmed (M8).
             if window.id in self.click_through_windows:
                 continue
@@ -4295,21 +4578,24 @@ class DeskServer:
         expected: Dict[str, str],
         pinned_xid: Optional[int] = None,
         pinned_proc: Optional[Tuple[Any, ...]] = None,
+        check_keycode: Optional[int] = None,
+        check_shifted: bool = False,
     ) -> Tuple[int, Tuple[Any, ...]]:
-        """Verify unlock state, no active keyboard grab, canonical active == focus (== pinned XID),
-        immutable process+executable identity `(pid, starttime, exeKey)`, AND XRes owner chains
-        for the raw focus window and any pointer-descendant propagation path (H4, M1, M2, M13)."""
+        """Verify unlock state, no active or passive keyboard grab, no held interfering
+        modifiers, canonical active == focus (== pinned XID), immutable process+executable
+        identity `(pid, starttime, exeKey)`, AND XRes owner chains for the raw focus window
+        and any pointer-descendant propagation path (H2, H3, H4, M1, M2, M10, M11)."""
         grab_deadline = time.monotonic() + MAX_GRAB_CHECK_S
         self._require_unlocked_for_expected(deadline=grab_deadline)
         self._require_no_keyboard_grab()
-        active = self._active_window_identity(verified_pid_only=True)
+        active = self._active_window_identity(verified_pid_only=True, deadline=grab_deadline)
         active_reason = window_matches_expected(expected, active, disclose=False)
         if active_reason is not None or active is None:
             raise unexpected_window(f"active window mismatch: {active_reason or 'no active window'}")
         raw_focus = self.d.get_input_focus().focus
         if isinstance(raw_focus, int) or raw_focus.id == self.root.id:
             raise unexpected_window("focused window mismatch: no focused window")
-        focus = self._window_identity(raw_focus, verified_pid_only=True)
+        focus = self._window_identity(raw_focus, verified_pid_only=True, deadline=grab_deadline)
         focus_reason = window_matches_expected(expected, focus, disclose=False)
         if focus_reason is not None or focus is None:
             raise unexpected_window(f"focused window mismatch: {focus_reason or 'no focused window'}")
@@ -4329,16 +4615,35 @@ class DeskServer:
         # Verify the raw focus child and every ancestor up to canonical_xid belongs to `pid` (H4).
         if not self._verify_xres_owner_chain(raw_focus, canonical_xid, int(pid), deadline=grab_deadline):
             raise unexpected_window("focused child window ownership could not be verified")
-        # In X11, if the pointer rests inside a descendant of `raw_focus`, key events start at
-        # that descendant and propagate upward: verify that descendant chain belongs to `pid` too (H4).
+        # Query live pointer position & modifier state (H2, H4, M11).
         try:
             ptr = self.root.query_pointer()
-            ptr_leaf = self._deepest_window_at(int(ptr.root_x), int(ptr.root_y), deadline=grab_deadline)
+            live_mask = int(ptr.mask)
+            ptr_status, ptr_leaf = self._deepest_window_at(int(ptr.root_x), int(ptr.root_y), deadline=grab_deadline)
         except xerror.XError:
             raise unexpected_window("pointer recipient window could not be verified") from None
+        if ptr_status != "ok":
+            raise unexpected_window("pointer descendant lookup could not be verified")
         if ptr_leaf is not None and self._is_descendant_of(ptr_leaf, raw_focus.id, deadline=grab_deadline):
             if not self._verify_xres_owner_chain(ptr_leaf, raw_focus.id, int(pid), deadline=grab_deadline):
                 raise unexpected_window("pointer descendant inside focused window belongs to another client")
+        # Refuse if physical Ctrl/Alt/Super/AltGr/CapsLock modifiers are held, which would alter
+        # the delivered character or turn bound text into a shortcut (M11).
+        blocking_mods = (
+            X.ControlMask
+            | X.Mod1Mask
+            | X.Mod4Mask
+            | getattr(X, "Mod5Mask", 1 << 7)
+            | X.LockMask
+        )
+        if check_keycode is not None:
+            if live_mask & blocking_mods:
+                raise unexpected_window(
+                    "modifier keys are currently held, so bound keystrokes cannot be delivered accurately",
+                    {"reason": "modifiers_held"},
+                )
+            mod_bits = (X.ShiftMask if check_shifted else 0) | (live_mask & X.Mod2Mask)
+            self._require_no_passive_key_grab(check_keycode, mod_bits, (self.root, raw_focus))
         if time.monotonic() > grab_deadline:
             raise unexpected_window("bound window verification exceeded time budget")
         return canonical_xid, proc_sig
@@ -4350,20 +4655,25 @@ class DeskServer:
         pinned_xid: Optional[int] = None,
         expected_acc_pid: Optional[int] = None,
     ) -> int:
-        """Verify inside XGrabServer (with zero D-Bus calls!) that no client holds a
-        pointer grab, every top-level recipient AND the deepest child at `point` match
-        `expectedWindow`, `pinned_xid`, and `expected_acc_pid` (H4, M2, M13)."""
+        """Verify inside XGrabServer (with zero D-Bus calls!) that no client holds an active
+        or passive pointer grab, every top-level recipient AND the deepest child at `point`
+        match `expectedWindow`, `pinned_xid`, and `expected_acc_pid` (H2, H3, H4, M2, M10)."""
         grab_deadline = time.monotonic() + MAX_GRAB_CHECK_S
         self._require_unlocked_for_expected(deadline=grab_deadline)
         try:
             self._require_no_pointer_grab()
         except OpError as exc:
             raise unexpected_window(exc.message, {"reason": "pointer_grabbed"}) from None
-        recipients = self._pointer_clients(*point)
+        try:
+            live_mask = int(self.root.query_pointer().mask)
+        except xerror.XError:
+            raise unexpected_window("pointer modifier state could not be verified") from None
+        self._require_no_passive_button_grab(1, live_mask & (X.Mod2Mask | X.LockMask))
+        recipients = self._pointer_clients(*point, deadline=grab_deadline)
         resolved_xid: Optional[int] = None
         resolved_pid: Optional[int] = None
         for client in recipients:
-            ident = self._window_identity(client, verified_pid_only=True)
+            ident = self._window_identity(client, verified_pid_only=True, deadline=grab_deadline)
             reason = window_matches_expected(expected, ident, disclose=False)
             if reason is not None or ident is None:
                 raise unexpected_window(f"target window mismatch: {reason or 'no window at target'}")
@@ -4382,9 +4692,9 @@ class DeskServer:
                 raise unexpected_window("target element is covered by another process")
         if resolved_xid is None or resolved_pid is None:
             raise unexpected_window("no verified window at target point")
-        # Also verify the deepest child window at `point` belongs to `resolved_pid` (H4).
-        deepest = self._deepest_window_at(point[0], point[1], deadline=grab_deadline)
-        if deepest is None or not self._verify_xres_owner_chain(
+        # Also verify the deepest child window at `point` belongs to `resolved_pid` (H2, H4).
+        deep_status, deepest = self._deepest_window_at(point[0], point[1], deadline=grab_deadline)
+        if deep_status != "ok" or deepest is None or not self._verify_xres_owner_chain(
             deepest, resolved_xid, resolved_pid, deadline=grab_deadline
         ):
             raise unexpected_window("target child window ownership could not be verified")
@@ -4400,6 +4710,8 @@ class DeskServer:
             # Authorize named expectedWindow app against scope BEFORE any lookup (M2).
             if self.scope is not None:
                 self._require_app_in_scope(expected["app"])
+            # Refresh live keyboard mapping before checking bound characters (M11).
+            self._load_keymap()
             # Bound typing refuses characters that would mutate the global X11 keyboard map (M12).
             if any(k not in self.keymap for k in keysyms):
                 raise unsupported(
@@ -4522,9 +4834,13 @@ class DeskServer:
                     code, index = self._code_of(keysym, remapped)
                     with self._grabbed(force=expected is not None):
                         if expected is not None:
-                            # Lock + keyboard grab + canonical window & process check BEFORE scope check (M11).
+                            # Lock + active/passive grab + modifiers + canonical window & owner-chain check (H2, H3, M11).
                             pinned_xid, pinned_proc = self._require_expected_window(
-                                expected, pinned_xid=pinned_xid, pinned_proc=pinned_proc
+                                expected,
+                                pinned_xid=pinned_xid,
+                                pinned_proc=pinned_proc,
+                                check_keycode=code,
+                                check_shifted=bool(index),
                             )
                         focus = self._check_keys(focus)
                         self._tap(code, index, shift_held=False)
@@ -4622,7 +4938,7 @@ class DeskServer:
 
     def _active_window(self) -> Any:
         """The window in front: _NET_ACTIVE_WINDOW, else the input focus."""
-        prop = self.root.get_full_property(self.atom("_NET_ACTIVE_WINDOW"), Xatom.WINDOW)
+        prop = read_bounded_property(self.root, self.atom("_NET_ACTIVE_WINDOW"), Xatom.WINDOW, 4)
         if prop is not None and len(prop.value) and prop.value[0]:
             return self.d.create_resource_object("window", int(prop.value[0]))
         focus = self.d.get_input_focus().focus
@@ -5138,18 +5454,6 @@ class DeskServer:
             return None
         frame_title = self._acc_top_frame_title(acc)
         pid_of = self._verified_pid_of if verified_only else (lambda w: self._verified_pid_of(w) or self._pid_of(w))
-        if box is not None:
-            cx = min(max(box[0] + box[2] // 2, 0), self.width - 1)
-            cy = min(max(box[1] + box[3] // 2, 0), self.height - 1)
-            try:
-                at_point = self._client_at(cx, cy)
-                win_pid = pid_of(at_point)
-                if win_pid == pid and (
-                    frame_title is None or self._title(at_point).strip() == frame_title
-                ):
-                    return at_point
-            except OpError:
-                pass
         same_pid = []
         for window in self._client_windows():
             try:
@@ -5159,7 +5463,10 @@ class DeskServer:
                 continue
         if frame_title is not None:
             exact = [w for w in same_pid if self._title(w).strip() == frame_title]
-            return exact[0] if len(exact) == 1 else None
+            # Refuse if multiple same-PID windows share this title (ambiguous ownership, M8).
+            if len(exact) != 1:
+                return None
+            return exact[0]
         if len(same_pid) == 1:
             return same_pid[0]
         return None
@@ -5344,7 +5651,19 @@ class DeskServer:
             self._require_window_in_scope(window)
             pid = self._verified_pid_of(window)
             win_title = self._title(window)
-            acc = self._acc_at_point(x, y, pid, window_title=win_title)
+            # Only associate an AT-SPI element when `window` is the unique client window of `pid`
+            # with this title, preventing covered same-PID/same-title substitution (M8).
+            same_pid_windows = [
+                w for w in self._client_windows()
+                if pid is not None and self._verified_pid_of(w) == pid and (
+                    not win_title.strip() or self._title(w).strip() == win_title.strip()
+                )
+            ]
+            acc = (
+                self._acc_at_point(x, y, pid, window_title=win_title)
+                if len(same_pid_windows) == 1
+                else None
+            )
             if acc is not None:
                 try:
                     with ATSPI_LOCK:
@@ -5822,6 +6141,11 @@ class DeskServer:
                     self.clipboard_text = None
             elif ev.type == X.SelectionNotify and ev.requestor == self.win:
                 self.selection_reply = ev
+            elif ev.type == getattr(X, "MappingNotify", 34):
+                try:
+                    self._load_keymap()
+                except xerror.XError:
+                    pass
 
     # -- dispatch ---------------------------------------------------------
 
@@ -6037,12 +6361,12 @@ def pick_point_on_display(
         def drain_releases() -> None:
             """Bounded release-only cleanup phase: swallow remaining releases (and any new presses)
             for every button pressed during grab so target apps do not receive orphan ButtonRelease
-            events. Bounded to PICK_CANCEL_DRAIN_S so a physical hold cannot deadlock the pointer (M9)."""
+            events. Bounded to PICK_CANCEL_DRAIN_S so a physical hold cannot deadlock the pointer (M7, M9)."""
             if not down_buttons:
                 return
             drain_end = clock() + PICK_CANCEL_DRAIN_S
             while down_buttons and clock() < drain_end:
-                while d.pending_events():
+                while d.pending_events() and clock() < drain_end:
                     ev2 = d.next_event()
                     if getattr(ev2, "send_event", False):
                         continue
@@ -6059,6 +6383,10 @@ def pick_point_on_display(
         try:
             while not cancel.is_set() and not aborted:
                 while d.pending_events():
+                    limit_now = release_deadline if candidate is not None else end_at
+                    if cancel.is_set() or clock() >= limit_now:
+                        aborted = True
+                        break
                     ev = d.next_event()
                     if ev.type == getattr(X, "MappingNotify", 34) and hasattr(d, "get_pointer_mapping"):
                         try:
@@ -6108,7 +6436,8 @@ def pick_point_on_display(
                         x = max(-MAX_COORD, min(MAX_COORD, int(ev.root_x)))
                         y = max(-MAX_COORD, min(MAX_COORD, int(ev.root_y)))
                         stop_rect = get_stop_rect() if get_stop_rect is not None else None
-                        if stop_rect is not None:
+                        # Consistent primary-button Stop policy matching normal Controls handler (M6).
+                        if stop_rect is not None and detail == 1:
                             bx, by, bw, bh = stop_rect
                             if bx <= x < bx + bw and by <= y < by + bh:
                                 if on_stop is not None:
@@ -6128,8 +6457,9 @@ def pick_point_on_display(
                         if candidate is not None and detail == candidate_detail:
                             if not require_xi2 or (rsrc is not None and rsrc == candidate_source):
                                 candidate_released = True
-                        if candidate is not None and candidate_released and not down_buttons:
-                            return candidate
+                # Only return once all currently buffered events were drained AND no buttons remain down (M7).
+                if candidate is not None and candidate_released and not down_buttons and not aborted and not cancel.is_set():
+                    return candidate
                 if aborted or cancel.is_set():
                     break
                 now = clock()

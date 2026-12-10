@@ -699,7 +699,9 @@ export class X11DeskBackend implements DeskBackend {
     const wasRecordingMode = this.indicator?.mode === "recording";
     const isRecordingMode = state?.mode === "recording";
     this.indicator = state;
-    if (state === null && wasRecordingMode && this.recording === null) {
+    // Stopping or replacing the last recording banner (even with a non-null control/viewing state)
+    // must stop local capture and wait for acknowledgement BEFORE redrawing without Stop (H4).
+    if (wasRecordingMode && !isRecordingMode && this.recording === null) {
       const hadGen = this.activeRecordGen;
       this.activeRecordGen = null;
       this.recordListeners.clear();
@@ -707,7 +709,10 @@ export class X11DeskBackend implements DeskBackend {
       this.enqueueRecordSync(async () => {
         await this.stopHelperCapture(hadGen);
         if (this.closed) return;
-        const helper = this.helper;
+        const helper =
+          this.indicator !== null
+            ? await this.ensureHelper().catch(() => null)
+            : this.helper;
         if (helper?.alive) {
           await helper
             .request("indicator", this.indicatorArgs())
@@ -820,11 +825,17 @@ export class X11DeskBackend implements DeskBackend {
     if (generation === null || this.closed) return;
     const helper = this.helper;
     if (!helper?.alive) return;
+    // Bounded stop acknowledgement deadline so a wedged helper is terminated instead of stalling the queue (M5).
+    const stopCtrl = new AbortController();
+    const stopTimer = setTimeout(() => stopCtrl.abort(), 1_500);
+    stopTimer.unref?.();
     try {
-      await helper.request("record_stop", { generation });
+      await helper.request("record_stop", { generation }, stopCtrl.signal);
     } catch {
-      // If native stop is not acknowledged, terminate the helper so capture cannot linger.
-      if (helper.alive) await helper.killAndWait();
+      // If native stop is not acknowledged within deadline, terminate the helper so capture cannot linger.
+      if (helper.alive) await helper.killAndWait(1_500);
+    } finally {
+      clearTimeout(stopTimer);
     }
   }
 
