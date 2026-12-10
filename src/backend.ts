@@ -1353,37 +1353,40 @@ export class X11DeskBackend implements DeskBackend {
           }
           failedControlKey = wantIndKey;
           failedControlCallSeq = snapIndCall;
-          if (wantIndKey !== "null" || st.stopEpoch === beforeEpoch) {
-            if (res.timedOut) {
-              // Ambiguous outcome: invalidate cached confirmation so a later switch back
-              // redraws, and mark ambiguous ONLY if the previous overlay could be recording
-              // (a control-to-control timeout can never produce a recording overlay).
-              st.indicatorKey = "unknown";
-              if (mayShowRec) {
-                st.indicatorOverlay = "ambiguous";
-              }
-            } else if (
-              wantIndKey !== "null" &&
-              st.indicatorOverlay === "recording" &&
-              !this.closed &&
-              this.helper === helper &&
-              helper.alive &&
-              JSON.stringify(this.indicatorArgs()["state"]) === wantIndKey
-            ) {
-              // Definite rejection preserved a confirmed recording overlay; clear it cleanly.
-              // Invalidate confirmation before sending so an inconclusive clear can never
-              // leave the old recording payload cached as confirmed.
-              const clearEpoch = st.stopEpoch;
-              st.indicatorKey = "unknown";
-              const cleared = await this.boundedRequestResult(
-                helper,
-                "indicator",
-                { state: null },
-              );
-              if (cleared.ok) {
-                st.indicatorKey = "null";
-                st.indicatorOverlay = "none";
-              } else if (st.stopEpoch === clearEpoch && cleared.timedOut) {
+          if (res.timedOut) {
+            // Ambiguous outcome: always invalidate cached confirmation (even across a Stop
+            // epoch) so a removed control warning is never falsely skipped on re-request;
+            // mark ambiguous ONLY if the previous overlay could be recording.
+            st.indicatorKey = "unknown";
+            if (mayShowRec && st.stopEpoch === beforeEpoch) {
+              st.indicatorOverlay = "ambiguous";
+            }
+          } else if (
+            wantIndKey !== "null" &&
+            st.indicatorOverlay === "recording" &&
+            indClearRetries < maxClearRetries &&
+            !this.closed &&
+            this.helper === helper &&
+            helper.alive &&
+            JSON.stringify(this.indicatorArgs()["state"]) === wantIndKey
+          ) {
+            // Definite rejection preserved a confirmed recording overlay; clear it cleanly.
+            // Invalidate confirmation before sending so an inconclusive clear can never
+            // leave the old recording payload cached as confirmed.
+            const clearEpoch = st.stopEpoch;
+            st.indicatorKey = "unknown";
+            const cleared = await this.boundedRequestResult(
+              helper,
+              "indicator",
+              { state: null },
+            );
+            if (cleared.ok) {
+              indClearRetries = 0;
+              st.indicatorKey = "null";
+              st.indicatorOverlay = "none";
+            } else {
+              indClearRetries += 1;
+              if (st.stopEpoch === clearEpoch && cleared.timedOut) {
                 st.indicatorOverlay = "ambiguous";
               }
             }

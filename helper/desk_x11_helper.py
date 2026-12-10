@@ -2658,10 +2658,11 @@ class Controls(threading.Thread):
         try:
             self._render()
         except Exception:  # noqa: BLE001
-            try:
-                self._hide()
-            except Exception:  # noqa: BLE001
-                pass
+            if self.viewing_state is None and self.control_state is None:
+                try:
+                    self._hide()
+                except Exception:  # noqa: BLE001
+                    pass
 
     # -- the kill hotkey -----------------------------------------------------
 
