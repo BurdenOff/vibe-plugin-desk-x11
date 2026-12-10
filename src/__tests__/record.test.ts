@@ -1617,5 +1617,181 @@ describe("recording banner convergence and stale-update guards", () => {
       expect(ops).toEqual(["record_stop", "recording"]);
       await b.close();
     }
+
+    // 10. Unsubscribing while ensureHelper() is pending never sends record_start.
+    {
+      let releaseStart!: () => void;
+      const gate = new Promise<void>((r) => {
+        releaseStart = r;
+      });
+      const ops: string[] = [];
+      const fake = {
+        alive: true,
+        async request(op: string): Promise<Record<string, unknown>> {
+          ops.push(op);
+          return {};
+        },
+        kill(): void {
+          fake.alive = false;
+        },
+        async killAndWait(): Promise<boolean> {
+          fake.alive = false;
+          return true;
+        },
+      };
+      const b = new X11DeskBackend({
+        display: ":99",
+        start: async () => {
+          await gate;
+          // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+          return fake as unknown as X11Helper;
+        },
+      });
+      const stop = b.onRecordInput(() => undefined);
+      await Bun.sleep(5); // let reconcile enter await ensureHelper()
+      stop();
+      releaseStart();
+      await flushSync(b);
+      expect(ops).toEqual([]);
+      await b.close();
+    }
+
+    // 11. Late recording-stop from retired helper does not stop or corrupt replacement helper.
+    {
+      const events: Array<(ev: HelperEvent) => void> = [];
+      const opsByHelper: string[][] = [];
+      const helpers: Array<{ alive: boolean }> = [];
+      const b = new X11DeskBackend({
+        display: ":99",
+        start: async (opts) => {
+          const ops: string[] = [];
+          opsByHelper.push(ops);
+          if (opts.onEvent) events.push(opts.onEvent);
+          const fake = {
+            alive: true,
+            async request(op: string): Promise<Record<string, unknown>> {
+              ops.push(op);
+              return {};
+            },
+            kill(): void {
+              fake.alive = false;
+            },
+            async killAndWait(): Promise<boolean> {
+              fake.alive = false;
+              return true;
+            },
+          };
+          helpers.push(fake);
+          // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+          return fake as unknown as X11Helper;
+        },
+      });
+      b.showRecording(rec);
+      const stop = b.onRecordInput(() => undefined);
+      await flushSync(b);
+      // Crash helper 0 and bring up helper 1.
+      helpers[0]!.alive = false;
+      await helperOf(b);
+      await flushSync(b);
+      expect(opsByHelper[1]).toEqual(["recording", "record_start"]);
+      // Late recording-stop from retired helper 0 must be ignored by helper 1.
+      events[0]?.({ event: "kill", source: "recording-stop" });
+      await flushSync(b);
+      expect(b.recordingState?.label).toBe("Rec 1");
+      expect(opsByHelper[1]).toEqual(["recording", "record_start"]);
+      // Stopping cleanly now still sends record_stop to helper 1.
+      stop();
+      await flushSync(b);
+      expect(opsByHelper[1]).toEqual([
+        "recording",
+        "record_start",
+        "record_stop",
+      ]);
+      await b.close();
+    }
+
+    // 12. Rejected dedicated-banner clear during handoff to unified indicator emits notice and still starts capture.
+    {
+      const notices: string[] = [];
+      const ops: string[] = [];
+      const fake = {
+        alive: true,
+        async request(
+          op: string,
+          args: Record<string, unknown> = {},
+        ): Promise<Record<string, unknown>> {
+          ops.push(op);
+          if (op === "recording" && args["state"] === null) {
+            throw new Error("clear failed");
+          }
+          return {};
+        },
+        kill(): void {
+          fake.alive = false;
+        },
+        async killAndWait(): Promise<boolean> {
+          fake.alive = false;
+          return true;
+        },
+      };
+      const b = new X11DeskBackend({
+        display: ":99",
+        // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+        start: async () => fake as unknown as X11Helper,
+        onEvent: (ev) => {
+          if (ev.event === "notice") notices.push(ev.message);
+        },
+      });
+      b.showRecording(rec);
+      await flushSync(b);
+      b.showIndicator(recInd);
+      b.showRecording(null);
+      const stop = b.onRecordInput(() => undefined);
+      await flushSync(b);
+      expect(notices.some((m) => m.includes("failed to hide recording"))).toBe(
+        true,
+      );
+      expect(ops).toContain("record_start");
+      stop();
+      await b.close();
+    }
+
+    // 13. Throwing onEvent callback does not wedge future reconciliation.
+    {
+      const ops: string[] = [];
+      let failFirst = true;
+      const fake = {
+        alive: true,
+        async request(op: string): Promise<Record<string, unknown>> {
+          ops.push(op);
+          if (op === "recording" && failFirst) {
+            failFirst = false;
+            throw new Error("boom");
+          }
+          return {};
+        },
+        kill(): void {
+          fake.alive = false;
+        },
+        async killAndWait(): Promise<boolean> {
+          fake.alive = false;
+          return true;
+        },
+      };
+      const b = new X11DeskBackend({
+        display: ":99",
+        // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+        start: async () => fake as unknown as X11Helper,
+        onEvent: () => {
+          throw new Error("observer crashed");
+        },
+      });
+      b.showRecording(rec);
+      await flushSync(b);
+      b.showIndicator(control1);
+      await flushSync(b);
+      expect(ops).toContain("indicator");
+      await b.close();
+    }
   });
 });

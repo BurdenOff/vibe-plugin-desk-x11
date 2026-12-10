@@ -531,7 +531,10 @@ export class X11DeskBackend implements DeskBackend {
       indicatorShowsRecording: boolean;
       recordingKey: string | "unknown";
       captureGen: number;
-      captureMayBeActive: boolean;
+      uncertainCaptureGen: number | null;
+      failedControlKey: string | null;
+      failedStartGen: number | null;
+      failedRecClear: boolean;
     }
   >();
   /** True while a native `pickPoint` pointer grab (or its cleanup) is in flight. */
@@ -767,7 +770,10 @@ export class X11DeskBackend implements DeskBackend {
     indicatorShowsRecording: boolean;
     recordingKey: string | "unknown";
     captureGen: number;
-    captureMayBeActive: boolean;
+    uncertainCaptureGen: number | null;
+    failedControlKey: string | null;
+    failedStartGen: number | null;
+    failedRecClear: boolean;
   } {
     let st = this.helperBanners.get(helper);
     if (!st) {
@@ -777,29 +783,45 @@ export class X11DeskBackend implements DeskBackend {
         indicatorShowsRecording: false,
         recordingKey: "null",
         captureGen: 0,
-        captureMayBeActive: false,
+        uncertainCaptureGen: null,
+        failedControlKey: null,
+        failedStartGen: null,
+        failedRecClear: false,
       };
       this.helperBanners.set(helper, st);
     }
     return st;
   }
 
+  private safeEmitEvent(
+    event: Parameters<NonNullable<X11DeskOptions["onEvent"]>>[0],
+  ): void {
+    try {
+      this.options.onEvent?.(event);
+    } catch {
+      // Observer failures must not wedge reconciliation or helper handling.
+    }
+  }
+
   private scheduleRecordReconcile(): void {
     this.reconcileDirty = true;
     if (this.reconcileRunning || this.reconcileScheduled || this.closed) return;
     this.reconcileScheduled = true;
-    this.recordSync = this.recordSync.then(async () => {
+    const run = async (): Promise<void> => {
       this.reconcileScheduled = false;
       this.reconcileRunning = true;
       try {
         await this.runRecordReconcile();
+      } catch {
+        // Reconciler errors are handled per-step; never reject the chain.
       } finally {
         this.reconcileRunning = false;
         if (this.reconcileDirty && !this.closed) {
           this.scheduleRecordReconcile();
         }
       }
-    });
+    };
+    this.recordSync = this.recordSync.then(run, run);
   }
 
   private async boundedRequestResult(
@@ -847,7 +869,7 @@ export class X11DeskBackend implements DeskBackend {
     if (isExited()) return true;
     const exited = await helper.killAndWait(1_500);
     if (!exited && !this.closed) {
-      this.options.onEvent?.({
+      this.safeEmitEvent({
         event: "notice",
         message:
           "failed to confirm native recording stop or helper exit; keeping banner",
@@ -989,8 +1011,6 @@ export class X11DeskBackend implements DeskBackend {
   private async runRecordReconcile(): Promise<void> {
     let bannerRetries = 0;
     let retryGen: number | null = this.activeRecordGen;
-    let failedControlKey: string | null = null;
-    let failedStartGen: number | null = null;
     const maxBannerRetries = 4;
 
     while (this.reconcileDirty && !this.closed) {
@@ -1008,31 +1028,26 @@ export class X11DeskBackend implements DeskBackend {
         retryGen = wantGen;
         bannerRetries = 0;
       }
-      if (wantIndKey !== failedControlKey) {
-        failedControlKey = null;
-      }
-      if (wantGen !== failedStartGen) {
-        failedStartGen = null;
-      }
 
       // Step A: Stop capture first whenever active/uncertain capture is unwanted,
-      // belongs to an old generation, or would have no recording banner remaining.
+      // belongs to an old generation, timed out, or would have no recording banner remaining.
       const existing = this.helper;
       if (existing) {
         const est = this.helperBannerState(existing);
+        const activeOrUncertainGen =
+          est.captureGen || est.uncertainCaptureGen || 0;
         const needStop =
-          (est.captureGen !== 0 || est.captureMayBeActive) &&
-          (wantGen === null ||
-            (est.captureGen !== 0 && wantGen !== est.captureGen) ||
+          activeOrUncertainGen !== 0 &&
+          (est.uncertainCaptureGen !== null ||
+            wantGen === null ||
+            wantGen !== activeOrUncertainGen ||
             ((est.indicatorShowsRecording || est.recordingKey !== "null") &&
               !wantAnyRecBanner));
         if (needStop) {
-          const stopped = await this.stopHelperCapture(
-            est.captureGen || this.recordGen || 1,
-          );
+          const stopped = await this.stopHelperCapture(activeOrUncertainGen);
           if (!stopped) return; // fail closed: never clear banners while capture may still run
           est.captureGen = 0;
-          est.captureMayBeActive = false;
+          est.uncertainCaptureGen = null;
           this.reconcileDirty = true;
           continue;
         }
@@ -1044,6 +1059,7 @@ export class X11DeskBackend implements DeskBackend {
       if (!needHelper && !this.helper?.alive) {
         return;
       }
+      const startedFresh = !existing?.alive;
       let helper: X11Helper;
       if (needHelper) {
         try {
@@ -1054,7 +1070,7 @@ export class X11DeskBackend implements DeskBackend {
             this.recording !== null || this.indicator?.mode === "recording";
           if (curWantRec) {
             this.stopLocalRecording();
-            this.options.onEvent?.({
+            this.safeEmitEvent({
               event: "notice",
               message:
                 `recording indicator failed; local capture stopped: ${err instanceof Error ? err.message : String(err)}`.slice(
@@ -1063,7 +1079,7 @@ export class X11DeskBackend implements DeskBackend {
                 ),
             });
           } else if (this.activeRecordGen !== null) {
-            this.options.onEvent?.({
+            this.safeEmitEvent({
               event: "notice",
               message:
                 `native input recording is not working: ${err instanceof Error ? err.message : String(err)}`.slice(
@@ -1080,7 +1096,21 @@ export class X11DeskBackend implements DeskBackend {
         helper = current;
       }
       if (this.closed || !helper.alive) return;
+      if (startedFresh || helper !== existing) {
+        // Re-snapshot desired state and helper identity after awaiting startup.
+        this.reconcileDirty = true;
+        continue;
+      }
       const st = this.helperBannerState(helper);
+      if (wantIndKey !== st.failedControlKey) {
+        st.failedControlKey = null;
+      }
+      if (wantGen !== st.failedStartGen) {
+        st.failedStartGen = null;
+      }
+      if (wantRecActive) {
+        st.failedRecClear = false;
+      }
 
       // Step C: Bring up desired recording banners BEFORE replacing/clearing any other banner
       // and BEFORE sending record_start.
@@ -1090,7 +1120,7 @@ export class X11DeskBackend implements DeskBackend {
         if (bannerRetries >= maxBannerRetries) {
           if (!this.closed && this.helper === helper && helper.alive) {
             this.stopLocalRecording();
-            this.options.onEvent?.({
+            this.safeEmitEvent({
               event: "notice",
               message:
                 "recording indicator did not settle; local capture stopped",
@@ -1120,7 +1150,7 @@ export class X11DeskBackend implements DeskBackend {
                 this.activeRecordGen === null);
             if (stillSame) {
               this.stopLocalRecording();
-              this.options.onEvent?.({
+              this.safeEmitEvent({
                 event: "notice",
                 message:
                   `recording indicator failed; local capture stopped: ${res.error instanceof Error ? res.error.message : String(res.error)}`.slice(
@@ -1162,7 +1192,7 @@ export class X11DeskBackend implements DeskBackend {
                 this.activeRecordGen === null);
             if (stillSame) {
               this.stopLocalRecording();
-              this.options.onEvent?.({
+              this.safeEmitEvent({
                 event: "notice",
                 message:
                   `recording indicator failed; local capture stopped: ${res.error instanceof Error ? res.error.message : String(res.error)}`.slice(
@@ -1180,9 +1210,9 @@ export class X11DeskBackend implements DeskBackend {
 
       // Step D: Clear or replace non-recording banners ONLY AFTER Step A stopped capture
       // and Step C confirmed any replacement recording banner.
-      if (!wantRecActive && st.recordingKey !== "null") {
+      if (!wantRecActive && st.recordingKey !== "null" && !st.failedRecClear) {
         if (
-          (st.captureGen !== 0 || st.captureMayBeActive) &&
+          (st.captureGen !== 0 || st.uncertainCaptureGen !== null) &&
           !(wantIndRec && st.indicatorKey === wantIndKey)
         ) {
           this.reconcileDirty = true;
@@ -1196,7 +1226,17 @@ export class X11DeskBackend implements DeskBackend {
           st.recordingKey = st.stopEpoch === beforeEpoch ? "null" : "unknown";
         } else {
           st.recordingKey = "unknown";
-          return;
+          st.failedRecClear = true;
+          if (!this.closed) {
+            this.safeEmitEvent({
+              event: "notice",
+              message:
+                `failed to hide recording indicator: ${res.error instanceof Error ? res.error.message : String(res.error)}`.slice(
+                  0,
+                  500,
+                ),
+            });
+          }
         }
         this.reconcileDirty = true;
         continue;
@@ -1205,11 +1245,11 @@ export class X11DeskBackend implements DeskBackend {
       if (
         !wantIndRec &&
         st.indicatorKey !== wantIndKey &&
-        wantIndKey !== failedControlKey
+        wantIndKey !== st.failedControlKey
       ) {
         if (
           st.indicatorShowsRecording &&
-          (st.captureGen !== 0 || st.captureMayBeActive) &&
+          (st.captureGen !== 0 || st.uncertainCaptureGen !== null) &&
           !(wantRecActive && st.recordingKey === wantRecKey)
         ) {
           this.reconcileDirty = true;
@@ -1229,16 +1269,20 @@ export class X11DeskBackend implements DeskBackend {
             st.indicatorKey = "unknown";
           }
         } else {
-          failedControlKey = wantIndKey;
-          // Only fall back to hiding the indicator if a recording overlay may still be shown;
-          // never erase an ordinary "Steward in control" warning on a failed control refresh.
-          if (
+          st.failedControlKey = wantIndKey;
+          if (res.timedOut) {
+            // Ambiguous outcome: helper may have already applied the new control indicator.
+            // Invalidate cached confirmation so a later switch back redraws, and do not
+            // blindly clear what may now be the right control warning.
+            st.indicatorKey = "unknown";
+          } else if (
             wantIndKey !== "null" &&
             st.indicatorShowsRecording &&
             !this.closed &&
             helper.alive &&
             JSON.stringify(this.indicatorArgs()["state"]) === wantIndKey
           ) {
+            // Definite rejection preserved the previous recording overlay; clear it cleanly.
             const clearEpoch = st.stopEpoch;
             const cleared = await this.boundedRequestResult(
               helper,
@@ -1259,9 +1303,8 @@ export class X11DeskBackend implements DeskBackend {
       if (
         wantGen !== null &&
         st.captureGen !== wantGen &&
-        wantGen !== failedStartGen
+        wantGen !== st.failedStartGen
       ) {
-        const beforeEpoch = st.stopEpoch;
         const res = await this.boundedRequestResult(helper, "record_start", {
           generation: wantGen,
         });
@@ -1269,14 +1312,16 @@ export class X11DeskBackend implements DeskBackend {
           // Always record captureGen on ok even if stopEpoch changed: if record_start
           // ran on helper after recording-stop, the next iteration's Step A stops it.
           st.captureGen = wantGen;
-          st.captureMayBeActive = false;
+          st.uncertainCaptureGen = null;
         } else {
-          if (res.timedOut && st.stopEpoch === beforeEpoch) {
-            st.captureMayBeActive = true;
+          if (res.timedOut) {
+            // Unconditionally track timed-out start generation regardless of stopEpoch
+            // so Step A always stops it before clearing banners or starting another gen.
+            st.uncertainCaptureGen = wantGen;
           }
-          failedStartGen = wantGen;
+          st.failedStartGen = wantGen;
           if (this.activeRecordGen === wantGen && !this.closed) {
-            this.options.onEvent?.({
+            this.safeEmitEvent({
               event: "notice",
               message:
                 `native input recording is not working: ${res.error instanceof Error ? res.error.message : String(res.error)}`.slice(
@@ -1432,8 +1477,16 @@ export class X11DeskBackend implements DeskBackend {
     this.restartTimer.unref?.();
   }
 
-  private onHelperEvent(event: HelperEvent): void {
+  private onHelperEvent(
+    event: HelperEvent,
+    sourceHelper?: X11Helper | null,
+  ): void {
+    const isRetiredHelper =
+      sourceHelper !== undefined &&
+      sourceHelper !== null &&
+      sourceHelper !== this.helper;
     if (event.event === "input") {
+      if (isRetiredHelper) return;
       for (const listener of [...this.inputListeners]) {
         try {
           listener({ kind: event.kind });
@@ -1444,6 +1497,7 @@ export class X11DeskBackend implements DeskBackend {
       return;
     }
     if (event.event === "record") {
+      if (isRetiredHelper) return;
       // Strictly require an exact active session generation match (M2).
       if (
         this.activeRecordGen === null ||
@@ -1461,23 +1515,26 @@ export class X11DeskBackend implements DeskBackend {
       return;
     }
     if (event.event === "kill" && event.source === "recording-stop") {
-      if (this.helper) {
-        const st = this.helperBannerState(this.helper);
+      const targetHelper = sourceHelper ?? this.helper;
+      if (targetHelper) {
+        const st = this.helperBannerState(targetHelper);
         st.stopEpoch += 1;
         st.recordingKey = "null";
         st.captureGen = 0;
-        st.captureMayBeActive = false;
-        if (
-          st.indicatorShowsRecording ||
-          this.indicator?.mode === "recording"
-        ) {
+        if (st.indicatorShowsRecording) {
           st.indicatorKey = "null";
           st.indicatorShowsRecording = false;
+        } else if (this.indicator?.mode === "recording") {
+          // Recording indicator may have been queued/in-flight while ordinary control
+          // remained visible: mark ambiguous rather than falsely caching "null".
+          st.indicatorKey = "unknown";
         }
       }
+      if (isRetiredHelper) return;
       this.stopLocalRecording();
     }
-    this.options.onEvent?.(event);
+    if (isRetiredHelper) return;
+    this.safeEmitEvent(event);
   }
 
   /** The text on the X clipboard ("" when it is empty). */
@@ -1556,6 +1613,7 @@ export class X11DeskBackend implements DeskBackend {
     this.helper = null;
     if (!this.starting) {
       const start = this.options.start ?? X11Helper.start;
+      let helperRef: X11Helper | null = null;
       this.starting = start({
         command: this.helperCommand,
         env: this.env,
@@ -1565,10 +1623,11 @@ export class X11DeskBackend implements DeskBackend {
         ...(this.options.abortGraceMs !== undefined
           ? { abortGraceMs: this.options.abortGraceMs }
           : {}),
-        onEvent: (event) => this.onHelperEvent(event),
+        onEvent: (event) => this.onHelperEvent(event, helperRef),
         onExit: () => this.onHelperExit(),
       })
         .then((helper) => {
+          helperRef = helper;
           if (this.closed) {
             helper.kill();
             throw new X11UnavailableError("the X11 desk is stopped");
