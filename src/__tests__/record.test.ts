@@ -166,7 +166,7 @@ describe("parseHelperEvent BOFF-19528 frames", () => {
       event: "record",
       input: { kind: "text", text: "secret-pass", fieldSecret: "secret" },
     });
-    // Missing fieldSecret on text fails closed to "unknown".
+    // Missing fieldSecret on text fails closed to "unknown" with text masked.
     expect(
       parseHelperEvent({
         event: "record",
@@ -174,7 +174,7 @@ describe("parseHelperEvent BOFF-19528 frames", () => {
       }),
     ).toEqual({
       event: "record",
-      input: { kind: "text", text: "abc", fieldSecret: "unknown" },
+      input: { kind: "text", text: "\u2022", fieldSecret: "unknown" },
     });
     expect(
       parseHelperEvent({
@@ -281,10 +281,14 @@ describe("onRecordInput native hook", () => {
     await helper.request("emit_record", {
       input: { kind: "bogus", x: 1 },
     });
-    // Stale-generation frame is dropped fail-closed (M4).
+    // Stale-generation and untagged frames are dropped fail-closed (M4 / M2).
     await helper.request("emit_record", {
       generation: 999,
       input: { kind: "key", keys: ["Escape"] },
+    });
+    await helper.request("emit_record", {
+      omitGeneration: true,
+      input: { kind: "key", keys: ["Tab"] },
     });
     expect(received).toHaveLength(3);
     expect(
@@ -482,6 +486,23 @@ describe("showRecording and recording Stop button", () => {
       () => sent.filter(([op]) => op === "recording").length >= 3,
     );
     expect(sent.at(-1)).toEqual(["recording", { state: null }]);
+    // Clearing showRecording stops any active native recording capture first.
+    const unsubCap = backend.onRecordInput(() => undefined);
+    await waitUntil(() => sent.some(([op]) => op === "record_start"));
+    backend.showRecording(rec);
+    await waitUntil(
+      () => sent.filter(([op]) => op === "recording").length >= 4,
+    );
+    backend.showRecording(null);
+    await waitUntil(() => sent.some(([op]) => op === "record_stop"));
+    const stopIdx = sent.findIndex(([op]) => op === "record_stop");
+    const clearRecIdx = sent.findLastIndex(
+      ([op, args]) =>
+        op === "recording" && (args as { state: unknown }).state === null,
+    );
+    expect(stopIdx).toBeGreaterThan(-1);
+    expect(stopIdx).toBeLessThan(clearRecIdx);
+    unsubCap();
     await backend.close();
 
     // Recording indicator failure stops active local recording and emits notice (M5).

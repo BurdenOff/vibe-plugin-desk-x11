@@ -161,19 +161,22 @@ export function parseHelperEvent(
     const rawGen = line["generation"];
     if (
       rawGen !== undefined &&
-      (typeof rawGen !== "number" || !Number.isInteger(rawGen) || rawGen < 1)
+      (typeof rawGen !== "number" ||
+        !Number.isSafeInteger(rawGen) ||
+        rawGen < 1)
     ) {
       return null;
     }
     const parsed = parseDeskProviderRecordInput(line["input"]);
     if (!parsed.ok) return null;
-    const input: DeskProviderRecordInput =
-      parsed.value.kind === "text" && parsed.value.fieldSecret === undefined
-        ? {
-            ...parsed.value,
-            fieldSecret: resolveDeskFieldSecret(parsed.value),
-          }
-        : parsed.value;
+    let input: DeskProviderRecordInput = parsed.value;
+    if (input.kind === "text") {
+      const secret = resolveDeskFieldSecret(input);
+      if (input.fieldSecret === undefined) {
+        // Missing fieldSecret fails closed to "unknown" AND masks raw text at the boundary (M2).
+        input = { ...input, text: "\u2022", fieldSecret: secret };
+      }
+    }
     return {
       event: "record",
       input,

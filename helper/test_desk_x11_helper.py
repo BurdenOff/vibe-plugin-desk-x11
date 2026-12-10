@@ -2057,6 +2057,11 @@ class Boff19528Test(unittest.TestCase):
             h.classify_accessible_secret(Acc(60), "panel", "Container", non_editable, {}, Mod),
             "unknown",
         )
+        # Missing expected_pid -> fail closed to unknown
+        self.assertEqual(
+            h.classify_accessible_secret(Acc(60), "text", "Name", active_states, {}, Mod, acc_pid=10, expected_pid=None),
+            "unknown",
+        )
         # PID mismatch -> fail closed to unknown
         self.assertEqual(
             h.classify_accessible_secret(Acc(60), "text", "Name", active_states, {}, Mod, acc_pid=10, expected_pid=20),
@@ -2185,6 +2190,20 @@ class Boff19528Test(unittest.TestCase):
         )
         self.assertEqual(stopped, [True])
         self.assertEqual(d_stop.ungrabbed, 1)
+
+        # Multi-button press: releasing the second button before the candidate button must NOT return candidate early.
+        d_multi = FakeDisplay([
+            Ev(h.X.ButtonPress, detail=1, root_x=100, root_y=200),
+            Ev(h.X.ButtonPress, detail=3, root_x=101, root_y=201),
+            Ev(h.X.ButtonRelease, detail=3, root_x=101, root_y=201),
+            Ev(h.X.ButtonRelease, detail=1, root_x=100, root_y=200),
+        ])
+        self.assertEqual(
+            h.pick_point_on_display(d_multi, 1000, threading.Event()),
+            {"x": 100, "y": 200, "button": "left"},
+        )
+        self.assertEqual(d_multi.events, [])
+        self.assertEqual(d_multi.ungrabbed, 1)
 
         # Escape cancels and ungrabs.
         d_esc = FakeDisplay([Ev(h.X.KeyPress, detail=9)])

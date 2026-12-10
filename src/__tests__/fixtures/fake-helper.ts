@@ -85,8 +85,10 @@ const DEFAULT_MATCH_WINDOW = {
   className: "Mousepad",
 };
 let recordingInput = false;
+let recordGen: number | null = null;
 let pendingPick: {
   id: number;
+  pickId?: string;
   timer: ReturnType<typeof setTimeout>;
 } | null = null;
 const DEFAULT_WINDOWS = [
@@ -434,20 +436,27 @@ process.stdin.on("data", (chunk: Buffer) => {
           break;
         }
         recordingInput = true;
+        recordGen =
+          typeof req["generation"] === "number" ? req["generation"] : 1;
         write({ id: req.id, ok: true, recording: true });
         break;
       case "record_stop":
         recordingInput = false;
+        recordGen = null;
         write({ id: req.id, ok: true, recording: false });
         break;
       case "emit_record":
         if (recordingInput || req["force"] === true) {
+          const gen =
+            req["omitGeneration"] === true
+              ? undefined
+              : req["generation"] !== undefined
+                ? req["generation"]
+                : (recordGen ?? undefined);
           write({
             event: "record",
             input: req["input"],
-            ...(req["generation"] !== undefined
-              ? { generation: req["generation"] }
-              : {}),
+            ...(gen !== undefined ? { generation: gen } : {}),
           });
         }
         write({ id: req.id, ok: true });
@@ -475,17 +484,28 @@ process.stdin.on("data", (chunk: Buffer) => {
         const timeoutMs =
           typeof req["timeoutMs"] === "number" ? req["timeoutMs"] : 5_000;
         const pickId = req.id;
+        const clientPickId =
+          typeof req["pickId"] === "string" ? req["pickId"] : undefined;
         const timer = setTimeout(() => {
           if (pendingPick?.id === pickId) {
             pendingPick = null;
             write({ id: pickId, ok: true, point: null });
           }
         }, timeoutMs);
-        pendingPick = { id: pickId, timer };
+        pendingPick = { id: pickId, pickId: clientPickId, timer };
         break;
       }
-      case "pick_cancel":
-        if (pendingPick) {
+      case "pick_cancel": {
+        if (process.env.FAKE_PICK_CANCEL_FAIL === "1") {
+          write({ id: req.id, ok: true, cancelled: false });
+          break;
+        }
+        const wanted =
+          typeof req["pickId"] === "string" ? req["pickId"] : undefined;
+        if (
+          pendingPick &&
+          (wanted === undefined || pendingPick.pickId === wanted)
+        ) {
           clearTimeout(pendingPick.timer);
           const pickId = pendingPick.id;
           pendingPick = null;
@@ -493,6 +513,7 @@ process.stdin.on("data", (chunk: Buffer) => {
         }
         write({ id: req.id, ok: true, cancelled: true });
         break;
+      }
       case "complete_pick":
         if (pendingPick) {
           clearTimeout(pendingPick.timer);

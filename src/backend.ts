@@ -693,12 +693,27 @@ export class X11DeskBackend implements DeskBackend {
    * Does not wait for the helper, and starts it if needed.
    */
   showIndicator(state: X11IndicatorState | null): void {
+    const wasRecordingMode = this.indicator?.mode === "recording";
     this.indicator = state;
+    if (state === null && wasRecordingMode && this.recording === null) {
+      this.stopLocalRecording();
+    }
     if (this.closed) return;
+    const isRecordingMode = state?.mode === "recording";
     void this.ensureHelper()
       .then((helper) => helper.request("indicator", this.indicatorArgs()))
-      .catch(() => {
-        /* the helper is down; a restarted one shows the indicator again */
+      .catch((err: unknown) => {
+        if (isRecordingMode && !this.closed) {
+          this.stopLocalRecording();
+          this.options.onEvent?.({
+            event: "notice",
+            message:
+              `recording indicator failed; local capture stopped: ${err instanceof Error ? err.message : String(err)}`.slice(
+                0,
+                500,
+              ),
+          });
+        }
       });
   }
 
@@ -724,6 +739,13 @@ export class X11DeskBackend implements DeskBackend {
    */
   showRecording(state: DeskRecordingState | null): void {
     if (state === null) {
+      // Stop local capture before clearing the visible recording banner (H1).
+      if (this.activeRecordGen !== null) {
+        const hadGen = this.activeRecordGen;
+        this.activeRecordGen = null;
+        this.recordListeners.clear();
+        this.queueRecordOp("stop", hadGen);
+      }
       this.recording = null;
     } else {
       const parsed = parseDeskRecordingState(state);
@@ -749,7 +771,7 @@ export class X11DeskBackend implements DeskBackend {
       });
   }
 
-  /** Stop local recording capture and clear recording banner on kill/failure (M5). */
+  /** Stop local recording capture and clear both recording banners on kill/failure (M4, M5). */
   stopLocalRecording(): void {
     const hadGen = this.activeRecordGen;
     this.activeRecordGen = null;
@@ -762,6 +784,14 @@ export class X11DeskBackend implements DeskBackend {
       if (!this.closed && this.helper?.alive) {
         void this.helper
           .request("recording", { state: null })
+          .catch(() => undefined);
+      }
+    }
+    if (this.indicator?.mode === "recording") {
+      this.indicator = null;
+      if (!this.closed && this.helper?.alive) {
+        void this.helper
+          .request("indicator", { state: null })
           .catch(() => undefined);
       }
     }
@@ -947,10 +977,14 @@ export class X11DeskBackend implements DeskBackend {
       if (activeHelper?.alive) {
         const h = activeHelper;
         cancelPromise = h.request("pick_cancel", { pickId }).then(
-          () => undefined,
-          () => {
-            // If native ungrab is not acknowledged, kill the helper to release the grab immediately (M7).
-            if (h.alive) h.kill();
+          async (reply) => {
+            // If native ungrab was not confirmed, terminate and wait for exit (M6).
+            if (reply["cancelled"] !== true && h.alive) {
+              await h.killAndWait();
+            }
+          },
+          async () => {
+            if (h.alive) await h.killAndWait();
           },
         );
       }
@@ -1033,10 +1067,10 @@ export class X11DeskBackend implements DeskBackend {
       return;
     }
     if (event.event === "record") {
+      // Strictly require an exact active session generation match (M2).
       if (
         this.activeRecordGen === null ||
-        (event.generation !== undefined &&
-          event.generation !== this.activeRecordGen)
+        event.generation !== this.activeRecordGen
       ) {
         return;
       }
@@ -1165,10 +1199,12 @@ export class X11DeskBackend implements DeskBackend {
                 /* reported by the next action */
               });
             }
-            if (this.recording) {
-              void helper
-                .request("recording", this.recordingArgs())
-                .catch((err: unknown) => {
+            // On helper restart, confirm any active recording banner BEFORE re-enabling capture (H1).
+            const replayRecordingAndCapture = async (): Promise<void> => {
+              if (this.recording) {
+                try {
+                  await helper.request("recording", this.recordingArgs());
+                } catch (err: unknown) {
                   if (!this.closed) {
                     this.stopLocalRecording();
                     this.options.onEvent?.({
@@ -1180,18 +1216,14 @@ export class X11DeskBackend implements DeskBackend {
                         ),
                     });
                   }
-                });
-            }
-            if (this.inputListeners.size > 0) {
-              void helper.request("watch_input", { on: true }).catch(() => {
-                /* reported by the next action */
-              });
-            }
-            if (this.activeRecordGen !== null) {
-              const gen = this.activeRecordGen;
-              void helper
-                .request("record_start", { generation: gen })
-                .catch((err: unknown) => {
+                  return;
+                }
+              }
+              if (this.activeRecordGen !== null && !this.closed) {
+                const gen = this.activeRecordGen;
+                try {
+                  await helper.request("record_start", { generation: gen });
+                } catch (err: unknown) {
                   if (this.activeRecordGen === gen && !this.closed) {
                     this.options.onEvent?.({
                       event: "notice",
@@ -1202,7 +1234,16 @@ export class X11DeskBackend implements DeskBackend {
                         ),
                     });
                   }
-                });
+                }
+              }
+            };
+            if (this.recording || this.activeRecordGen !== null) {
+              void replayRecordingAndCapture();
+            }
+            if (this.inputListeners.size > 0) {
+              void helper.request("watch_input", { on: true }).catch(() => {
+                /* reported by the next action */
+              });
             }
           }
           return helper;
