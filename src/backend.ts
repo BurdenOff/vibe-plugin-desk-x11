@@ -720,9 +720,12 @@ export class X11DeskBackend implements DeskBackend {
             ? await this.ensureHelper().catch(() => null)
             : this.helper;
         if (helper?.alive) {
-          await this.boundedRequest(helper, "indicator", snapshotArgs)
-            .then(() => this.recordConfirmedBanner(helper, "indicator", null))
-            .catch(() => undefined);
+          // Invalidate cached confirmation BEFORE sending hide/replace so a timed-out
+          // clear ack can never leave a stale confirmation behind.
+          this.recordConfirmedBanner(helper, "indicator", null);
+          await this.boundedRequest(helper, "indicator", snapshotArgs).catch(
+            () => undefined,
+          );
         }
       });
       return;
@@ -733,6 +736,9 @@ export class X11DeskBackend implements DeskBackend {
       try {
         const helper = await this.ensureHelper();
         if (this.closed) return;
+        if (!isRecordingMode) {
+          this.recordConfirmedBanner(helper, "indicator", null);
+        }
         await this.boundedRequest(helper, "indicator", snapshotArgs);
         this.recordConfirmedBanner(
           helper,
@@ -789,9 +795,11 @@ export class X11DeskBackend implements DeskBackend {
         if (this.closed || !stopped) return;
         const helper = await this.ensureHelper().catch(() => null);
         if (!helper?.alive || this.closed) return;
-        await this.boundedRequest(helper, "recording", snapshotArgs)
-          .then(() => this.recordConfirmedBanner(helper, "recording", null))
-          .catch(() => undefined);
+        // Invalidate BEFORE sending clear so a timed-out ack cannot preserve stale confirmation.
+        this.recordConfirmedBanner(helper, "recording", null);
+        await this.boundedRequest(helper, "recording", snapshotArgs).catch(
+          () => undefined,
+        );
       });
       return;
     }
@@ -891,14 +899,16 @@ export class X11DeskBackend implements DeskBackend {
       const helper = this.helper;
       if (!helper?.alive) return;
       if (hadRecording) {
-        await this.boundedRequest(helper, "recording", { state: null })
-          .then(() => this.recordConfirmedBanner(helper, "recording", null))
-          .catch(() => undefined);
+        this.recordConfirmedBanner(helper, "recording", null);
+        await this.boundedRequest(helper, "recording", { state: null }).catch(
+          () => undefined,
+        );
       }
       if (hadRecIndicator) {
-        await this.boundedRequest(helper, "indicator", { state: null })
-          .then(() => this.recordConfirmedBanner(helper, "indicator", null))
-          .catch(() => undefined);
+        this.recordConfirmedBanner(helper, "indicator", null);
+        await this.boundedRequest(helper, "indicator", { state: null }).catch(
+          () => undefined,
+        );
       }
     });
   }
@@ -1030,22 +1040,36 @@ export class X11DeskBackend implements DeskBackend {
 
   /**
    * Ensure every currently active recording banner matches the exact payload last
-   * confirmed on `helper` before sending `record_start`. Returns false if banner
-   * display failed or helper exited.
+   * confirmed on `helper` before sending `record_start`. Loops until desired and
+   * confirmed states converge (handling updates arriving during an await).
+   * Returns false if banner display failed, helper exited, or state did not settle.
    */
   private async ensureRecordingBannerOn(helper: X11Helper): Promise<boolean> {
-    if (this.closed || !helper.alive) return false;
-    const confirmed = this.confirmedBanners.get(helper) ?? {
-      indicator: null,
-      recording: null,
-    };
-    if (this.indicator?.mode === "recording") {
-      const indArgs = this.indicatorArgs();
-      const wantInd = JSON.stringify(indArgs["state"]);
-      if (confirmed.indicator !== wantInd) {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (this.closed || !helper.alive) return false;
+      const confirmed = this.confirmedBanners.get(helper) ?? {
+        indicator: null,
+        recording: null,
+      };
+      const wantInd =
+        this.indicator?.mode === "recording"
+          ? JSON.stringify(this.indicatorArgs()["state"])
+          : null;
+      const wantRec =
+        this.recording !== null
+          ? JSON.stringify(this.recordingArgs()["state"])
+          : null;
+      const needInd = wantInd !== null && confirmed.indicator !== wantInd;
+      const needRec = wantRec !== null && confirmed.recording !== wantRec;
+      if (!needInd && !needRec) {
+        return true;
+      }
+      if (needInd) {
+        const indArgs = this.indicatorArgs();
+        const sentKey = JSON.stringify(indArgs["state"]);
         try {
           await this.boundedRequest(helper, "indicator", indArgs);
-          this.recordConfirmedBanner(helper, "indicator", wantInd);
+          this.recordConfirmedBanner(helper, "indicator", sentKey);
         } catch (err: unknown) {
           if (!this.closed && this.helper === helper && helper.alive) {
             this.stopLocalRecording();
@@ -1060,16 +1084,14 @@ export class X11DeskBackend implements DeskBackend {
           }
           return false;
         }
+        continue;
       }
-    }
-    if (this.recording !== null) {
-      const recArgs = this.recordingArgs();
-      const wantRec = JSON.stringify(recArgs["state"]);
-      const latestConfirmed = this.confirmedBanners.get(helper) ?? confirmed;
-      if (latestConfirmed.recording !== wantRec) {
+      if (needRec) {
+        const recArgs = this.recordingArgs();
+        const sentKey = JSON.stringify(recArgs["state"]);
         try {
           await this.boundedRequest(helper, "recording", recArgs);
-          this.recordConfirmedBanner(helper, "recording", wantRec);
+          this.recordConfirmedBanner(helper, "recording", sentKey);
         } catch (err: unknown) {
           if (!this.closed && this.helper === helper && helper.alive) {
             this.stopLocalRecording();
@@ -1086,7 +1108,7 @@ export class X11DeskBackend implements DeskBackend {
         }
       }
     }
-    return true;
+    return false;
   }
 
   private queueRecordOp(kind: "start" | "stop", generation: number): void {
