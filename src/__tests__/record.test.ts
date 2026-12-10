@@ -1187,4 +1187,248 @@ describe("recording banner convergence and stale-update guards", () => {
     unsub();
     await backend.close();
   });
+
+  test("covers all 5 handoff/stop/refresh edge cases cleanly", async () => {
+    const rec: DeskRecordingState = {
+      recordingId: "rec-1",
+      label: "Rec 1",
+      since: "2026-12-10T00:00:00Z",
+      holderKind: "workflow",
+    };
+    const recInd = {
+      stewardId: "s-1",
+      stewardName: "Rec",
+      since: "2026-12-10T00:00:00Z",
+      mode: "recording" as const,
+    };
+    const control1 = {
+      stewardId: "s-1",
+      stewardName: "Control 1",
+      since: "2026-12-10T00:00:00Z",
+    };
+    const control2 = {
+      stewardId: "s-1",
+      stewardName: "Control 2",
+      since: "2026-12-10T00:00:01Z",
+    };
+
+    // 1. Duplicate stopLocalRecording does not cancel the queued banner hide.
+    {
+      let visibleRec = false;
+      const fake = {
+        alive: true,
+        async request(
+          op: string,
+          args: Record<string, unknown> = {},
+        ): Promise<Record<string, unknown>> {
+          if (op === "recording") visibleRec = args["state"] !== null;
+          return {};
+        },
+        kill(): void {
+          fake.alive = false;
+        },
+        async killAndWait(): Promise<boolean> {
+          fake.alive = false;
+          return true;
+        },
+      };
+      const b = new X11DeskBackend({
+        display: ":99",
+        // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+        start: async () => fake as unknown as X11Helper,
+      });
+      b.showRecording(rec);
+      b.onRecordInput(() => undefined);
+      await flushSync(b);
+      expect(visibleRec).toBe(true);
+      b.stopLocalRecording();
+      b.stopLocalRecording();
+      await flushSync(b);
+      expect(visibleRec).toBe(false);
+      await b.close();
+    }
+
+    // 2. Native recording-stop clears helper overlays; restarting with same payload redraws banner.
+    {
+      let visibleRec = false;
+      const startBannerStates: boolean[] = [];
+      let onHelperEv: ((ev: HelperEvent) => void) | undefined;
+      const fake = {
+        alive: true,
+        async request(
+          op: string,
+          args: Record<string, unknown> = {},
+        ): Promise<Record<string, unknown>> {
+          if (op === "recording") visibleRec = args["state"] !== null;
+          if (op === "record_start") startBannerStates.push(visibleRec);
+          return {};
+        },
+        kill(): void {
+          fake.alive = false;
+        },
+        async killAndWait(): Promise<boolean> {
+          fake.alive = false;
+          return true;
+        },
+      };
+      const b = new X11DeskBackend({
+        display: ":99",
+        start: async (opts) => {
+          onHelperEv = opts.onEvent;
+          // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+          return fake as unknown as X11Helper;
+        },
+      });
+      b.showRecording(rec);
+      b.onRecordInput(() => undefined);
+      await flushSync(b);
+      // Native helper clears its own overlays before emitting kill(recording-stop).
+      visibleRec = false;
+      onHelperEv?.({ event: "kill", source: "recording-stop" });
+      b.showRecording(rec);
+      const stop2 = b.onRecordInput(() => undefined);
+      await flushSync(b);
+      expect(startBannerStates).toEqual([true, true]);
+      stop2();
+      await b.close();
+    }
+
+    // 3. Same-payload handoff never leaves active capture briefly unannounced.
+    {
+      let visibleIndRec = false;
+      let visibleRec = false;
+      let capturing = false;
+      let unannounced = false;
+      const fake = {
+        alive: true,
+        async request(
+          op: string,
+          args: Record<string, unknown> = {},
+        ): Promise<Record<string, unknown>> {
+          const st = args["state"] as { mode?: string } | null | undefined;
+          if (op === "indicator") visibleIndRec = st?.mode === "recording";
+          if (op === "recording") visibleRec = st !== null;
+          if (op === "record_start") capturing = true;
+          if (op === "record_stop") capturing = false;
+          if (capturing && !visibleIndRec && !visibleRec) unannounced = true;
+          return {};
+        },
+        kill(): void {
+          fake.alive = false;
+        },
+        async killAndWait(): Promise<boolean> {
+          fake.alive = false;
+          return true;
+        },
+      };
+      const b = new X11DeskBackend({
+        display: ":99",
+        // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+        start: async () => fake as unknown as X11Helper,
+      });
+      b.showIndicator(recInd);
+      const stop = b.onRecordInput(() => undefined);
+      await flushSync(b);
+      b.showRecording(rec);
+      b.showIndicator(control1);
+      b.showRecording(rec);
+      await flushSync(b);
+      expect(unannounced).toBe(false);
+      expect(visibleRec).toBe(true);
+      stop();
+      await b.close();
+    }
+
+    // 4. Failed ordinary control indicator refresh preserves existing control warning.
+    {
+      const observed: { visibleInd: string | null } = { visibleInd: null };
+      const fake = {
+        alive: true,
+        async request(
+          op: string,
+          args: Record<string, unknown> = {},
+        ): Promise<Record<string, unknown>> {
+          if (op === "indicator") {
+            const st = args["state"] as
+              { stewardName?: string } | null | undefined;
+            if (st?.stewardName === "Control 2") {
+              throw new Error("refresh failed");
+            }
+            observed.visibleInd = st?.stewardName ?? null;
+          }
+          return {};
+        },
+        kill(): void {
+          fake.alive = false;
+        },
+        async killAndWait(): Promise<boolean> {
+          fake.alive = false;
+          return true;
+        },
+      };
+      const b = new X11DeskBackend({
+        display: ":99",
+        // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+        start: async () => fake as unknown as X11Helper,
+      });
+      b.showIndicator(control1);
+      await flushSync(b);
+      b.showIndicator(control2);
+      await flushSync(b);
+      expect(observed.visibleInd).toBe("Control 1");
+      await b.close();
+    }
+
+    // 5. Generation-only handoff: standalone banner write failure for gen 1 does not cancel gen 2.
+    {
+      const notices: string[] = [];
+      const starts: number[] = [];
+      let failOnce = true;
+      let bRef: X11DeskBackend | null = null;
+      let stop1: (() => void) | null = null;
+      const stop2List: Array<() => void> = [];
+      const fake = {
+        alive: true,
+        async request(
+          op: string,
+          args: Record<string, unknown> = {},
+        ): Promise<Record<string, unknown>> {
+          if (op === "recording" && args["state"] !== null && failOnce) {
+            failOnce = false;
+            stop1?.();
+            const unsub = bRef?.onRecordInput(() => undefined);
+            if (unsub) stop2List.push(unsub);
+            throw new Error("transient failure");
+          }
+          if (op === "record_start") {
+            starts.push(Number(args["generation"]));
+          }
+          return {};
+        },
+        kill(): void {
+          fake.alive = false;
+        },
+        async killAndWait(): Promise<boolean> {
+          fake.alive = false;
+          return true;
+        },
+      };
+      const b = new X11DeskBackend({
+        display: ":99",
+        // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+        start: async () => fake as unknown as X11Helper,
+        onEvent: (ev) => {
+          if (ev.event === "notice") notices.push(ev.message);
+        },
+      });
+      bRef = b;
+      b.showRecording(rec);
+      stop1 = b.onRecordInput(() => undefined);
+      await flushSync(b);
+      expect(notices).toEqual([]);
+      expect(starts).toEqual([2]);
+      for (const unsub of stop2List) unsub();
+      await b.close();
+    }
+  });
 });
