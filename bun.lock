@@ -5,7 +5,7 @@
     "": {
       "name": "@vibecontrols/vibe-plugin-desk-x11",
       "dependencies": {
-        "@vibecontrols/plugin-sdk": "2026.1203.4",
+        "@vibecontrols/plugin-sdk": "2026.1209.1",
       },
       "devDependencies": {
         "@burdenoff/toolchain": "2026.1203.2",
@@ -232,7 +232,7 @@
 
     "@typescript-eslint/visitor-keys": ["@typescript-eslint/visitor-keys@8.72.1", "", { "dependencies": { "@typescript-eslint/types": "8.72.1", "eslint-visitor-keys": "^5.0.0" } }, "sha512-SB8xqipSzZHUePCCLNeYxqnxq83X61/qzNhjQGbTfjxGZIeOEP7tBgWYX05Tcd6CgE02WdTJnh5b8kMZJ/+bnQ=="],
 
-    "@vibecontrols/plugin-sdk": ["@vibecontrols/plugin-sdk@2026.1203.4", "", { "peerDependencies": { "commander": ">=14.0.0", "elysia": ">=1.3.0" }, "optionalPeers": ["commander", "elysia"] }, "sha512-RfNOg6dLQbLXJ9yuNUhsv+0BNyCNPXs3OD4WDNXH3xAG0n49ZFRKiZSM+7BSVj1Sn/bfXFcqmH7fb8ZAJguZVg=="],
+    "@vibecontrols/plugin-sdk": ["@vibecontrols/plugin-sdk@2026.1209.1", "", { "peerDependencies": { "commander": ">=14.0.0", "elysia": ">=1.3.0" }, "optionalPeers": ["commander", "elysia"] }, "sha512-8/v64GfP9/+anqVK//jHsRrgxa+xfUO+wtzO7EIRqOzy8cqNeDLa8RkWViX5lYDCrjBQ/rQdu6jIy8dbYYallQ=="],
 
     "@vibecontrols/vibe-plugin-desk": ["@vibecontrols/vibe-plugin-desk@2026.1204.1", "", { "dependencies": { "@vibecontrols/plugin-sdk": "2026.1125.1" }, "peerDependencies": { "@vibecontrols/agent": ">=2026.1125.1" }, "optionalPeers": ["@vibecontrols/agent"] }, "sha512-Lu+tP4sxAZeOimtfPHyz6AEUY/ylw33uRGiGaLz5sUF7yNHz23n8FaYFmLpLHviJKP2IeR54HXd8/hr+mPmUKQ=="],
 

@@ -84,7 +84,12 @@ describe("capabilities", () => {
     expect(caps.actions).toEqual([...X11_ACTIONS]);
     expect(caps.targetKinds).toEqual([...X11_TARGET_KINDS]);
     expect(caps.selectorPlatforms).toEqual([]);
+    expect(caps.nativeRecordInput).toBe(true);
+    expect(caps.nativePickPoint).toBe(true);
+    expect(caps.recordingIndicator).toBe(true);
+    expect(caps.enforcesExpectedWindow).toBe(true);
     const v3: DeskActionType[] = [
+      "find",
       "get",
       "list_windows",
       "open_app",
@@ -94,7 +99,6 @@ describe("capabilities", () => {
     ];
     for (const a of v3) expect(caps.actions).toContain(a);
     const absent: DeskActionType[] = [
-      "find",
       "invoke",
       "set_value",
       "navigate",
@@ -120,8 +124,11 @@ describe("capabilities", () => {
       what: "name",
     });
     expect(text.error?.code).toBe("UNSUPPORTED_ON_DESK");
-    const find = await act({ type: "find", target: { by: "ref", ref: "e1" } });
-    expect(find.error?.code).toBe("UNSUPPORTED_ON_DESK");
+    const invoke = await act({
+      type: "invoke",
+      target: { by: "ref", ref: "e1" },
+    });
+    expect(invoke.error?.code).toBe("UNSUPPORTED_ON_DESK");
   });
 });
 

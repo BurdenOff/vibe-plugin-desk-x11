@@ -78,6 +78,20 @@ let buffer = "";
 let listCalls = 0;
 
 const BOUNDS = { x: 10, y: 20, w: 300, h: 200 };
+const DEFAULT_MATCH_WINDOW = {
+  app: "Mousepad",
+  title: "Untitled 1 - Mousepad",
+  processName: "mousepad",
+  className: "Mousepad",
+};
+let recordingInput = false;
+let recordGen: number | null = null;
+const completedPickIds = new Set<number>();
+let pendingPick: {
+  id: number;
+  pickId: number | null;
+  timer: ReturnType<typeof setTimeout>;
+} | null = null;
 const DEFAULT_WINDOWS = [
   {
     ref: "w4194305",
@@ -140,7 +154,7 @@ process.stdin.on("data", (chunk: Buffer) => {
       id: number;
       op: string;
     };
-    if (targetRef(req) === "missing") {
+    if (req.op !== "find" && targetRef(req) === "missing") {
       write({
         id: req.id,
         ok: false,
@@ -205,6 +219,87 @@ process.stdin.on("data", (chunk: Buffer) => {
           nodes: [...TREE, { ref: "bad" }].slice(0, max),
           truncated: max < TREE.length,
           window: DEFAULT_WINDOWS[0],
+          echo: req,
+        });
+        break;
+      }
+      case "find":
+        if (targetRef(req) === "missing") {
+          write({ id: req.id, ok: true, matches: [], truncated: false });
+          break;
+        }
+        write({
+          id: req.id,
+          ok: true,
+          matches: process.env.FAKE_FIND_MATCHES
+            ? (JSON.parse(process.env.FAKE_FIND_MATCHES) as unknown)
+            : [
+                {
+                  ref: String(targetRef(req) ?? "e1"),
+                  role: "push button",
+                  name: "OK",
+                  enabled: true,
+                  visible: true,
+                  bounds: BOUNDS,
+                  window: DEFAULT_MATCH_WINDOW,
+                },
+              ],
+          truncated: process.env.FAKE_FIND_TRUNCATED === "1",
+          echo: req,
+        });
+        break;
+      case "type": {
+        const expected = req["expectedWindow"] as
+          | { app?: string; processName?: string; windowTitle?: string }
+          | undefined;
+        if (expected !== undefined) {
+          if (process.env.FAKE_LOCKED === "1") {
+            write({
+              id: req.id,
+              ok: false,
+              code: "UNEXPECTED_WINDOW",
+              message: "the screen is locked (xscreensaver)",
+              detail: { reason: "locked" },
+            });
+            break;
+          }
+          const actual = JSON.parse(
+            process.env.FAKE_EXPECTED_ACTUAL ??
+              JSON.stringify(DEFAULT_MATCH_WINDOW),
+          ) as {
+            app?: string;
+            processName?: string;
+            title?: string;
+          } | null;
+          const appOk =
+            actual !== null &&
+            typeof actual.app === "string" &&
+            actual.app.toLowerCase() === String(expected.app).toLowerCase();
+          const procOk =
+            actual !== null &&
+            typeof actual.processName === "string" &&
+            actual.processName.toLowerCase() ===
+              String(expected.processName).toLowerCase();
+          const titleOk =
+            expected.windowTitle === undefined ||
+            (actual !== null &&
+              typeof actual.title === "string" &&
+              actual.title.toLowerCase() ===
+                expected.windowTitle.toLowerCase());
+          if (!appOk || !procOk || !titleOk) {
+            write({
+              id: req.id,
+              ok: false,
+              code: "UNEXPECTED_WINDOW",
+              message: `active window mismatch: expected ${expected.app}/${expected.processName}`,
+            });
+            break;
+          }
+        }
+        write({
+          id: req.id,
+          ok: true,
+          typed: String(req["text"] ?? "").length,
           echo: req,
         });
         break;
@@ -315,8 +410,145 @@ process.stdin.on("data", (chunk: Buffer) => {
         process.stderr.write(`indicator ${JSON.stringify(req["state"])}\n`);
         write({ id: req.id, ok: true });
         break;
+      case "recording":
+        if (process.env.FAKE_RECORDING_FAIL === "1" && req["state"] !== null) {
+          write({
+            id: req.id,
+            ok: false,
+            code: "DESK_OFFLINE",
+            message: "recording overlay failed",
+          });
+          break;
+        }
+        process.stderr.write(`recording ${JSON.stringify(req["state"])}\n`);
+        write({ id: req.id, ok: true });
+        break;
       case "watch_input":
         write({ id: req.id, ok: true, watching: req["on"] });
+        break;
+      case "record_start":
+        if (process.env.FAKE_RECORD_FAIL === "1") {
+          write({
+            id: req.id,
+            ok: false,
+            code: "DESK_OFFLINE",
+            message: "XInput2 unavailable",
+          });
+          break;
+        }
+        recordingInput = true;
+        recordGen =
+          typeof req["generation"] === "number" ? req["generation"] : 1;
+        write({ id: req.id, ok: true, recording: true });
+        break;
+      case "record_stop":
+        recordingInput = false;
+        recordGen = null;
+        write({ id: req.id, ok: true, recording: false });
+        break;
+      case "emit_record":
+        if (recordingInput || req["force"] === true) {
+          const gen =
+            req["omitGeneration"] === true
+              ? undefined
+              : req["generation"] !== undefined
+                ? req["generation"]
+                : (recordGen ?? undefined);
+          write({
+            event: "record",
+            input: req["input"],
+            ...(gen !== undefined ? { generation: gen } : {}),
+          });
+        }
+        write({ id: req.id, ok: true });
+        break;
+      case "emit_kill":
+        write({
+          event: "kill",
+          source: req["source"] ?? "hotkey",
+        });
+        write({ id: req.id, ok: true });
+        break;
+      case "pick_point": {
+        if (process.env.FAKE_PICK_RESULT !== undefined) {
+          write({
+            id: req.id,
+            ok: true,
+            point: JSON.parse(process.env.FAKE_PICK_RESULT) as unknown,
+          });
+          break;
+        }
+        if (pendingPick) {
+          write({ id: req.id, ok: true, point: null });
+          break;
+        }
+        const timeoutMs =
+          typeof req["timeoutMs"] === "number" ? req["timeoutMs"] : 5_000;
+        const pickId = req.id;
+        const clientPickId =
+          typeof req["pickId"] === "number" &&
+          Number.isSafeInteger(req["pickId"]) &&
+          req["pickId"] >= 1
+            ? req["pickId"]
+            : null;
+        const timer = setTimeout(() => {
+          if (pendingPick?.id === pickId) {
+            if (pendingPick.pickId !== null) {
+              completedPickIds.add(pendingPick.pickId);
+            }
+            pendingPick = null;
+            write({ id: pickId, ok: true, point: null });
+          }
+        }, timeoutMs);
+        pendingPick = { id: pickId, pickId: clientPickId, timer };
+        break;
+      }
+      case "pick_cancel": {
+        if (process.env.FAKE_PICK_CANCEL_FAIL === "1") {
+          write({ id: req.id, ok: true, cancelled: false });
+          break;
+        }
+        const wanted = req["pickId"];
+        if (
+          typeof wanted !== "number" ||
+          !Number.isSafeInteger(wanted) ||
+          wanted < 1
+        ) {
+          write({ id: req.id, ok: true, cancelled: false });
+          break;
+        }
+        if (pendingPick && pendingPick.pickId === wanted) {
+          clearTimeout(pendingPick.timer);
+          const pickId = pendingPick.id;
+          completedPickIds.add(wanted);
+          pendingPick = null;
+          write({ id: pickId, ok: true, point: null });
+          write({ id: req.id, ok: true, cancelled: true });
+          break;
+        }
+        if (completedPickIds.has(wanted)) {
+          write({
+            id: req.id,
+            ok: true,
+            cancelled: true,
+            alreadyCompleted: true,
+          });
+          break;
+        }
+        write({ id: req.id, ok: true, cancelled: false });
+        break;
+      }
+      case "complete_pick":
+        if (pendingPick) {
+          clearTimeout(pendingPick.timer);
+          const pickId = pendingPick.id;
+          if (pendingPick.pickId !== null) {
+            completedPickIds.add(pendingPick.pickId);
+          }
+          pendingPick = null;
+          write({ id: pickId, ok: true, point: req["point"] ?? null });
+        }
+        write({ id: req.id, ok: true });
         break;
       case "events":
         write({ event: "kill", source: "hotkey" });

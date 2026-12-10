@@ -22,6 +22,12 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import {
+  type DeskProviderRecordInput,
+  parseDeskProviderRecordInput,
+  resolveDeskFieldSecret,
+} from "@vibecontrols/plugin-sdk/desk";
+
 /**
  * Error codes the helper may answer with. Anything else reads as
  * DESK_OFFLINE. LOCAL_CONSENT_OFF is an app-scope refusal (BOFF-18156).
@@ -34,13 +40,15 @@ export type HelperErrorCode =
   | "LOCAL_CONSENT_OFF"
   | "DESK_OFFLINE"
   | "DESK_UNAVAILABLE"
-  | "UNSUPPORTED_ON_DESK";
+  | "UNSUPPORTED_ON_DESK"
+  | "UNEXPECTED_WINDOW";
 
 const HELPER_ERROR_CODES: ReadonlySet<string> = new Set<HelperErrorCode>([
   "TARGET_NOT_FOUND",
   "LOCAL_CONSENT_OFF",
   "DESK_UNAVAILABLE",
   "UNSUPPORTED_ON_DESK",
+  "UNEXPECTED_WINDOW",
 ]);
 
 /** Longest `detail` the backend passes on (keys and values are the helper's). */
@@ -100,12 +108,12 @@ export interface HelperInfo {
 
 export type HelperReply = Record<string, unknown>;
 
-/** A line the helper sends on its own, not as an answer (S-16567). */
+/** A line the helper sends on its own, not as an answer (S-16567, BOFF-19528). */
 export type HelperEvent =
   | {
-      /** The person pressed the kill hotkey Ctrl+Alt+Shift+K. */
+      /** The person pressed the kill hotkey Ctrl+Alt+Shift+K or the recording Stop button. */
       event: "kill";
-      source: "hotkey";
+      source: "hotkey" | "recording-stop";
     }
   | {
       /**
@@ -115,6 +123,16 @@ export type HelperEvent =
        */
       event: "input";
       kind: "pointer" | "keyboard";
+    }
+  | {
+      /**
+       * Detailed local user input while native recording (`record_start`) is on
+       * (BOFF-19528). Always validated via `parseDeskProviderRecordInput`.
+       */
+      event: "record";
+      input: DeskProviderRecordInput;
+      /** Optional recording session generation used to drop stale buffered frames. */
+      generation?: number;
     }
   | {
       /** Something the person should know, for example a taken kill hotkey. */
@@ -127,12 +145,43 @@ export function parseHelperEvent(
   line: Record<string, unknown>,
 ): HelperEvent | null {
   if ("id" in line) return null;
-  if (line["event"] === "kill") return { event: "kill", source: "hotkey" };
+  if (line["event"] === "kill") {
+    return {
+      event: "kill",
+      source: line["source"] === "recording-stop" ? "recording-stop" : "hotkey",
+    };
+  }
   if (
     line["event"] === "input" &&
     (line["kind"] === "pointer" || line["kind"] === "keyboard")
   ) {
     return { event: "input", kind: line["kind"] };
+  }
+  if (line["event"] === "record") {
+    const rawGen = line["generation"];
+    if (
+      rawGen !== undefined &&
+      (typeof rawGen !== "number" ||
+        !Number.isSafeInteger(rawGen) ||
+        rawGen < 1)
+    ) {
+      return null;
+    }
+    const parsed = parseDeskProviderRecordInput(line["input"]);
+    if (!parsed.ok) return null;
+    let input: DeskProviderRecordInput = parsed.value;
+    if (input.kind === "text") {
+      const secret = resolveDeskFieldSecret(input);
+      if (secret !== "plain") {
+        // Enforce boundary invariant: never forward unredacted text unless explicitly verified "plain" (M3).
+        input = { ...input, text: "\u2022", fieldSecret: secret };
+      }
+    }
+    return {
+      event: "record",
+      input,
+      ...(rawGen !== undefined ? { generation: rawGen } : {}),
+    };
   }
   if (line["event"] === "notice" && typeof line["message"] === "string") {
     return { event: "notice", message: line["message"].slice(0, 500) };
@@ -207,6 +256,7 @@ export class X11Helper {
   private bufferedBytes = 0;
   private stderr = "";
   private exited = false;
+  private exitWaiters: Array<() => void> = [];
   private infoValue: HelperInfo | null = null;
   private onReady: ((line: Record<string, unknown>) => void) | null = null;
 
@@ -315,6 +365,7 @@ export class X11Helper {
       });
       child.on("exit", (code, signal) => {
         this.exited = true;
+        this.notifyExitWaiters();
         const reason = this.stderr.trim().split("\n").pop()?.slice(0, 300);
         finish(
           new X11UnavailableError(
@@ -339,7 +390,15 @@ export class X11Helper {
     let start = 0;
     let newline = chunk.indexOf(10);
     while (newline !== -1) {
-      this.buffered.push(chunk.subarray(start, newline));
+      const part = chunk.subarray(start, newline);
+      if (this.bufferedBytes + part.length > HELPER_LIMITS.maxLineBytes) {
+        this.buffered = [];
+        this.bufferedBytes = 0;
+        this.failAll("the X11 desk helper sent an oversized reply");
+        this.kill();
+        return;
+      }
+      this.buffered.push(part);
       const line = Buffer.concat(this.buffered).toString("utf8");
       this.buffered = [];
       this.bufferedBytes = 0;
@@ -351,6 +410,8 @@ export class X11Helper {
       this.buffered.push(chunk.subarray(start));
       this.bufferedBytes += chunk.length - start;
       if (this.bufferedBytes > HELPER_LIMITS.maxLineBytes) {
+        this.buffered = [];
+        this.bufferedBytes = 0;
         this.failAll("the X11 desk helper sent an oversized reply");
         this.kill();
       }
@@ -470,6 +531,10 @@ export class X11Helper {
     });
   }
 
+  private notifyExitWaiters(): void {
+    for (const resolve of this.exitWaiters.splice(0)) resolve();
+  }
+
   /** Stop the helper. Pending requests fail with DESK_OFFLINE. */
   kill(): void {
     this.exited = true;
@@ -484,6 +549,47 @@ export class X11Helper {
         }
       }, 1_000);
       timer.unref?.();
+    } else {
+      this.notifyExitWaiters();
     }
+  }
+
+  /** True only when the underlying OS child process is confirmed exited (H2). */
+  hasExited(): boolean {
+    return (
+      this.child === null ||
+      this.child.exitCode !== null ||
+      this.child.signalCode !== null
+    );
+  }
+
+  /**
+   * Stop the helper and wait up to `timeoutMs` for confirmed OS process exit,
+   * escalating SIGTERM -> SIGKILL within the deadline. Returns `true` when exit
+   * was confirmed before the deadline (M8).
+   */
+  async killAndWait(timeoutMs = 1_500): Promise<boolean> {
+    const child = this.child;
+    const isRunning = () =>
+      child !== null && child.exitCode === null && child.signalCode === null;
+    this.kill();
+    if (!isRunning()) return true;
+    const killAfterMs = Math.max(50, Math.min(400, Math.floor(timeoutMs / 2)));
+    const sigkillTimer = setTimeout(() => {
+      if (isRunning()) {
+        child?.kill("SIGKILL");
+      }
+    }, killAfterMs);
+    sigkillTimer.unref?.();
+    return new Promise<boolean>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        clearTimeout(sigkillTimer);
+        resolve(!isRunning());
+      };
+      const timer = setTimeout(done, timeoutMs);
+      timer.unref?.();
+      this.exitWaiters.push(done);
+    });
   }
 }
