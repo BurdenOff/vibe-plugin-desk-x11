@@ -699,57 +699,51 @@ export class X11DeskBackend implements DeskBackend {
     const wasRecordingMode = this.indicator?.mode === "recording";
     const isRecordingMode = state?.mode === "recording";
     this.indicator = state;
-    // Stopping or replacing the last recording banner (even with a non-null control/viewing state)
-    // must stop local capture and wait for acknowledgement BEFORE redrawing without Stop (H4).
     if (wasRecordingMode && !isRecordingMode && this.recording === null) {
       const hadGen = this.activeRecordGen;
       this.activeRecordGen = null;
       this.recordListeners.clear();
       if (this.closed) return;
       this.enqueueRecordSync(async () => {
-        await this.stopHelperCapture(hadGen);
-        if (this.closed) return;
+        const stopped = await this.stopHelperCapture(hadGen);
+        if (this.closed || !stopped) return;
         const helper =
           this.indicator !== null
             ? await this.ensureHelper().catch(() => null)
             : this.helper;
         if (helper?.alive) {
-          await helper
-            .request("indicator", this.indicatorArgs())
-            .catch(() => undefined);
+          await this.boundedRequest(
+            helper,
+            "indicator",
+            this.indicatorArgs(),
+          ).catch(() => undefined);
         }
       });
       return;
     }
     if (this.closed) return;
-    if (isRecordingMode || wasRecordingMode) {
-      this.enqueueRecordSync(async () => {
+    // Route every indicator update through recordSync so follow-up non-recording
+    // updates can never overtake an in-flight record_stop (H2).
+    this.enqueueRecordSync(async () => {
+      if (this.closed) return;
+      try {
+        const helper = await this.ensureHelper();
         if (this.closed) return;
-        try {
-          const helper = await this.ensureHelper();
-          if (this.closed) return;
-          await helper.request("indicator", this.indicatorArgs());
-        } catch (err: unknown) {
-          if (isRecordingMode && !this.closed) {
-            this.stopLocalRecording();
-            this.options.onEvent?.({
-              event: "notice",
-              message:
-                `recording indicator failed; local capture stopped: ${err instanceof Error ? err.message : String(err)}`.slice(
-                  0,
-                  500,
-                ),
-            });
-          }
+        await this.boundedRequest(helper, "indicator", this.indicatorArgs());
+      } catch (err: unknown) {
+        if (isRecordingMode && !this.closed) {
+          this.stopLocalRecording();
+          this.options.onEvent?.({
+            event: "notice",
+            message:
+              `recording indicator failed; local capture stopped: ${err instanceof Error ? err.message : String(err)}`.slice(
+                0,
+                500,
+              ),
+          });
         }
-      });
-      return;
-    }
-    void this.ensureHelper()
-      .then((helper) => helper.request("indicator", this.indicatorArgs()))
-      .catch(() => {
-        /* the helper is down; a restarted one shows the indicator again */
-      });
+      }
+    });
   }
 
   private indicatorArgs(): Record<string, unknown> {
@@ -774,20 +768,22 @@ export class X11DeskBackend implements DeskBackend {
    */
   showRecording(state: DeskRecordingState | null): void {
     if (state === null) {
-      // Stop local capture and wait for acknowledgement BEFORE clearing the banner (M4).
+      // Stop local capture and wait for acknowledgement or confirmed exit BEFORE clearing banner (H2).
       const hadGen = this.activeRecordGen;
       this.activeRecordGen = null;
       this.recordListeners.clear();
       this.recording = null;
       if (this.closed) return;
       this.enqueueRecordSync(async () => {
-        await this.stopHelperCapture(hadGen);
-        if (this.closed) return;
+        const stopped = await this.stopHelperCapture(hadGen);
+        if (this.closed || !stopped) return;
         const helper = await this.ensureHelper().catch(() => null);
         if (!helper?.alive || this.closed) return;
-        await helper
-          .request("recording", this.recordingArgs())
-          .catch(() => undefined);
+        await this.boundedRequest(
+          helper,
+          "recording",
+          this.recordingArgs(),
+        ).catch(() => undefined);
       });
       return;
     }
@@ -800,7 +796,7 @@ export class X11DeskBackend implements DeskBackend {
       try {
         const helper = await this.ensureHelper();
         if (this.closed || this.recording === null) return;
-        await helper.request("recording", this.recordingArgs());
+        await this.boundedRequest(helper, "recording", this.recordingArgs());
       } catch (err: unknown) {
         if (!this.closed) {
           this.stopLocalRecording();
@@ -821,25 +817,45 @@ export class X11DeskBackend implements DeskBackend {
     this.recordSync = this.recordSync.then(task, task);
   }
 
-  private async stopHelperCapture(generation: number | null): Promise<void> {
-    if (generation === null || this.closed) return;
-    const helper = this.helper;
-    if (!helper?.alive) return;
-    // Bounded stop acknowledgement deadline so a wedged helper is terminated instead of stalling the queue (M5).
-    const stopCtrl = new AbortController();
-    const stopTimer = setTimeout(() => stopCtrl.abort(), 1_500);
-    stopTimer.unref?.();
+  private async boundedRequest(
+    helper: X11Helper,
+    op: string,
+    args: Record<string, unknown>,
+    timeoutMs = 5_000,
+  ): Promise<Record<string, unknown>> {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    timer.unref?.();
     try {
-      await helper.request("record_stop", { generation }, stopCtrl.signal);
-    } catch {
-      // If native stop is not acknowledged within deadline, terminate the helper so capture cannot linger.
-      if (helper.alive) await helper.killAndWait(1_500);
+      return await helper.request(op, args, ctrl.signal);
     } finally {
-      clearTimeout(stopTimer);
+      clearTimeout(timer);
     }
   }
 
-  /** Stop local recording capture and clear both recording banners on kill/failure (M4, M5). */
+  private async stopHelperCapture(generation: number | null): Promise<boolean> {
+    if (generation === null || this.closed) return true;
+    const helper = this.helper;
+    if (!helper?.alive) return true;
+    // Bounded stop acknowledgement deadline so a wedged helper is terminated instead of stalling the queue (H2, M5).
+    try {
+      await this.boundedRequest(helper, "record_stop", { generation }, 1_500);
+      return true;
+    } catch {
+      if (!helper.alive) return true;
+      const exited = await helper.killAndWait(1_500);
+      if (!exited && !this.closed) {
+        this.options.onEvent?.({
+          event: "notice",
+          message:
+            "failed to confirm native recording stop or helper exit; keeping banner",
+        });
+      }
+      return exited;
+    }
+  }
+
+  /** Stop local recording capture and clear both recording banners on kill/failure (H2, M4, M5). */
   stopLocalRecording(): void {
     const hadGen = this.activeRecordGen;
     const hadRecording = this.recording !== null;
@@ -852,19 +868,19 @@ export class X11DeskBackend implements DeskBackend {
     }
     if (this.closed) return;
     this.enqueueRecordSync(async () => {
-      await this.stopHelperCapture(hadGen);
-      if (this.closed) return;
+      const stopped = await this.stopHelperCapture(hadGen);
+      if (this.closed || !stopped) return;
       const helper = this.helper;
       if (!helper?.alive) return;
       if (hadRecording) {
-        await helper
-          .request("recording", { state: null })
-          .catch(() => undefined);
+        await this.boundedRequest(helper, "recording", { state: null }).catch(
+          () => undefined,
+        );
       }
       if (hadRecIndicator) {
-        await helper
-          .request("indicator", { state: null })
-          .catch(() => undefined);
+        await this.boundedRequest(helper, "indicator", { state: null }).catch(
+          () => undefined,
+        );
       }
     });
   }

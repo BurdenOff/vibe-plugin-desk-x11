@@ -2029,6 +2029,16 @@ class Boff19528Test(unittest.TestCase):
             def get_role(self):
                 return self._role
 
+            def get_parent(self):
+                return None
+
+        class NoParentAcc:
+            def __init__(self, role_id):
+                self._role = role_id
+
+            def get_role(self):
+                return self._role
+
         active_states = StrictStates([2, 3, 4, 5])
         # ROLE_PASSWORD_TEXT -> secret
         self.assertEqual(
@@ -2098,6 +2108,11 @@ class Boff19528Test(unittest.TestCase):
 
         self.assertEqual(
             h.classify_accessible_secret(DeepAcc(60), "text", "Name", active_states, {}, Mod, acc_pid=10, expected_pid=10),
+            "unknown",
+        )
+        # Missing get_parent accessor fails closed to unknown (H3).
+        self.assertEqual(
+            h.classify_accessible_secret(NoParentAcc(60), "text", "Name", active_states, {}, Mod, acc_pid=10, expected_pid=10),
             "unknown",
         )
         # Verified plain active text entry with matching PID -> plain (no TypeError!)
@@ -2299,3 +2314,12 @@ class Boff19528Test(unittest.TestCase):
         # Non-finite JSON constants are rejected (L2).
         with self.assertRaises(ValueError):
             h.json.loads('{"timeoutMs": NaN}', parse_constant=h._reject_json_constant)
+
+        # Exact one-to-one raw button source matching rejects missing/ambiguous timestamps (M7).
+        buf = [(1, 1000, 7), (1, 1000, 7)]
+        self.assertEqual(h.match_raw_button_source(buf, 1, 1000), 7)
+        self.assertEqual(len(buf), 1)  # consumed strictly one entry
+        self.assertIsNone(h.match_raw_button_source(buf, 1, None))
+        ambig = [(1, 2000, 7), (1, 2000, 99)]
+        self.assertIsNone(h.match_raw_button_source(ambig, 1, 2000))
+        self.assertEqual(ambig, [])
