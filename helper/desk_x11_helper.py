@@ -3208,7 +3208,9 @@ class Controls(threading.Thread):
             except xerror.XError:
                 pass
         try:
-            self.d.flush()
+            # Round-trip sync so any in-flight ButtonPress on destroyed windows is already
+            # in the client buffer before the caller clears retired Stop XIDs.
+            self.d.sync()
         except xerror.XError:
             pass
 

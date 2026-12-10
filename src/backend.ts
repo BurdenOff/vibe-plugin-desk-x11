@@ -1339,11 +1339,7 @@ export class X11DeskBackend implements DeskBackend {
                   try {
                     await this.boundedRequest(helper, "indicator", snapIndRec);
                   } catch (err: unknown) {
-                    if (
-                      !this.closed &&
-                      this.helper === helper &&
-                      this.activeRecordGen === snapGen
-                    ) {
+                    if (!this.closed && this.helper === helper) {
                       this.stopLocalRecording();
                       this.options.onEvent?.({
                         event: "notice",
@@ -1361,11 +1357,7 @@ export class X11DeskBackend implements DeskBackend {
                   try {
                     await this.boundedRequest(helper, "recording", snapRec);
                   } catch (err: unknown) {
-                    if (
-                      !this.closed &&
-                      this.helper === helper &&
-                      this.activeRecordGen === snapGen
-                    ) {
+                    if (!this.closed && this.helper === helper) {
                       this.stopLocalRecording();
                       this.options.onEvent?.({
                         event: "notice",
