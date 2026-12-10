@@ -703,7 +703,7 @@ export class X11DeskBackend implements DeskBackend {
   showIndicator(state: X11IndicatorState | null): void {
     const wasRecordingMode = this.indicator?.mode === "recording";
     const isRecordingMode = state?.mode === "recording";
-    this.indicator = state;
+    this.indicator = state ? { ...state } : null;
     // Snapshot args at enqueue time so an earlier queued job can never send a later
     // non-recording state ahead of a subsequent record_stop (H2).
     const snapshotArgs = this.indicatorArgs();
@@ -734,19 +734,13 @@ export class X11DeskBackend implements DeskBackend {
     const wantKey = JSON.stringify(snapshotArgs["state"]);
     this.enqueueRecordSync(async () => {
       if (this.closed) return;
-      if (
-        isRecordingMode &&
-        JSON.stringify(this.indicatorArgs()["state"]) !== wantKey
-      ) {
+      if (JSON.stringify(this.indicatorArgs()["state"]) !== wantKey) {
         return; // superseded by a newer indicator state
       }
       try {
         const helper = await this.ensureHelper();
         if (this.closed) return;
-        if (
-          isRecordingMode &&
-          JSON.stringify(this.indicatorArgs()["state"]) !== wantKey
-        ) {
+        if (JSON.stringify(this.indicatorArgs()["state"]) !== wantKey) {
           return;
         }
         if (!isRecordingMode) {
@@ -1090,6 +1084,14 @@ export class X11DeskBackend implements DeskBackend {
         return true;
       }
       if (attempt === maxSends) {
+        if (!this.closed && this.helper === helper && helper.alive) {
+          this.stopLocalRecording();
+          this.options.onEvent?.({
+            event: "notice",
+            message:
+              "recording indicator did not settle; local capture stopped",
+          });
+        }
         return false;
       }
       if (needInd) {

@@ -769,3 +769,189 @@ describe("DeskMatch.window on find and atomic expectedWindow on type", () => {
     await locked.backend.close();
   });
 });
+
+describe("recording banner convergence and stale-update guards", () => {
+  const flushSync = async (backend: X11DeskBackend): Promise<void> => {
+    // Access internal serialization chain to deterministically await queued ops.
+    const chain = backend as unknown as { recordSync: Promise<void> };
+    for (;;) {
+      const current = chain.recordSync;
+      await current;
+      if (current === chain.recordSync) return;
+    }
+  };
+
+  test("stops local recording and emits notice when banner churn exhausts retries", async () => {
+    const trace: Array<[string, unknown]> = [];
+    const notices: string[] = [];
+    let sendCount = 0;
+    let backendRef: X11DeskBackend | null = null;
+    const makeHelper = (): X11Helper => {
+      const fake = {
+        alive: true,
+        async request(
+          op: string,
+          args: Record<string, unknown> = {},
+        ): Promise<Record<string, unknown>> {
+          const st = args["state"] as { label?: string } | null | undefined;
+          trace.push([op, st?.label ?? null]);
+          if (op === "recording" && st && sendCount < 5) {
+            sendCount += 1;
+            backendRef?.showRecording({
+              recordingId: `rec-${sendCount}`,
+              since: `2026-12-10T00:00:0${sendCount}Z`,
+              label: `Step ${sendCount}`,
+              holderKind: "workflow",
+            });
+          }
+          return {};
+        },
+        kill(): void {
+          fake.alive = false;
+        },
+        async killAndWait(): Promise<boolean> {
+          fake.alive = false;
+          return true;
+        },
+      };
+      // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+      return fake as unknown as X11Helper;
+    };
+
+    const backend = new X11DeskBackend({
+      display: ":99",
+      start: async () => makeHelper(),
+      onEvent: (ev) => {
+        if (ev.event === "notice") notices.push(ev.message);
+      },
+    });
+    backendRef = backend;
+    backend.showRecording({
+      recordingId: "rec-0",
+      since: "2026-12-10T00:00:00Z",
+      label: "Init",
+      holderKind: "workflow",
+    });
+    backend.onRecordInput(() => undefined);
+    await flushSync(backend);
+
+    expect(trace.filter(([op]) => op === "record_start")).toHaveLength(0);
+    expect(notices.some((m) => m.includes("did not settle"))).toBe(true);
+    // Subsequent clean recording start works after exhaustion cleared the stuck gen.
+    sendCount = 99;
+    backend.showRecording({
+      recordingId: "rec-clean",
+      since: "2026-12-10T00:01:00Z",
+      label: "Clean",
+      holderKind: "workflow",
+    });
+    const stop = backend.onRecordInput(() => undefined);
+    await flushSync(backend);
+    expect(trace.filter(([op]) => op === "record_start")).toHaveLength(1);
+    stop();
+    await backend.close();
+  });
+
+  test("stale control indicator update does not overwrite newer recording indicator", async () => {
+    const trace: Array<[string, unknown]> = [];
+    let releaseStart!: () => void;
+    const startGate = new Promise<void>((r) => {
+      releaseStart = r;
+    });
+    const fake = {
+      alive: true,
+      async request(
+        op: string,
+        args: Record<string, unknown> = {},
+      ): Promise<Record<string, unknown>> {
+        trace.push([op, args["state"] ?? null]);
+        return {};
+      },
+      kill(): void {
+        fake.alive = false;
+      },
+      async killAndWait(): Promise<boolean> {
+        fake.alive = false;
+        return true;
+      },
+    };
+    const backend = new X11DeskBackend({
+      display: ":99",
+      start: async () => {
+        await startGate;
+        // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+        return fake as unknown as X11Helper;
+      },
+    });
+
+    backend.showRecording({
+      recordingId: "rec-1",
+      since: "2026-12-10T00:00:00Z",
+      label: "Rec",
+      holderKind: "workflow",
+    });
+    backend.showIndicator({
+      stewardId: "s-1",
+      stewardName: "Old Control",
+      since: "2026-12-10T00:00:00Z",
+    });
+    backend.showIndicator({
+      stewardId: "s-1",
+      stewardName: "Active Recording",
+      since: "2026-12-10T00:00:01Z",
+      mode: "recording",
+    });
+    const stop = backend.onRecordInput(() => undefined);
+    releaseStart();
+    await flushSync(backend);
+
+    const indicatorStates = trace
+      .filter(([op]) => op === "indicator")
+      .map(([, st]) => (st as { stewardName?: string } | null)?.stewardName);
+    expect(indicatorStates).toEqual(["Active Recording"]);
+    stop();
+    await backend.close();
+  });
+
+  test("mutating caller indicator object after showIndicator does not drop the update", async () => {
+    const trace: Array<[string, unknown]> = [];
+    const fake = {
+      alive: true,
+      async request(
+        op: string,
+        args: Record<string, unknown> = {},
+      ): Promise<Record<string, unknown>> {
+        trace.push([op, args["state"] ?? null]);
+        return {};
+      },
+      kill(): void {
+        fake.alive = false;
+      },
+      async killAndWait(): Promise<boolean> {
+        fake.alive = false;
+        return true;
+      },
+    };
+    const backend = new X11DeskBackend({
+      display: ":99",
+      // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+      start: async () => fake as unknown as X11Helper,
+    });
+
+    const callerObj = {
+      stewardId: "s-1",
+      stewardName: "Original",
+      since: "2026-12-10T00:00:00Z",
+      mode: "recording" as const,
+    };
+    backend.showIndicator(callerObj);
+    callerObj.stewardName = "Mutated";
+    await flushSync(backend);
+
+    const indicatorStates = trace
+      .filter(([op]) => op === "indicator")
+      .map(([, st]) => (st as { stewardName?: string } | null)?.stewardName);
+    expect(indicatorStates).toEqual(["Original"]);
+    await backend.close();
+  });
+});
