@@ -510,25 +510,30 @@ export class X11DeskBackend implements DeskBackend {
   >();
   /** Monotonic token for each `onRecordInput` subscription (L3). */
   private nextRecordListenerId = 0;
-  /** Serializes record_start / record_stop transitions to the helper. */
+  /** Serializes desired-state reconciliation of indicator, recording banner, and capture. */
   private recordSync: Promise<void> = Promise.resolve();
+  /** True when desired indicator/recording/capture state changed and needs another pass. */
+  private reconcileDirty = false;
+  /** True while a reconcile pass is queued on `recordSync`. */
+  private reconcileScheduled = false;
+  /** True while `runRecordReconcile()` is actively executing. */
+  private reconcileRunning = false;
   /** Monotonic recording session generation for stale-frame rejection (M4). */
   private recordGen = 0;
   /** Currently active recording generation, or null when not recording. */
   private activeRecordGen: number | null = null;
-  /** Exact last-confirmed recording banner payloads per helper (separately for indicator and recording). */
-  private readonly confirmedBanners = new WeakMap<
+  /** Per-helper confirmed overlay and capture state for the desired-state reconciler. */
+  private readonly helperBanners = new WeakMap<
     X11Helper,
     {
-      indicator: string | null;
-      recording: string | null;
-      indicatorMayShowRecording: boolean;
+      stopEpoch: number;
+      indicatorKey: string | "unknown";
+      indicatorShowsRecording: boolean;
+      recordingKey: string | "unknown";
+      captureGen: number;
+      captureMayBeActive: boolean;
     }
   >();
-  /** Monotonic call sequence for `showIndicator` (supersession and scoped error cleanup). */
-  private indicatorSeq = 0;
-  /** Monotonic call sequence for `showRecording` (supersession and scoped error cleanup). */
-  private recordingSeq = 0;
   /** True while a native `pickPoint` pointer grab (or its cleanup) is in flight. */
   private picking = false;
   /** Monotonic pick request id for scoped cancellation (M7). */
@@ -712,136 +717,12 @@ export class X11DeskBackend implements DeskBackend {
     const wasRecordingMode = this.indicator?.mode === "recording";
     const isRecordingMode = state?.mode === "recording";
     this.indicator = state ? { ...state } : null;
-    const seq = ++this.indicatorSeq;
-    const snapGen = this.activeRecordGen;
-    // Snapshot args at enqueue time so an earlier queued job can never send a later
-    // non-recording state ahead of a subsequent record_stop (H2).
-    const snapshotArgs = this.indicatorArgs();
-    const wantKey = JSON.stringify(snapshotArgs["state"]);
     if (wasRecordingMode && !isRecordingMode && this.recording === null) {
-      const hadGen = this.activeRecordGen;
       this.activeRecordGen = null;
       this.recordListeners.clear();
-      if (this.closed) return;
-      this.enqueueRecordSync(async () => {
-        const stopped = await this.stopHelperCapture(hadGen);
-        if (this.closed || !stopped) return;
-        if (this.indicatorSeq !== seq) {
-          return; // superseded by a newer indicator state after stop completed
-        }
-        const helper =
-          state !== null
-            ? await this.ensureHelper().catch(() => null)
-            : this.helper;
-        if (!helper?.alive || this.closed || this.indicatorSeq !== seq) {
-          return;
-        }
-        // Invalidate cached confirmation BEFORE sending hide/replace so a timed-out
-        // clear ack can never leave a stale confirmation behind.
-        this.recordConfirmedBanner(helper, "indicator", null);
-        try {
-          await this.boundedRequest(helper, "indicator", snapshotArgs);
-          this.recordConfirmedBanner(helper, "indicator", null, false);
-        } catch {
-          if (
-            state !== null &&
-            !this.closed &&
-            this.indicatorSeq === seq &&
-            helper.alive &&
-            this.confirmedBanners.get(helper)?.indicatorMayShowRecording ===
-              true
-          ) {
-            await this.boundedRequest(helper, "indicator", { state: null })
-              .then(() => {
-                this.recordConfirmedBanner(helper, "indicator", null, false);
-              })
-              .catch(() => undefined);
-          }
-        }
-      });
-      return;
     }
     if (this.closed) return;
-    this.enqueueRecordSync(async () => {
-      if (
-        this.closed ||
-        JSON.stringify(this.indicatorArgs()["state"]) !== wantKey
-      ) {
-        return;
-      }
-      let activeHelper: X11Helper | null = null;
-      try {
-        const helper = await this.ensureHelper();
-        activeHelper = helper;
-        if (
-          this.closed ||
-          JSON.stringify(this.indicatorArgs()["state"]) !== wantKey
-        ) {
-          return;
-        }
-        if (
-          isRecordingMode &&
-          this.confirmedBanners.get(helper)?.indicator === wantKey
-        ) {
-          return;
-        }
-        // Invalidate BEFORE sending so a timed-out write cannot preserve an outdated confirmation.
-        this.recordConfirmedBanner(
-          helper,
-          "indicator",
-          null,
-          isRecordingMode ? true : undefined,
-        );
-        await this.boundedRequest(helper, "indicator", snapshotArgs);
-        this.recordConfirmedBanner(
-          helper,
-          "indicator",
-          isRecordingMode ? wantKey : null,
-          isRecordingMode,
-        );
-      } catch (err: unknown) {
-        const newerGen =
-          this.activeRecordGen !== null && this.activeRecordGen !== snapGen;
-        if (
-          isRecordingMode &&
-          !this.closed &&
-          this.indicatorSeq === seq &&
-          !newerGen
-        ) {
-          this.stopLocalRecording();
-          this.options.onEvent?.({
-            event: "notice",
-            message:
-              `recording indicator failed; local capture stopped: ${err instanceof Error ? err.message : String(err)}`.slice(
-                0,
-                500,
-              ),
-          });
-        } else if (
-          !isRecordingMode &&
-          state !== null &&
-          !this.closed &&
-          this.indicatorSeq === seq &&
-          activeHelper?.alive &&
-          this.confirmedBanners.get(activeHelper)?.indicatorMayShowRecording ===
-            true
-        ) {
-          // Best-effort clear only when a recording overlay may still be displayed on this helper.
-          await this.boundedRequest(activeHelper, "indicator", { state: null })
-            .then(() => {
-              if (activeHelper) {
-                this.recordConfirmedBanner(
-                  activeHelper,
-                  "indicator",
-                  null,
-                  false,
-                );
-              }
-            })
-            .catch(() => undefined);
-        }
-      }
-    });
+    this.scheduleRecordReconcile();
   }
 
   private indicatorArgs(): Record<string, unknown> {
@@ -866,92 +747,78 @@ export class X11DeskBackend implements DeskBackend {
    */
   showRecording(state: DeskRecordingState | null): void {
     if (state === null) {
-      // Stop local capture and wait for acknowledgement or confirmed exit BEFORE clearing banner (H2).
-      const hadGen = this.activeRecordGen;
       this.activeRecordGen = null;
       this.recordListeners.clear();
       this.recording = null;
-      const seq = ++this.recordingSeq;
-      const snapshotArgs = this.recordingArgs();
       if (this.closed) return;
-      this.enqueueRecordSync(async () => {
-        const stopped = await this.stopHelperCapture(hadGen);
-        if (this.closed || !stopped || this.recordingSeq !== seq) return;
-        const helper = await this.ensureHelper().catch(() => null);
-        if (!helper?.alive || this.closed || this.recordingSeq !== seq) return;
-        // Invalidate BEFORE sending clear so a timed-out ack cannot preserve stale confirmation.
-        this.recordConfirmedBanner(helper, "recording", null);
-        await this.boundedRequest(helper, "recording", snapshotArgs).catch(
-          () => undefined,
-        );
-      });
+      this.scheduleRecordReconcile();
       return;
     }
     const parsed = parseDeskRecordingState(state);
     if (!parsed.ok) return;
     this.recording = parsed.value;
-    const seq = ++this.recordingSeq;
-    const snapGen = this.activeRecordGen;
-    const snapshotArgs = this.recordingArgs();
     if (this.closed) return;
-    const wantKey = JSON.stringify(snapshotArgs["state"]);
-    this.enqueueRecordSync(async () => {
-      if (
-        this.closed ||
-        this.recording === null ||
-        JSON.stringify(this.recordingArgs()["state"]) !== wantKey
-      ) {
-        return;
-      }
+    this.scheduleRecordReconcile();
+  }
+
+  private helperBannerState(helper: X11Helper): {
+    stopEpoch: number;
+    indicatorKey: string | "unknown";
+    indicatorShowsRecording: boolean;
+    recordingKey: string | "unknown";
+    captureGen: number;
+    captureMayBeActive: boolean;
+  } {
+    let st = this.helperBanners.get(helper);
+    if (!st) {
+      st = {
+        stopEpoch: 0,
+        indicatorKey: "null",
+        indicatorShowsRecording: false,
+        recordingKey: "null",
+        captureGen: 0,
+        captureMayBeActive: false,
+      };
+      this.helperBanners.set(helper, st);
+    }
+    return st;
+  }
+
+  private scheduleRecordReconcile(): void {
+    this.reconcileDirty = true;
+    if (this.reconcileRunning || this.reconcileScheduled || this.closed) return;
+    this.reconcileScheduled = true;
+    this.recordSync = this.recordSync.then(async () => {
+      this.reconcileScheduled = false;
+      this.reconcileRunning = true;
       try {
-        const helper = await this.ensureHelper();
-        if (
-          this.closed ||
-          this.recording === null ||
-          JSON.stringify(this.recordingArgs()["state"]) !== wantKey
-        ) {
-          return;
-        }
-        if (this.confirmedBanners.get(helper)?.recording === wantKey) {
-          return;
-        }
-        // Invalidate BEFORE sending so a timed-out write cannot preserve an outdated confirmation.
-        this.recordConfirmedBanner(helper, "recording", null);
-        await this.boundedRequest(helper, "recording", snapshotArgs);
-        this.recordConfirmedBanner(helper, "recording", wantKey);
-      } catch (err: unknown) {
-        const newerGen =
-          this.activeRecordGen !== null && this.activeRecordGen !== snapGen;
-        if (!this.closed && this.recordingSeq === seq && !newerGen) {
-          this.stopLocalRecording();
-          this.options.onEvent?.({
-            event: "notice",
-            message:
-              `recording indicator failed; local capture stopped: ${err instanceof Error ? err.message : String(err)}`.slice(
-                0,
-                500,
-              ),
-          });
+        await this.runRecordReconcile();
+      } finally {
+        this.reconcileRunning = false;
+        if (this.reconcileDirty && !this.closed) {
+          this.scheduleRecordReconcile();
         }
       }
     });
   }
 
-  private enqueueRecordSync(task: () => Promise<void>): void {
-    this.recordSync = this.recordSync.then(task, task);
-  }
-
-  private async boundedRequest(
+  private async boundedRequestResult(
     helper: X11Helper,
     op: string,
     args: Record<string, unknown>,
     timeoutMs = 5_000,
-  ): Promise<Record<string, unknown>> {
+  ): Promise<
+    | { ok: true; reply: Record<string, unknown> }
+    | { ok: false; error: unknown; timedOut: boolean }
+  > {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     timer.unref?.();
     try {
-      return await helper.request(op, args, ctrl.signal);
+      const reply = await helper.request(op, args, ctrl.signal);
+      return { ok: true, reply };
+    } catch (error: unknown) {
+      return { ok: false, error, timedOut: ctrl.signal.aborted };
     } finally {
       clearTimeout(timer);
     }
@@ -961,71 +828,44 @@ export class X11DeskBackend implements DeskBackend {
     if (generation === null || this.closed) return true;
     const helper = this.helper;
     if (!helper) return true;
+    const isExited = (): boolean =>
+      typeof helper.hasExited === "function"
+        ? helper.hasExited()
+        : !helper.alive;
     if (!helper.alive) {
       // `alive === false` may still have the OS process winding down after kill(); confirm exit (H2).
-      return helper.hasExited() ? true : await helper.killAndWait(1_500);
+      return isExited() ? true : await helper.killAndWait(1_500);
     }
     // Bounded stop acknowledgement deadline so a wedged helper is terminated instead of stalling the queue (H2, M5).
-    try {
-      await this.boundedRequest(helper, "record_stop", { generation }, 1_500);
-      return true;
-    } catch {
-      if (helper.hasExited()) return true;
-      const exited = await helper.killAndWait(1_500);
-      if (!exited && !this.closed) {
-        this.options.onEvent?.({
-          event: "notice",
-          message:
-            "failed to confirm native recording stop or helper exit; keeping banner",
-        });
-      }
-      return exited;
+    const res = await this.boundedRequestResult(
+      helper,
+      "record_stop",
+      { generation },
+      1_500,
+    );
+    if (res.ok) return true;
+    if (isExited()) return true;
+    const exited = await helper.killAndWait(1_500);
+    if (!exited && !this.closed) {
+      this.options.onEvent?.({
+        event: "notice",
+        message:
+          "failed to confirm native recording stop or helper exit; keeping banner",
+      });
     }
+    return exited;
   }
 
   /** Stop local recording capture and clear both recording banners on kill/failure (H2, M4, M5). */
   stopLocalRecording(): void {
-    const hadGen = this.activeRecordGen;
-    const hadRecording = this.recording !== null;
-    const hadRecIndicator = this.indicator?.mode === "recording";
     this.activeRecordGen = null;
     this.recordListeners.clear();
     this.recording = null;
-    const recSeq = hadRecording ? ++this.recordingSeq : this.recordingSeq;
-    let indSeq = this.indicatorSeq;
-    if (hadRecIndicator) {
+    if (this.indicator?.mode === "recording") {
       this.indicator = null;
-      indSeq = ++this.indicatorSeq;
-    }
-    if (this.helper) {
-      if (hadRecording) {
-        this.recordConfirmedBanner(this.helper, "recording", null);
-      }
-      if (hadRecIndicator) {
-        this.recordConfirmedBanner(this.helper, "indicator", null);
-      }
     }
     if (this.closed) return;
-    this.enqueueRecordSync(async () => {
-      const stopped = await this.stopHelperCapture(hadGen);
-      if (this.closed || !stopped) return;
-      const helper = this.helper;
-      if (!helper?.alive) return;
-      if (hadRecording && this.recordingSeq === recSeq) {
-        this.recordConfirmedBanner(helper, "recording", null);
-        await this.boundedRequest(helper, "recording", { state: null }).catch(
-          () => undefined,
-        );
-      }
-      if (hadRecIndicator && this.indicatorSeq === indSeq) {
-        this.recordConfirmedBanner(helper, "indicator", null);
-        await this.boundedRequest(helper, "indicator", { state: null })
-          .then(() => {
-            this.recordConfirmedBanner(helper, "indicator", null, false);
-          })
-          .catch(() => undefined);
-      }
-    });
+    this.scheduleRecordReconcile();
   }
 
   private recordingArgs(): Record<string, unknown> {
@@ -1121,9 +961,8 @@ export class X11DeskBackend implements DeskBackend {
     const token = ++this.nextRecordListenerId;
     this.recordListeners.set(token, listener);
     if (first) {
-      const gen = ++this.recordGen;
-      this.activeRecordGen = gen;
-      this.queueRecordOp("start", gen);
+      this.activeRecordGen = ++this.recordGen;
+      this.scheduleRecordReconcile();
     }
     let active = true;
     return () => {
@@ -1131,184 +970,326 @@ export class X11DeskBackend implements DeskBackend {
       active = false;
       if (!this.recordListeners.delete(token)) return;
       if (this.recordListeners.size === 0) {
-        const gen = this.activeRecordGen;
         this.activeRecordGen = null;
-        if (gen !== null) {
-          this.queueRecordOp("stop", gen);
-        }
+        this.scheduleRecordReconcile();
       }
     };
-  }
-
-  private recordConfirmedBanner(
-    helper: X11Helper,
-    slot: "indicator" | "recording",
-    key: string | null,
-    indicatorMayShowRecording?: boolean,
-  ): void {
-    const entry = this.confirmedBanners.get(helper) ?? {
-      indicator: null,
-      recording: null,
-      indicatorMayShowRecording: false,
-    };
-    entry[slot] = key;
-    if (indicatorMayShowRecording !== undefined) {
-      entry.indicatorMayShowRecording = indicatorMayShowRecording;
-    }
-    this.confirmedBanners.set(helper, entry);
   }
 
   /**
-   * Ensure every currently active recording banner matches the exact payload last
-   * confirmed on `helper` before sending `record_start`. Loops until desired and
-   * confirmed states converge (handling updates arriving during an await).
-   * Returns false if banner display failed, helper exited, or state did not settle.
+   * Single desired-state reconciler for `indicator`, `recording`, and native
+   * `record_start` / `record_stop`. Enforces the strict safety order on every
+   * iteration:
+   *   A. Stop capture first when unwanted, stale generation, or no banner remains.
+   *   B. Ensure helper is running when any overlay or capture is desired.
+   *   C. Bring up desired recording banners before replacing any other banner or starting capture.
+   *   D. Replace or clear non-recording banners only after capture stopped or another recording banner is confirmed.
+   *   E. Start native capture only after all desired recording banners are confirmed.
    */
-  private async ensureRecordingBannerOn(
-    helper: X11Helper,
-    expectedGen: number | null,
-    requireSameGen: boolean,
-  ): Promise<boolean> {
-    const isSuperseded = (): boolean =>
-      requireSameGen
-        ? this.activeRecordGen !== expectedGen
-        : this.activeRecordGen !== null && this.activeRecordGen !== expectedGen;
-    const maxSends = 4;
-    for (let attempt = 0; attempt <= maxSends; attempt++) {
-      if (this.closed || !helper.alive || isSuperseded()) return false;
-      const confirmed = this.confirmedBanners.get(helper) ?? {
-        indicator: null,
-        recording: null,
-        indicatorMayShowRecording: false,
-      };
-      const wantInd =
-        this.indicator?.mode === "recording"
-          ? JSON.stringify(this.indicatorArgs()["state"])
-          : null;
-      const wantRec =
-        this.recording !== null
-          ? JSON.stringify(this.recordingArgs()["state"])
-          : null;
-      const needInd = wantInd !== null && confirmed.indicator !== wantInd;
-      const needRec = wantRec !== null && confirmed.recording !== wantRec;
-      if (!needInd && !needRec) {
-        return true;
-      }
-      if (attempt === maxSends) {
-        if (
-          !this.closed &&
-          this.helper === helper &&
-          helper.alive &&
-          !isSuperseded()
-        ) {
-          this.stopLocalRecording();
-          this.options.onEvent?.({
-            event: "notice",
-            message:
-              "recording indicator did not settle; local capture stopped",
-          });
-        }
-        return false;
-      }
-      if (needInd) {
-        const indArgs = this.indicatorArgs();
-        const sentKey = JSON.stringify(indArgs["state"]);
-        this.recordConfirmedBanner(helper, "indicator", null, true);
-        try {
-          await this.boundedRequest(helper, "indicator", indArgs);
-          this.recordConfirmedBanner(helper, "indicator", sentKey, true);
-        } catch (err: unknown) {
-          if (
-            !this.closed &&
-            this.helper === helper &&
-            helper.alive &&
-            !isSuperseded()
-          ) {
-            this.stopLocalRecording();
-            this.options.onEvent?.({
-              event: "notice",
-              message:
-                `recording indicator replay failed; local capture stopped: ${err instanceof Error ? err.message : String(err)}`.slice(
-                  0,
-                  500,
-                ),
-            });
-          }
-          return false;
-        }
-        continue;
-      }
-      if (needRec) {
-        const recArgs = this.recordingArgs();
-        const sentKey = JSON.stringify(recArgs["state"]);
-        this.recordConfirmedBanner(helper, "recording", null);
-        try {
-          await this.boundedRequest(helper, "recording", recArgs);
-          this.recordConfirmedBanner(helper, "recording", sentKey);
-        } catch (err: unknown) {
-          if (
-            !this.closed &&
-            this.helper === helper &&
-            helper.alive &&
-            !isSuperseded()
-          ) {
-            this.stopLocalRecording();
-            this.options.onEvent?.({
-              event: "notice",
-              message:
-                `recording indicator replay failed; local capture stopped: ${err instanceof Error ? err.message : String(err)}`.slice(
-                  0,
-                  500,
-                ),
-            });
-          }
-          return false;
-        }
-      }
-    }
-    return false;
-  }
+  private async runRecordReconcile(): Promise<void> {
+    let bannerRetries = 0;
+    let retryGen: number | null = this.activeRecordGen;
+    let failedControlKey: string | null = null;
+    let failedStartGen: number | null = null;
+    const maxBannerRetries = 4;
 
-  private queueRecordOp(kind: "start" | "stop", generation: number): void {
-    this.enqueueRecordSync(async () => {
-      if (this.closed) return;
-      if (kind === "stop") {
-        await this.stopHelperCapture(generation);
+    while (this.reconcileDirty && !this.closed) {
+      this.reconcileDirty = false;
+      const wantIndArgs = this.indicatorArgs();
+      const wantIndKey = JSON.stringify(wantIndArgs["state"]);
+      const wantIndRec = this.indicator?.mode === "recording";
+      const wantRecArgs = this.recordingArgs();
+      const wantRecKey = JSON.stringify(wantRecArgs["state"]);
+      const wantRecActive = this.recording !== null;
+      const wantGen = this.activeRecordGen;
+      const wantAnyRecBanner = wantRecActive || wantIndRec;
+
+      if (wantGen !== retryGen) {
+        retryGen = wantGen;
+        bannerRetries = 0;
+      }
+      if (wantIndKey !== failedControlKey) {
+        failedControlKey = null;
+      }
+      if (wantGen !== failedStartGen) {
+        failedStartGen = null;
+      }
+
+      // Step A: Stop capture first whenever active/uncertain capture is unwanted,
+      // belongs to an old generation, or would have no recording banner remaining.
+      const existing = this.helper;
+      if (existing) {
+        const est = this.helperBannerState(existing);
+        const needStop =
+          (est.captureGen !== 0 || est.captureMayBeActive) &&
+          (wantGen === null ||
+            (est.captureGen !== 0 && wantGen !== est.captureGen) ||
+            ((est.indicatorShowsRecording || est.recordingKey !== "null") &&
+              !wantAnyRecBanner));
+        if (needStop) {
+          const stopped = await this.stopHelperCapture(
+            est.captureGen || this.recordGen || 1,
+          );
+          if (!stopped) return; // fail closed: never clear banners while capture may still run
+          est.captureGen = 0;
+          est.captureMayBeActive = false;
+          this.reconcileDirty = true;
+          continue;
+        }
+      }
+
+      // Step B: Ensure helper is running only if some overlay or capture is desired.
+      const needHelper =
+        wantIndKey !== "null" || wantRecActive || wantGen !== null;
+      if (!needHelper && !this.helper?.alive) {
         return;
       }
-      if (this.activeRecordGen !== generation) return;
-      try {
-        const helper = await this.ensureHelper();
-        if (this.closed || this.activeRecordGen !== generation) {
-          if (helper.alive) {
-            await this.boundedRequest(
-              helper,
-              "record_stop",
-              { generation },
-              1_500,
-            ).catch(() => undefined);
+      let helper: X11Helper;
+      if (needHelper) {
+        try {
+          helper = await this.ensureHelper();
+        } catch (err: unknown) {
+          if (this.closed) return;
+          const curWantRec =
+            this.recording !== null || this.indicator?.mode === "recording";
+          if (curWantRec) {
+            this.stopLocalRecording();
+            this.options.onEvent?.({
+              event: "notice",
+              message:
+                `recording indicator failed; local capture stopped: ${err instanceof Error ? err.message : String(err)}`.slice(
+                  0,
+                  500,
+                ),
+            });
+          } else if (this.activeRecordGen !== null) {
+            this.options.onEvent?.({
+              event: "notice",
+              message:
+                `native input recording is not working: ${err instanceof Error ? err.message : String(err)}`.slice(
+                  0,
+                  500,
+                ),
+            });
           }
           return;
         }
-        // Confirm any active recording banner on this helper BEFORE starting capture.
-        if (!(await this.ensureRecordingBannerOn(helper, generation, true))) {
-          return;
+      } else {
+        const current = this.helper;
+        if (!current?.alive) return;
+        helper = current;
+      }
+      if (this.closed || !helper.alive) return;
+      const st = this.helperBannerState(helper);
+
+      // Step C: Bring up desired recording banners BEFORE replacing/clearing any other banner
+      // and BEFORE sending record_start.
+      const needRecUp = wantRecActive && st.recordingKey !== wantRecKey;
+      const needIndUp = wantIndRec && st.indicatorKey !== wantIndKey;
+      if (needRecUp || needIndUp) {
+        if (bannerRetries >= maxBannerRetries) {
+          if (!this.closed && this.helper === helper && helper.alive) {
+            this.stopLocalRecording();
+            this.options.onEvent?.({
+              event: "notice",
+              message:
+                "recording indicator did not settle; local capture stopped",
+            });
+          }
+          this.reconcileDirty = true;
+          continue;
         }
-        if (this.closed || this.activeRecordGen !== generation) return;
-        await this.boundedRequest(helper, "record_start", { generation });
-      } catch (err: unknown) {
-        if (this.activeRecordGen === generation && !this.closed) {
-          this.options.onEvent?.({
-            event: "notice",
-            message:
-              `native input recording is not working: ${err instanceof Error ? err.message : String(err)}`.slice(
-                0,
-                500,
-              ),
-          });
+        bannerRetries += 1;
+        const beforeEpoch = st.stopEpoch;
+        if (needRecUp) {
+          const res = await this.boundedRequestResult(
+            helper,
+            "recording",
+            wantRecArgs,
+          );
+          if (res.ok) {
+            st.recordingKey =
+              st.stopEpoch === beforeEpoch ? wantRecKey : "unknown";
+          } else {
+            st.recordingKey = "unknown";
+            const stillSame =
+              !this.closed &&
+              this.recording !== null &&
+              JSON.stringify(this.recordingArgs()["state"]) === wantRecKey &&
+              (this.activeRecordGen === wantGen ||
+                this.activeRecordGen === null);
+            if (stillSame) {
+              this.stopLocalRecording();
+              this.options.onEvent?.({
+                event: "notice",
+                message:
+                  `recording indicator failed; local capture stopped: ${res.error instanceof Error ? res.error.message : String(res.error)}`.slice(
+                    0,
+                    500,
+                  ),
+              });
+            }
+          }
+          this.reconcileDirty = true;
+          continue;
+        }
+        if (needIndUp) {
+          const res = await this.boundedRequestResult(
+            helper,
+            "indicator",
+            wantIndArgs,
+          );
+          if (res.ok) {
+            if (st.stopEpoch === beforeEpoch) {
+              st.indicatorKey = wantIndKey;
+              st.indicatorShowsRecording = true;
+            } else {
+              st.indicatorKey = "unknown";
+              st.indicatorShowsRecording = true;
+            }
+          } else {
+            st.indicatorKey = "unknown";
+            // Only a timeout has an uncertain overlay outcome; a definite helper rejection
+            // preserves the previous overlay (desk_x11_helper.py).
+            if (res.timedOut && st.stopEpoch === beforeEpoch) {
+              st.indicatorShowsRecording = true;
+            }
+            const stillSame =
+              !this.closed &&
+              this.indicator?.mode === "recording" &&
+              JSON.stringify(this.indicatorArgs()["state"]) === wantIndKey &&
+              (this.activeRecordGen === wantGen ||
+                this.activeRecordGen === null);
+            if (stillSame) {
+              this.stopLocalRecording();
+              this.options.onEvent?.({
+                event: "notice",
+                message:
+                  `recording indicator failed; local capture stopped: ${res.error instanceof Error ? res.error.message : String(res.error)}`.slice(
+                    0,
+                    500,
+                  ),
+              });
+            }
+          }
+          this.reconcileDirty = true;
+          continue;
         }
       }
-    });
+      bannerRetries = 0;
+
+      // Step D: Clear or replace non-recording banners ONLY AFTER Step A stopped capture
+      // and Step C confirmed any replacement recording banner.
+      if (!wantRecActive && st.recordingKey !== "null") {
+        if (
+          (st.captureGen !== 0 || st.captureMayBeActive) &&
+          !(wantIndRec && st.indicatorKey === wantIndKey)
+        ) {
+          this.reconcileDirty = true;
+          continue;
+        }
+        const beforeEpoch = st.stopEpoch;
+        const res = await this.boundedRequestResult(helper, "recording", {
+          state: null,
+        });
+        if (res.ok) {
+          st.recordingKey = st.stopEpoch === beforeEpoch ? "null" : "unknown";
+        } else {
+          st.recordingKey = "unknown";
+          return;
+        }
+        this.reconcileDirty = true;
+        continue;
+      }
+
+      if (
+        !wantIndRec &&
+        st.indicatorKey !== wantIndKey &&
+        wantIndKey !== failedControlKey
+      ) {
+        if (
+          st.indicatorShowsRecording &&
+          (st.captureGen !== 0 || st.captureMayBeActive) &&
+          !(wantRecActive && st.recordingKey === wantRecKey)
+        ) {
+          this.reconcileDirty = true;
+          continue;
+        }
+        const beforeEpoch = st.stopEpoch;
+        const res = await this.boundedRequestResult(
+          helper,
+          "indicator",
+          wantIndArgs,
+        );
+        if (res.ok) {
+          if (st.stopEpoch === beforeEpoch) {
+            st.indicatorKey = wantIndKey;
+            st.indicatorShowsRecording = false;
+          } else {
+            st.indicatorKey = "unknown";
+          }
+        } else {
+          failedControlKey = wantIndKey;
+          // Only fall back to hiding the indicator if a recording overlay may still be shown;
+          // never erase an ordinary "Steward in control" warning on a failed control refresh.
+          if (
+            wantIndKey !== "null" &&
+            st.indicatorShowsRecording &&
+            !this.closed &&
+            helper.alive &&
+            JSON.stringify(this.indicatorArgs()["state"]) === wantIndKey
+          ) {
+            const clearEpoch = st.stopEpoch;
+            const cleared = await this.boundedRequestResult(
+              helper,
+              "indicator",
+              { state: null },
+            );
+            if (cleared.ok && st.stopEpoch === clearEpoch) {
+              st.indicatorKey = "null";
+              st.indicatorShowsRecording = false;
+            }
+          }
+        }
+        this.reconcileDirty = true;
+        continue;
+      }
+
+      // Step E: Start capture ONLY AFTER all desired recording banners are confirmed.
+      if (
+        wantGen !== null &&
+        st.captureGen !== wantGen &&
+        wantGen !== failedStartGen
+      ) {
+        const beforeEpoch = st.stopEpoch;
+        const res = await this.boundedRequestResult(helper, "record_start", {
+          generation: wantGen,
+        });
+        if (res.ok) {
+          // Always record captureGen on ok even if stopEpoch changed: if record_start
+          // ran on helper after recording-stop, the next iteration's Step A stops it.
+          st.captureGen = wantGen;
+          st.captureMayBeActive = false;
+        } else {
+          if (res.timedOut && st.stopEpoch === beforeEpoch) {
+            st.captureMayBeActive = true;
+          }
+          failedStartGen = wantGen;
+          if (this.activeRecordGen === wantGen && !this.closed) {
+            this.options.onEvent?.({
+              event: "notice",
+              message:
+                `native input recording is not working: ${res.error instanceof Error ? res.error.message : String(res.error)}`.slice(
+                  0,
+                  500,
+                ),
+            });
+          }
+        }
+        this.reconcileDirty = true;
+        continue;
+      }
+    }
   }
 
   /**
@@ -1481,8 +1462,18 @@ export class X11DeskBackend implements DeskBackend {
     }
     if (event.event === "kill" && event.source === "recording-stop") {
       if (this.helper) {
-        this.recordConfirmedBanner(this.helper, "recording", null);
-        this.recordConfirmedBanner(this.helper, "indicator", null, false);
+        const st = this.helperBannerState(this.helper);
+        st.stopEpoch += 1;
+        st.recordingKey = "null";
+        st.captureGen = 0;
+        st.captureMayBeActive = false;
+        if (
+          st.indicatorShowsRecording ||
+          this.indicator?.mode === "recording"
+        ) {
+          st.indicatorKey = "null";
+          st.indicatorShowsRecording = false;
+        }
       }
       this.stopLocalRecording();
     }
@@ -1587,56 +1578,17 @@ export class X11DeskBackend implements DeskBackend {
           // A helper that restarted shows the indicator and watches the
           // person's input again before any action.
           if (this.helperStarts > 1) {
-            if (this.indicator && this.indicator.mode !== "recording") {
-              void helper
-                .request("indicator", this.indicatorArgs())
-                .catch(() => {
-                  /* reported by the next action */
-                });
-            }
             if (this.viewing) {
               void helper.request("viewing", this.viewingArgs()).catch(() => {
                 /* reported by the next action */
               });
             }
-            // On helper restart, ALWAYS restore any active recording banner first;
-            // only skip replaying `record_start` if generation changed meanwhile (H1).
-            const snapGen = this.activeRecordGen;
             if (
+              this.indicator !== null ||
               this.recording !== null ||
-              this.indicator?.mode === "recording" ||
-              snapGen !== null
+              this.activeRecordGen !== null
             ) {
-              this.enqueueRecordSync(async () => {
-                if (this.closed || !helper.alive) return;
-                if (
-                  !(await this.ensureRecordingBannerOn(helper, snapGen, false))
-                ) {
-                  return;
-                }
-                if (
-                  snapGen !== null &&
-                  this.activeRecordGen === snapGen &&
-                  !this.closed
-                ) {
-                  try {
-                    await this.boundedRequest(helper, "record_start", {
-                      generation: snapGen,
-                    });
-                  } catch (err: unknown) {
-                    if (this.activeRecordGen === snapGen && !this.closed) {
-                      this.options.onEvent?.({
-                        event: "notice",
-                        message:
-                          `native input recording restart failed: ${err instanceof Error ? err.message : String(err)}`.slice(
-                            0,
-                            500,
-                          ),
-                      });
-                    }
-                  }
-                }
-              });
+              this.scheduleRecordReconcile();
             }
             if (this.inputListeners.size > 0) {
               void helper.request("watch_input", { on: true }).catch(() => {

@@ -975,16 +975,16 @@ describe("recording banner convergence and stale-update guards", () => {
         ]);
         if (op === "recording" && st) {
           sendCount += 1;
-          // Send 1 is the standalone showRecording(A-0); sends 2..5 are A's 4 convergence sends.
-          if (sendCount < 5) {
+          // Sends 1..4 are A's 4 coalesced convergence sends before retry exhaustion.
+          if (sendCount < 4) {
             backendRef?.showRecording({
               recordingId: `rec-a-${sendCount}`,
               since: `2026-12-10T00:00:0${sendCount}Z`,
               label: `A-${sendCount}`,
               holderKind: "workflow",
             });
-          } else if (sendCount === 5) {
-            // On A's 4th convergence send (attempt=3->4), A unsubscribes and B starts with B-1.
+          } else if (sendCount === 4) {
+            // On A's 4th banner send, A unsubscribes and B starts with B-1 (resetting retry budget).
             stopA?.();
             backendRef?.showRecording({
               recordingId: "rec-b-1",
@@ -1428,6 +1428,193 @@ describe("recording banner convergence and stale-update guards", () => {
       expect(notices).toEqual([]);
       expect(starts).toEqual([2]);
       for (const unsub of stop2List) unsub();
+      await b.close();
+    }
+
+    // 6. Late draw ACK dispatched in same tick as native recording-stop does not undo invalidation.
+    {
+      let visibleRec = false;
+      const startBannerStates: boolean[] = [];
+      let onHelperEv: ((ev: HelperEvent) => void) | undefined;
+      let injectSameTickStop = true;
+      let bRef: X11DeskBackend | null = null;
+      const stop2List: Array<() => void> = [];
+      const fake = {
+        alive: true,
+        async request(
+          op: string,
+          args: Record<string, unknown> = {},
+        ): Promise<Record<string, unknown>> {
+          if (op === "recording") {
+            visibleRec = args["state"] !== null;
+            if (visibleRec && injectSameTickStop) {
+              injectSameTickStop = false;
+              // Helper clears overlays and emits Stop synchronously BEFORE the draw await resumes.
+              visibleRec = false;
+              onHelperEv?.({ event: "kill", source: "recording-stop" });
+              bRef?.showRecording(rec);
+              const unsub = bRef?.onRecordInput(() => undefined);
+              if (unsub) stop2List.push(unsub);
+            }
+          }
+          if (op === "record_start") startBannerStates.push(visibleRec);
+          return {};
+        },
+        kill(): void {
+          fake.alive = false;
+        },
+        async killAndWait(): Promise<boolean> {
+          fake.alive = false;
+          return true;
+        },
+      };
+      const b = new X11DeskBackend({
+        display: ":99",
+        start: async (opts) => {
+          onHelperEv = opts.onEvent;
+          // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+          return fake as unknown as X11Helper;
+        },
+      });
+      bRef = b;
+      b.showRecording(rec);
+      b.onRecordInput(() => undefined);
+      await flushSync(b);
+      expect(startBannerStates).toEqual([true]);
+      for (const unsub of stop2List) unsub();
+      await b.close();
+    }
+
+    // 7. Mid-handoff A -> control -> B -> control never removes unified recording warning before B is confirmed.
+    {
+      let visibleIndRec = false;
+      const observed: { visibleRec: string | null } = { visibleRec: null };
+      let capturing = false;
+      let unannounced = false;
+      const fake = {
+        alive: true,
+        async request(
+          op: string,
+          args: Record<string, unknown> = {},
+        ): Promise<Record<string, unknown>> {
+          const st = args["state"] as
+            { mode?: string; label?: string } | null | undefined;
+          if (op === "indicator") visibleIndRec = st?.mode === "recording";
+          if (op === "recording") observed.visibleRec = st?.label ?? null;
+          if (op === "record_start") capturing = true;
+          if (op === "record_stop") capturing = false;
+          if (capturing && !visibleIndRec && observed.visibleRec === null) {
+            unannounced = true;
+          }
+          return {};
+        },
+        kill(): void {
+          fake.alive = false;
+        },
+        async killAndWait(): Promise<boolean> {
+          fake.alive = false;
+          return true;
+        },
+      };
+      const b = new X11DeskBackend({
+        display: ":99",
+        // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+        start: async () => fake as unknown as X11Helper,
+      });
+      b.showIndicator(recInd);
+      const stop = b.onRecordInput(() => undefined);
+      await flushSync(b);
+      b.showRecording({ ...rec, recordingId: "rec-a", label: "A" });
+      b.showIndicator(control1);
+      b.showRecording({ ...rec, recordingId: "rec-b", label: "B" });
+      b.showIndicator(control1);
+      await flushSync(b);
+      expect(unannounced).toBe(false);
+      expect(observed.visibleRec).toBe("B");
+      stop();
+      await b.close();
+    }
+
+    // 8. Definite rejection of recording draw followed by failed control refresh preserves existing control warning.
+    {
+      const observed: { visibleInd: string | null } = { visibleInd: null };
+      let bRef: X11DeskBackend | null = null;
+      const fake = {
+        alive: true,
+        async request(
+          op: string,
+          args: Record<string, unknown> = {},
+        ): Promise<Record<string, unknown>> {
+          if (op === "indicator") {
+            const st = args["state"] as
+              { stewardName?: string; mode?: string } | null | undefined;
+            if (st?.mode === "recording") {
+              // Superseded by control2 while in flight, then definitively rejected by helper.
+              bRef?.showIndicator(control2);
+              throw new Error("recording draw rejected");
+            }
+            if (st?.stewardName === "Control 2") {
+              throw new Error("control2 rejected");
+            }
+            observed.visibleInd = st?.stewardName ?? null;
+          }
+          return {};
+        },
+        kill(): void {
+          fake.alive = false;
+        },
+        async killAndWait(): Promise<boolean> {
+          fake.alive = false;
+          return true;
+        },
+      };
+      const b = new X11DeskBackend({
+        display: ":99",
+        // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+        start: async () => fake as unknown as X11Helper,
+      });
+      bRef = b;
+      b.showIndicator(control1);
+      await flushSync(b);
+      b.showIndicator(recInd);
+      await flushSync(b);
+      expect(observed.visibleInd).toBe("Control 1");
+      await b.close();
+    }
+
+    // 9. Burst of identical control refreshes coalesces to zero redundant sends and never delays record_stop.
+    {
+      const ops: string[] = [];
+      const fake = {
+        alive: true,
+        async request(op: string): Promise<Record<string, unknown>> {
+          ops.push(op);
+          return {};
+        },
+        kill(): void {
+          fake.alive = false;
+        },
+        async killAndWait(): Promise<boolean> {
+          fake.alive = false;
+          return true;
+        },
+      };
+      const b = new X11DeskBackend({
+        display: ":99",
+        // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+        start: async () => fake as unknown as X11Helper,
+      });
+      b.showIndicator(control1);
+      b.showRecording(rec);
+      b.onRecordInput(() => undefined);
+      await flushSync(b);
+      ops.length = 0;
+      for (let i = 0; i < 10; i++) {
+        b.showIndicator(control1);
+      }
+      b.stopLocalRecording();
+      await flushSync(b);
+      expect(ops).toEqual(["record_stop", "recording"]);
       await b.close();
     }
   });
