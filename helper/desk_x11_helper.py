@@ -2293,7 +2293,7 @@ class Controls(threading.Thread):
         self.record_gen = 0
         self._stop_lock = threading.Lock()
         self._pending_stop_cleanup = False
-        self._retired_stop_ids: "collections.deque[int]" = collections.deque(maxlen=4)
+        self._retired_stop_ids: set = set()
         self._recent_raw_presses: List[Tuple[int, int, int]] = []
         self._pointer_mapping: List[int] = []
         try:
@@ -2569,7 +2569,17 @@ class Controls(threading.Thread):
                         and getattr(e2, "evtype", -1) == XI_RAW_MOTION
                         for e2, _ in remaining[idx_rem + 1 :]
                     )
-                    if not moved_after:
+                    if moved_after:
+                        # Still invalidate focus_seq and refresh focus because the click may have moved fields (M7).
+                        new_seq = self.recorder_worker.bump_focus_seq()
+                        fxid, fpid = self._focused_xid_and_pid()
+                        self.recorder_worker.enqueue(
+                            self.record_gen,
+                            time.monotonic(),
+                            {"op": "probe_focus", "focus_xid": fxid, "expected_pid": fpid},
+                            seq=new_seq,
+                        )
+                    else:
                         self._record_raw_event(evtype, data)
         if not self.d.pending_events() and hasattr(self, "_retired_stop_ids"):
             self._retired_stop_ids.clear()
@@ -3296,8 +3306,8 @@ class Controls(threading.Thread):
         old_windows = self.windows
         old_stop = self.stop_button
         if old_stop is not None and hasattr(self, "_retired_stop_ids"):
-            # Recognize queued clicks on the previous Stop button until drained (M2).
-            self._retired_stop_ids.append(old_stop.id)
+            # Recognize queued clicks on every retired Stop button until queue drains (M2).
+            self._retired_stop_ids.add(old_stop.id)
         old_gc = self.gc
         old_stop_gc = self.stop_button_gc
         prev_has_stop = self.label_has_stop
@@ -5695,6 +5705,10 @@ class DeskServer:
                 if self._read_wm_class_bounded(win):
                     client = win
                 else:
+                    # An unframed window with WM_STATE whose WM_CLASS was rejected/missing
+                    # is still a live client: treat enumeration as incomplete (M5).
+                    if read_bounded_property(win, self.atom("WM_STATE"), X.AnyPropertyType, 4) is not None:
+                        return None
                     status, client = self._client_in_frame_status(win)
                     if status != "ok":
                         # Incomplete or ambiguous frame traversal: fail closed (M5).

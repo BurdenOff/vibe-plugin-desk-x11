@@ -1113,8 +1113,8 @@ export class X11DeskBackend implements DeskBackend {
       });
       if (!helper || this.closed || controller.signal.aborted) return null;
       activeHelper = helper;
-      const remainingMs = Math.floor(deadline - performance.now());
-      if (remainingMs <= 0) return null;
+      if (performance.now() >= deadline) return null;
+      const remainingMs = Math.max(1, Math.ceil(deadline - performance.now()));
       const reply = await helper.request(
         "pick_point",
         { timeoutMs: remainingMs, pickId },
@@ -1320,8 +1320,8 @@ export class X11DeskBackend implements DeskBackend {
                 /* reported by the next action */
               });
             }
-            // On helper restart, snapshot generation and banner args together and abandon
-            // capture replay if generation changes while awaiting a banner (H1).
+            // On helper restart, ALWAYS restore any active recording banner first;
+            // only skip replaying `record_start` if generation changed meanwhile (H1).
             const snapGen = this.activeRecordGen;
             const snapIndRec =
               this.indicator?.mode === "recording"
@@ -1331,17 +1331,14 @@ export class X11DeskBackend implements DeskBackend {
             if (snapRec !== null || snapIndRec !== null || snapGen !== null) {
               this.enqueueRecordSync(async () => {
                 if (this.closed || !helper.alive) return;
-                if (snapIndRec !== null) {
-                  if (
-                    this.indicator?.mode !== "recording" ||
-                    this.activeRecordGen !== snapGen
-                  ) {
-                    return;
-                  }
+                if (
+                  snapIndRec !== null &&
+                  this.indicator?.mode === "recording"
+                ) {
                   try {
                     await this.boundedRequest(helper, "indicator", snapIndRec);
                   } catch (err: unknown) {
-                    if (!this.closed && this.activeRecordGen === snapGen) {
+                    if (!this.closed) {
                       this.stopLocalRecording();
                       this.options.onEvent?.({
                         event: "notice",
@@ -1355,17 +1352,11 @@ export class X11DeskBackend implements DeskBackend {
                     return;
                   }
                 }
-                if (snapRec !== null) {
-                  if (
-                    this.recording === null ||
-                    this.activeRecordGen !== snapGen
-                  ) {
-                    return;
-                  }
+                if (snapRec !== null && this.recording !== null) {
                   try {
                     await this.boundedRequest(helper, "recording", snapRec);
                   } catch (err: unknown) {
-                    if (!this.closed && this.activeRecordGen === snapGen) {
+                    if (!this.closed) {
                       this.stopLocalRecording();
                       this.options.onEvent?.({
                         event: "notice",
