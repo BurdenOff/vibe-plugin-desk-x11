@@ -1793,5 +1793,147 @@ describe("recording banner convergence and stale-update guards", () => {
       expect(ops).toContain("indicator");
       await b.close();
     }
+
+    // 14. Helper-side record_start error still triggers record_stop cleanup before clearing banner.
+    {
+      const ops: string[] = [];
+      const fake = {
+        alive: true,
+        async request(op: string): Promise<Record<string, unknown>> {
+          ops.push(op);
+          if (op === "record_start") {
+            throw new Error("helper-side timeout");
+          }
+          return {};
+        },
+        kill(): void {
+          fake.alive = false;
+        },
+        async killAndWait(): Promise<boolean> {
+          fake.alive = false;
+          return true;
+        },
+      };
+      const b = new X11DeskBackend({
+        display: ":99",
+        // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+        start: async () => fake as unknown as X11Helper,
+      });
+      b.showRecording(rec);
+      const stop = b.onRecordInput(() => undefined);
+      await flushSync(b);
+      expect(ops).toContain("record_stop");
+      stop();
+      b.showRecording(null);
+      await flushSync(b);
+      expect(ops.indexOf("record_stop")).toBeLessThan(
+        ops.lastIndexOf("recording"),
+      );
+      await b.close();
+    }
+
+    // 15. Retired helper still forwards global emergency kill(hotkey) events.
+    {
+      const events: Array<(ev: HelperEvent) => void> = [];
+      const killed: string[] = [];
+      const helpers: Array<{ alive: boolean }> = [];
+      const b = new X11DeskBackend({
+        display: ":99",
+        start: async (opts) => {
+          if (opts.onEvent) events.push(opts.onEvent);
+          const fake = {
+            alive: true,
+            async request(): Promise<Record<string, unknown>> {
+              return {};
+            },
+            kill(): void {
+              fake.alive = false;
+            },
+            async killAndWait(): Promise<boolean> {
+              fake.alive = false;
+              return true;
+            },
+          };
+          helpers.push(fake);
+          // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+          return fake as unknown as X11Helper;
+        },
+        onEvent: (ev) => {
+          if (ev.event === "kill") killed.push(ev.source);
+        },
+      });
+      b.showIndicator(control1);
+      await flushSync(b);
+      helpers[0]!.alive = false;
+      await helperOf(b);
+      await flushSync(b);
+      events[0]?.({ event: "kill", source: "hotkey" });
+      expect(killed).toEqual(["hotkey"]);
+      await b.close();
+    }
+
+    // 16. Transient control refresh or banner clear failure recovers on explicit retry.
+    {
+      let failControlOnce = true;
+      let failClearOnce = true;
+      const observed: { visibleInd: string | null; visibleRec: boolean } = {
+        visibleInd: null,
+        visibleRec: false,
+      };
+      const fake = {
+        alive: true,
+        async request(
+          op: string,
+          args: Record<string, unknown> = {},
+        ): Promise<Record<string, unknown>> {
+          if (op === "indicator") {
+            const st = args["state"] as
+              { stewardName?: string } | null | undefined;
+            if (st?.stewardName === "Control 2" && failControlOnce) {
+              failControlOnce = false;
+              throw new Error("transient control error");
+            }
+            observed.visibleInd = st?.stewardName ?? null;
+          }
+          if (op === "recording") {
+            if (args["state"] === null && failClearOnce) {
+              failClearOnce = false;
+              throw new Error("transient clear error");
+            }
+            observed.visibleRec = args["state"] !== null;
+          }
+          return {};
+        },
+        kill(): void {
+          fake.alive = false;
+        },
+        async killAndWait(): Promise<boolean> {
+          fake.alive = false;
+          return true;
+        },
+      };
+      const b = new X11DeskBackend({
+        display: ":99",
+        // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+        start: async () => fake as unknown as X11Helper,
+      });
+      b.showIndicator(control2);
+      await flushSync(b);
+      expect(observed.visibleInd).toBeNull();
+      b.showIndicator(control2);
+      await flushSync(b);
+      expect(observed.visibleInd).toBe("Control 2");
+
+      b.showRecording(rec);
+      await flushSync(b);
+      expect(observed.visibleRec).toBe(true);
+      b.showRecording(null);
+      await flushSync(b);
+      expect(observed.visibleRec).toBe(true);
+      b.showRecording(null);
+      await flushSync(b);
+      expect(observed.visibleRec).toBe(false);
+      await b.close();
+    }
   });
 });
