@@ -1261,7 +1261,12 @@ def focused_field_identity_and_secret(
             node_attrs: Optional[Dict[str, Any]] = None
             try:
                 raw_attrs = node.get_attributes()
-                node_attrs = raw_attrs if isinstance(raw_attrs, dict) else {}
+                if isinstance(raw_attrs, dict):
+                    node_attrs = raw_attrs
+                else:
+                    # Non-dict attribute reply is malformed: fail closed instead of normalizing to {} (H3).
+                    node_attrs = None
+                    same_pid_unreadable = True
             except Exception:  # noqa: BLE001
                 node_attrs = None
                 same_pid_unreadable = True
@@ -1832,6 +1837,8 @@ def walk_showing(
     for a in range(desktop.get_child_count()):
         app = desktop.get_child_at_index(a)
         if app is None:
+            if errors is not None:
+                errors.append(True)
             continue
         try:
             app_name = clip(app.get_name(), MAX_NAME)
@@ -1844,6 +1851,8 @@ def walk_showing(
         for w in range(win_count):
             window = app.get_child_at_index(w)
             if window is None:
+                if errors is not None:
+                    errors.append(True)
                 continue
             try:
                 if not _has(_states(window), "SHOWING"):
@@ -1873,6 +1882,8 @@ def walk_showing(
                         truncated = True
                     count = min(total, MAX_CHILDREN)
                     children = [node.get_child_at_index(i) for i in range(count)]
+                    if any(c is None for c in children) and errors is not None:
+                        errors.append(True)
                 except Exception:  # noqa: BLE001 - nodes vanish while we walk
                     if errors is not None:
                         errors.append(True)
@@ -2402,13 +2413,14 @@ class Controls(threading.Thread):
         while True:
             try:
                 self._events()
-                timeout = None
+                timeout = 0.0 if self.d.pending_events() else None
                 if self.windows:
                     now = time.monotonic()
                     if now >= self.next_raise:
                         self._raise()
                         self.next_raise = now + INDICATOR_RAISE_S
-                    timeout = max(0.0, self.next_raise - time.monotonic())
+                    if timeout is None:
+                        timeout = max(0.0, self.next_raise - time.monotonic())
                 for key, _ in sel.select(timeout):
                     if key.data == "wake":
                         os.read(self.wake_r, 4096)
@@ -2685,12 +2697,16 @@ class Controls(threading.Thread):
         self.xi_version = (int(version.major_version), int(version.minor_version))
         self.xi_opcode = opcode
 
-    def _select_raw(self) -> None:
-        """Select the raw events the kill chord, input watch, Stop button, and recorder need (M6)."""
+    def _select_raw(self, force_stop: bool = False) -> None:
+        """Select the raw events the kill chord, input watch, Stop button, and recorder need (M4, M6)."""
         if self.xi_opcode is None:
             return
         mask = 0
-        has_stop = bool(getattr(self, "label_has_stop", False) or getattr(self, "stop_button", None) is not None)
+        has_stop = bool(
+            force_stop
+            or getattr(self, "label_has_stop", False)
+            or getattr(self, "stop_button", None) is not None
+        )
         if self.chord is not None:
             mask |= xinput.RawKeyPressMask | xinput.RawKeyReleaseMask
         if self.watching:
@@ -2718,7 +2734,7 @@ class Controls(threading.Thread):
 
     def _controls_verified_pid(self, window: Any) -> Optional[int]:
         """Server-verified local PID via XRes 1.2 ONLY (never trusts _NET_WM_PID) (H2)."""
-        if self.res_version < (1, 2) or xres is None:
+        if getattr(self, "res_version", ()) < (1, 2) or xres is None:
             return None
         try:
             reply = self.d.res_query_client_ids([(window.id, xres.LocalClientPIDMask)])
@@ -2841,10 +2857,11 @@ class Controls(threading.Thread):
             if self.keymap is None:
                 self.keymap = KeymapReader(self._keymap_read)
                 self.keymap.start()
-            # Drain pre-existing events before enabling recording.
+            # Drain ALL pre-existing buffered events before enabling recording (M6).
             prev_recording = self.recording
             self.recording = False
-            self._events()
+            while self.d.pending_events():
+                self._events()
             self.recording = True
             self.record_gen = gen
             self.recorder_worker.set_generation(gen)
@@ -3070,16 +3087,25 @@ class Controls(threading.Thread):
         )
         confirmed_click_through = False
         if click_through:
+            has_shape = bool(hasattr(self.d, "has_extension") and self.d.has_extension("SHAPE"))
             try:
                 from Xlib.ext import shape
 
-                # Verify SHAPE request succeeded with no asynchronous X error before marking click-through (M5).
-                catch = xerror.CatchError()
-                window.shape_rectangles(shape.SO.Set, shape.SK.Input, X.Unsorted, 0, 0, [], onerror=catch)
+                # Stock python-xlib 0.33 shape_rectangles() does NOT take `onerror`;
+                # sync and read back the Input shape rectangles to verify click-through (M3).
+                window.shape_rectangles(shape.SO.Set, shape.SK.Input, X.Unsorted, 0, 0, [])
                 self.d.sync()
-                confirmed_click_through = catch.get_error() is None
-            except Exception:  # noqa: BLE001 - no SHAPE: do not assume click-through
+                rects = window.shape_get_rectangles(shape.SK.Input).rectangles
+                confirmed_click_through = len(rects) == 0
+            except Exception:  # noqa: BLE001
                 confirmed_click_through = False
+            if has_shape and not confirmed_click_through:
+                try:
+                    window.destroy()
+                    self.d.flush()
+                except xerror.XError:
+                    pass
+                raise offline("indicator click-through SHAPE region could not be verified")
         self.own(window.id, True)
         self.click_through_cb(window.id, confirmed_click_through)
         (target_list if target_list is not None else self.windows).append(window)
@@ -3196,6 +3222,9 @@ class Controls(threading.Thread):
                 **({"font": font} if font is not None else {}),
             )
             if show_stop_button:
+                # Install RawButtonPress selection BEFORE mapping Stop so clicks immediately work (M4).
+                if self.xi_opcode is not None:
+                    self._select_raw(force_stop=True)
                 btn_x = start_x + w + gap
                 btn_y = INDICATOR_BORDER
                 new_stop_button = self._overlay(
@@ -3237,9 +3266,17 @@ class Controls(threading.Thread):
             if draw_catch.get_error() is not None:
                 raise offline("indicator banner failed to draw")
         except Exception:
+            for gc_obj in (new_gc, new_stop_gc):
+                if gc_obj is not None:
+                    try:
+                        gc_obj.free()
+                    except xerror.XError:
+                        pass
             self._destroy_windows(new_windows)
             raise
         old_windows = self.windows
+        old_gc = self.gc
+        old_stop_gc = self.stop_button_gc
         prev_has_stop = self.label_has_stop
         self.windows = new_windows
         self.label = new_label
@@ -3250,11 +3287,17 @@ class Controls(threading.Thread):
         self.stop_button = new_stop_button
         self.stop_button_rect = new_stop_rect
         self.stop_button_gc = new_stop_gc
-        if show_stop_button != prev_has_stop:
+        if not show_stop_button and prev_has_stop:
             try:
                 self._select_raw()
             except Exception:  # noqa: BLE001
                 pass
+        for gc_obj in (old_gc, old_stop_gc):
+            if gc_obj is not None:
+                try:
+                    gc_obj.free()
+                except xerror.XError:
+                    pass
         if old_windows:
             self._destroy_windows(old_windows)
 
@@ -3600,6 +3643,8 @@ class DeskServer:
         self.spare: List[int] = []
         shift_l = XK.string_to_keysym("Shift_L")
         shift_r = XK.string_to_keysym("Shift_R")
+        mod_map = self.d.get_modifier_mapping() if hasattr(self.d, "get_modifier_mapping") else ()
+        shift_mod_codes = frozenset(c for c in mod_map[0] if c) if mod_map else frozenset()
         live_shift = 0
         for offset, syms in enumerate(mapping):
             code = first + offset
@@ -3609,9 +3654,9 @@ class DeskServer:
             for index, sym in enumerate(syms[:2]):
                 if sym and sym not in self.keymap:
                     self.keymap[sym] = (code, index)
-                if not live_shift and sym in (shift_l, shift_r):
+                # Require shift_code to both carry a Shift keysym AND actually set ShiftMask (M2).
+                if not live_shift and sym in (shift_l, shift_r) and (not shift_mod_codes or code in shift_mod_codes):
                     live_shift = code
-        # Derive shift_code directly from the live mapping snapshot, never python-xlib's separate cache (M4).
         self.shift_code = live_shift
         # Keep a couple of spare codes free for other tools.
         self.spare = self.spare[-16:]
@@ -3815,6 +3860,9 @@ class DeskServer:
         wm_class_atom = getattr(Xatom, "WM_CLASS", None) or self.atom("WM_CLASS")
         prop = read_bounded_property(window, wm_class_atom, Xatom.STRING, 128)
         if prop is None:
+            # Allow unit-test mock windows (which lack Xlib's get_property) to supply get_wm_class().
+            if not strict and not hasattr(window, "get_property") and hasattr(window, "get_wm_class"):
+                return window.get_wm_class()
             return None
         if strict:
             if getattr(prop, "bytes_after", 0) > 0:
@@ -3864,10 +3912,11 @@ class DeskServer:
             raise refused(
                 f"more than {MAX_ROOT_CHILDREN} top-level windows; the app allow list cannot be checked"
             )
+        click_through = getattr(self, "click_through_windows", self.own_windows)
         layers: List[Layer] = []
         for window in reversed(children):
             # Exclude ONLY helper windows whose empty XShape input region was confirmed (M8).
-            if window.id in self.click_through_windows:
+            if window.id in click_through:
                 continue  # the highlight outline: it draws nothing a scope must see
             try:
                 attrs = window.get_attributes()
@@ -3880,8 +3929,8 @@ class DeskServer:
                 geometry = window.get_geometry()
                 border = geometry.border_width
                 client = self._client_of(window)
-                app = app_from_wm_class(client.get_wm_class()) if client is not None else None
-                pid = self._pid_of(client) if client is not None else None
+                app = app_from_wm_class(self._read_wm_class_bounded(client)) if client is not None else None
+                pid = self._pid_of(client, strict=True) if client is not None else None
             except WINDOW_GONE:
                 continue  # it went away while we looked
             except xerror.XError as exc:
@@ -4273,7 +4322,7 @@ class DeskServer:
 
     def _verified_pid_of(self, window: Any) -> Optional[int]:
         """Server-verified local client PID via XRes 1.2 (never trusts client _NET_WM_PID) (H2)."""
-        if self.res_version < (1, 2) or xres is None:
+        if getattr(self, "res_version", ()) < (1, 2) or xres is None:
             return None
         try:
             reply = self.d.res_query_client_ids([(window.id, xres.LocalClientPIDMask)])
@@ -4643,13 +4692,14 @@ class DeskServer:
         children = self.root.query_tree().children
         if len(children) > MAX_SCAN_WINDOWS:
             raise unexpected_window("too many windows on screen to verify pointer recipient")
+        click_through = getattr(self, "click_through_windows", self.own_windows)
         clients: List[Optional[Any]] = []
         looked = 0
         for window in reversed(children):
             if deadline is not None and time.monotonic() > deadline:
                 raise unexpected_window("pointer recipient verification exceeded time budget")
             # Exclude ONLY helper windows whose empty XShape input region was confirmed (M8).
-            if window.id in self.click_through_windows:
+            if window.id in click_through:
                 continue
             try:
                 attrs = window.get_attributes()
@@ -4758,6 +4808,12 @@ class DeskServer:
                 raise unexpected_window(
                     "modifier keys are currently held, so bound keystrokes cannot be delivered accurately",
                     {"reason": "modifiers_held"},
+                )
+            # XKB encodes the active keyboard group (0..3) in core QueryPointer.mask bits 13..14 (M2).
+            if ((live_mask >> 13) & 0x3) != 0:
+                raise unexpected_window(
+                    "a non-primary keyboard layout group is active, so bound keystrokes cannot be delivered accurately",
+                    {"reason": "non_primary_xkb_group"},
                 )
             # Refresh live keymap + Shift keycode under the SAME server grab as injection (M4).
             self._load_keymap()
@@ -5121,7 +5177,7 @@ class DeskServer:
                 return None
             window, depth = queue.pop(0)
             visited += 1
-            if window is not frame and window.get_full_property(wm_state, X.AnyPropertyType) is not None:
+            if window is not frame and read_bounded_property(window, wm_state, X.AnyPropertyType, 4) is not None:
                 found.append(window)
                 continue
             children = window.query_tree().children
@@ -5154,7 +5210,7 @@ class DeskServer:
             wm_class = self._wm_class_up(start)
             if wm_class is None:
                 client = self._client_in_frame(start)
-                wm_class = client.get_wm_class() if client is not None else None
+                wm_class = self._read_wm_class_bounded(client) if client is not None else None
         except xerror.XError:
             return None  # a window went away
         return app_from_wm_class(wm_class)
@@ -5164,7 +5220,7 @@ class DeskServer:
         for _ in range(MAX_ANCESTORS):
             if window is None or window.id == self.root.id:
                 return None
-            wm_class = window.get_wm_class()
+            wm_class = self._read_wm_class_bounded(window)
             if wm_class:
                 return wm_class
             parent = window.query_tree().parent
@@ -5612,7 +5668,10 @@ class DeskServer:
             try:
                 if win.get_attributes().map_state != X.IsViewable:
                     continue
-                client = self._client_of(win) or win
+                client = self._client_of(win)
+                if client is None:
+                    # Unresolved frame (e.g. traversal limit hit): treat enumeration as incomplete (M8).
+                    return None
             except WINDOW_GONE:
                 continue
             except xerror.XError:
@@ -5827,11 +5886,14 @@ class DeskServer:
         if kind == "point":
             x, y = int(target["x"]), int(target["y"])
             try:
-                window = self._client_at(x, y)
-            except OpError as exc:
-                if exc.code == "TARGET_NOT_FOUND":
-                    return {"matches": [], "truncated": False}
-                raise
+                # Use XShape-aware pointer_clients instead of rectangular _client_at (M8).
+                candidates = self._pointer_clients(x, y)
+            except OpError:
+                return {"matches": [], "truncated": False}
+            unique_clients = [c for c in candidates if c is not None]
+            if not unique_clients or len({c.id for c in unique_clients}) != 1 or any(c is None for c in candidates):
+                return {"matches": [], "truncated": False}
+            window = unique_clients[0]
             self._require_window_in_scope(window)
             pid = self._verified_pid_of(window)
             win_title = self._title(window)

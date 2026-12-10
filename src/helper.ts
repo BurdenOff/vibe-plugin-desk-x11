@@ -554,6 +554,15 @@ export class X11Helper {
     }
   }
 
+  /** True only when the underlying OS child process is confirmed exited (H2). */
+  hasExited(): boolean {
+    return (
+      this.child === null ||
+      this.child.exitCode !== null ||
+      this.child.signalCode !== null
+    );
+  }
+
   /**
    * Stop the helper and wait up to `timeoutMs` for confirmed OS process exit,
    * escalating SIGTERM -> SIGKILL within the deadline. Returns `true` when exit

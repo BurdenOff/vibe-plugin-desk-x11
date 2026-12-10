@@ -699,6 +699,9 @@ export class X11DeskBackend implements DeskBackend {
     const wasRecordingMode = this.indicator?.mode === "recording";
     const isRecordingMode = state?.mode === "recording";
     this.indicator = state;
+    // Snapshot args at enqueue time so an earlier queued job can never send a later
+    // non-recording state ahead of a subsequent record_stop (H2).
+    const snapshotArgs = this.indicatorArgs();
     if (wasRecordingMode && !isRecordingMode && this.recording === null) {
       const hadGen = this.activeRecordGen;
       this.activeRecordGen = null;
@@ -708,28 +711,24 @@ export class X11DeskBackend implements DeskBackend {
         const stopped = await this.stopHelperCapture(hadGen);
         if (this.closed || !stopped) return;
         const helper =
-          this.indicator !== null
+          state !== null
             ? await this.ensureHelper().catch(() => null)
             : this.helper;
         if (helper?.alive) {
-          await this.boundedRequest(
-            helper,
-            "indicator",
-            this.indicatorArgs(),
-          ).catch(() => undefined);
+          await this.boundedRequest(helper, "indicator", snapshotArgs).catch(
+            () => undefined,
+          );
         }
       });
       return;
     }
     if (this.closed) return;
-    // Route every indicator update through recordSync so follow-up non-recording
-    // updates can never overtake an in-flight record_stop (H2).
     this.enqueueRecordSync(async () => {
       if (this.closed) return;
       try {
         const helper = await this.ensureHelper();
         if (this.closed) return;
-        await this.boundedRequest(helper, "indicator", this.indicatorArgs());
+        await this.boundedRequest(helper, "indicator", snapshotArgs);
       } catch (err: unknown) {
         if (isRecordingMode && !this.closed) {
           this.stopLocalRecording();
@@ -773,30 +772,30 @@ export class X11DeskBackend implements DeskBackend {
       this.activeRecordGen = null;
       this.recordListeners.clear();
       this.recording = null;
+      const snapshotArgs = this.recordingArgs();
       if (this.closed) return;
       this.enqueueRecordSync(async () => {
         const stopped = await this.stopHelperCapture(hadGen);
         if (this.closed || !stopped) return;
         const helper = await this.ensureHelper().catch(() => null);
         if (!helper?.alive || this.closed) return;
-        await this.boundedRequest(
-          helper,
-          "recording",
-          this.recordingArgs(),
-        ).catch(() => undefined);
+        await this.boundedRequest(helper, "recording", snapshotArgs).catch(
+          () => undefined,
+        );
       });
       return;
     }
     const parsed = parseDeskRecordingState(state);
     if (!parsed.ok) return;
     this.recording = parsed.value;
+    const snapshotArgs = this.recordingArgs();
     if (this.closed) return;
     this.enqueueRecordSync(async () => {
       if (this.closed || this.recording === null) return;
       try {
         const helper = await this.ensureHelper();
         if (this.closed || this.recording === null) return;
-        await this.boundedRequest(helper, "recording", this.recordingArgs());
+        await this.boundedRequest(helper, "recording", snapshotArgs);
       } catch (err: unknown) {
         if (!this.closed) {
           this.stopLocalRecording();
@@ -836,13 +835,17 @@ export class X11DeskBackend implements DeskBackend {
   private async stopHelperCapture(generation: number | null): Promise<boolean> {
     if (generation === null || this.closed) return true;
     const helper = this.helper;
-    if (!helper?.alive) return true;
+    if (!helper) return true;
+    if (!helper.alive) {
+      // `alive === false` may still have the OS process winding down after kill(); confirm exit (H2).
+      return helper.hasExited() ? true : await helper.killAndWait(1_500);
+    }
     // Bounded stop acknowledgement deadline so a wedged helper is terminated instead of stalling the queue (H2, M5).
     try {
       await this.boundedRequest(helper, "record_stop", { generation }, 1_500);
       return true;
     } catch {
-      if (!helper.alive) return true;
+      if (helper.hasExited()) return true;
       const exited = await helper.killAndWait(1_500);
       if (!exited && !this.closed) {
         this.options.onEvent?.({
@@ -1009,13 +1012,16 @@ export class X11DeskBackend implements DeskBackend {
         const helper = await this.ensureHelper();
         if (this.closed || this.activeRecordGen !== generation) {
           if (helper.alive) {
-            await helper
-              .request("record_stop", { generation })
-              .catch(() => undefined);
+            await this.boundedRequest(
+              helper,
+              "record_stop",
+              { generation },
+              1_500,
+            ).catch(() => undefined);
           }
           return;
         }
-        await helper.request("record_start", { generation });
+        await this.boundedRequest(helper, "record_start", { generation });
       } catch (err: unknown) {
         if (this.activeRecordGen === generation && !this.closed) {
           this.options.onEvent?.({
@@ -1081,8 +1087,8 @@ export class X11DeskBackend implements DeskBackend {
     this.activePickAbort = cancel;
     const onExternalAbort = () => cancel();
     options.signal?.addEventListener("abort", onExternalAbort, { once: true });
-    // Single end-to-end deadline covering helper startup and the pick itself (M8).
-    const timer = setTimeout(cancel, timeoutMs + 50);
+    // Single end-to-end deadline covering helper startup and the pick itself (M8, M9).
+    const timer = setTimeout(cancel, timeoutMs);
     timer.unref?.();
     try {
       const helper = await new Promise<X11Helper | null>((resolve, reject) => {
@@ -1114,7 +1120,9 @@ export class X11DeskBackend implements DeskBackend {
         { timeoutMs: remainingMs, pickId },
         controller.signal,
       );
-      if (this.closed || controller.signal.aborted) return null;
+      if (this.closed || controller.signal.aborted || Date.now() > deadline) {
+        return null;
+      }
       const raw = reply["point"];
       if (raw === null || raw === undefined) return null;
       const parsed = parseDeskPickPointResult(raw);
@@ -1318,7 +1326,11 @@ export class X11DeskBackend implements DeskBackend {
                 if (this.closed || !helper.alive) return;
                 if (this.indicator?.mode === "recording") {
                   try {
-                    await helper.request("indicator", this.indicatorArgs());
+                    await this.boundedRequest(
+                      helper,
+                      "indicator",
+                      this.indicatorArgs(),
+                    );
                   } catch (err: unknown) {
                     if (!this.closed) {
                       this.stopLocalRecording();
@@ -1336,7 +1348,11 @@ export class X11DeskBackend implements DeskBackend {
                 }
                 if (this.recording) {
                   try {
-                    await helper.request("recording", this.recordingArgs());
+                    await this.boundedRequest(
+                      helper,
+                      "recording",
+                      this.recordingArgs(),
+                    );
                   } catch (err: unknown) {
                     if (!this.closed) {
                       this.stopLocalRecording();
@@ -1355,7 +1371,9 @@ export class X11DeskBackend implements DeskBackend {
                 if (this.activeRecordGen !== null && !this.closed) {
                   const gen = this.activeRecordGen;
                   try {
-                    await helper.request("record_start", { generation: gen });
+                    await this.boundedRequest(helper, "record_start", {
+                      generation: gen,
+                    });
                   } catch (err: unknown) {
                     if (this.activeRecordGen === gen && !this.closed) {
                       this.options.onEvent?.({
