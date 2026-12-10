@@ -880,8 +880,10 @@ export class X11DeskBackend implements DeskBackend {
     this.activeRecordGen = null;
     this.recordListeners.clear();
     this.recording = null;
+    this.recordingCallSeq += 1;
     if (this.indicator?.mode === "recording") {
       this.indicator = null;
+      this.indicatorCallSeq += 1;
     }
     if (this.closed) return;
     this.scheduleRecordReconcile();
@@ -1014,7 +1016,10 @@ export class X11DeskBackend implements DeskBackend {
     let failedStartGen: number | null = null;
     let failedRecClear = false;
     let failedRecClearCallSeq = -1;
+    let recClearRetries = 0;
+    let controlRetries = 0;
     const maxBannerRetries = 4;
+    const maxClearRetries = 4;
 
     while (this.reconcileDirty && !this.closed) {
       this.reconcileDirty = false;
@@ -1058,15 +1063,6 @@ export class X11DeskBackend implements DeskBackend {
           if (!stopped) return; // fail closed: never clear banners while capture may still run
           est.captureGen = 0;
           est.uncertainCaptureGen = null;
-          if (
-            safetyBannerRemovalStop &&
-            wantGen !== null &&
-            wantGen === activeOrUncertainGen
-          ) {
-            // Do not immediately re-arm the same generation while an unresolved
-            // recording/ambiguous overlay is still preventing safe standalone capture.
-            failedStartGen = wantGen;
-          }
           this.reconcileDirty = true;
           continue;
         }
@@ -1132,6 +1128,8 @@ export class X11DeskBackend implements DeskBackend {
       if (helper !== lastHelper) {
         lastHelper = helper;
         bannerRetries = 0;
+        recClearRetries = 0;
+        controlRetries = 0;
         failedControlKey = null;
         failedControlCallSeq = -1;
         failedStartGen = null;
@@ -1140,14 +1138,19 @@ export class X11DeskBackend implements DeskBackend {
       }
       if (
         wantIndKey !== failedControlKey ||
-        snapIndCall !== failedControlCallSeq
+        (snapIndCall !== failedControlCallSeq &&
+          controlRetries < maxClearRetries)
       ) {
         failedControlKey = null;
       }
       if (wantGen !== failedStartGen) {
         failedStartGen = null;
       }
-      if (wantRecActive || snapRecCall !== failedRecClearCallSeq) {
+      if (
+        wantRecActive ||
+        (snapRecCall !== failedRecClearCallSeq &&
+          recClearRetries < maxClearRetries)
+      ) {
         failedRecClear = false;
       }
       const st = this.helperBannerState(helper);
@@ -1268,8 +1271,10 @@ export class X11DeskBackend implements DeskBackend {
         });
         if (res.ok) {
           st.recordingKey = st.stopEpoch === beforeEpoch ? "null" : "unknown";
+          recClearRetries = 0;
         } else {
           st.recordingKey = "unknown";
+          recClearRetries += 1;
           failedRecClear = true;
           failedRecClearCallSeq = snapRecCall;
           if (!this.closed && this.helper === helper && helper.alive) {
@@ -1310,6 +1315,7 @@ export class X11DeskBackend implements DeskBackend {
           wantIndArgs,
         );
         if (res.ok) {
+          controlRetries = 0;
           if (st.stopEpoch === beforeEpoch) {
             st.indicatorKey = wantIndKey;
             st.indicatorOverlay = wantIndKey === "null" ? "none" : "control";
@@ -1320,6 +1326,7 @@ export class X11DeskBackend implements DeskBackend {
             }
           }
         } else {
+          controlRetries += 1;
           failedControlKey = wantIndKey;
           failedControlCallSeq = snapIndCall;
           if (res.timedOut) {
@@ -1351,20 +1358,34 @@ export class X11DeskBackend implements DeskBackend {
             if (cleared.ok && st.stopEpoch === clearEpoch) {
               st.indicatorKey = "null";
               st.indicatorOverlay = "none";
-            } else {
-              st.indicatorOverlay = "ambiguous";
+            } else if (st.stopEpoch === clearEpoch && !cleared.ok) {
+              // Definite rejection leaves confirmed recording overlay intact so a later
+              // control retry can still clear it; only a timeout is ambiguous.
+              if (cleared.timedOut) {
+                st.indicatorOverlay = "ambiguous";
+              }
             }
+            // If st.stopEpoch !== clearEpoch, native Stop already updated indicator state;
+            // keep that newer Stop state because this request could only clear.
           }
         }
         this.reconcileDirty = true;
         continue;
       }
 
-      // Step E: Start capture ONLY AFTER all desired recording banners are confirmed.
+      // Step E: Start capture ONLY AFTER all desired recording banners are confirmed,
+      // and never re-arm standalone capture while an unresolved recording/ambiguous
+      // overlay still remains on this helper.
+      const unresolvedRecOverlay =
+        !wantAnyRecBanner &&
+        (st.recordingKey !== "null" ||
+          st.indicatorOverlay === "recording" ||
+          st.indicatorOverlay === "ambiguous");
       if (
         wantGen !== null &&
         st.captureGen !== wantGen &&
-        wantGen !== failedStartGen
+        wantGen !== failedStartGen &&
+        !unresolvedRecOverlay
       ) {
         const res = await this.boundedRequestResult(helper, "record_start", {
           generation: wantGen,

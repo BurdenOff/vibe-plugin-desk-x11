@@ -2079,5 +2079,105 @@ describe("recording banner convergence and stale-update guards", () => {
       expect(observed.visibleRec).toBe(false);
       await b.close();
     }
+
+    // 20. Repeated clear retries from failure notice are bounded (never livelock).
+    {
+      let clearAttempts = 0;
+      let bRef: X11DeskBackend | null = null;
+      const fake = {
+        alive: true,
+        async request(
+          op: string,
+          args: Record<string, unknown> = {},
+        ): Promise<Record<string, unknown>> {
+          if (op === "recording" && args["state"] === null) {
+            clearAttempts += 1;
+            throw new Error("always fails");
+          }
+          return {};
+        },
+        kill(): void {
+          fake.alive = false;
+        },
+        async killAndWait(): Promise<boolean> {
+          fake.alive = false;
+          return true;
+        },
+      };
+      const b = new X11DeskBackend({
+        display: ":99",
+        // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+        start: async () => fake as unknown as X11Helper,
+        onEvent: (ev) => {
+          if (ev.event === "notice" && ev.message.includes("failed to hide")) {
+            bRef?.stopLocalRecording();
+          }
+        },
+      });
+      bRef = b;
+      b.showRecording(rec);
+      await flushSync(b);
+      b.showRecording(null);
+      await flushSync(b);
+      expect(clearAttempts).toBe(4);
+      await b.close();
+    }
+
+    // 21. Native Stop during fallback clear does not poison standalone capture.
+    {
+      const ops: string[] = [];
+      let onHelperEv: ((ev: HelperEvent) => void) | undefined;
+      let failControl = true;
+      let injectStopOnFallback = true;
+      const fake = {
+        alive: true,
+        async request(
+          op: string,
+          args: Record<string, unknown> = {},
+        ): Promise<Record<string, unknown>> {
+          ops.push(op);
+          if (op === "indicator") {
+            const st = args["state"] as
+              { stewardName?: string } | null | undefined;
+            if (st?.stewardName === "Control 2" && failControl) {
+              failControl = false;
+              throw new Error("control rejected");
+            }
+            if (st === null && injectStopOnFallback) {
+              injectStopOnFallback = false;
+              onHelperEv?.({ event: "kill", source: "recording-stop" });
+            }
+          }
+          return {};
+        },
+        kill(): void {
+          fake.alive = false;
+        },
+        async killAndWait(): Promise<boolean> {
+          fake.alive = false;
+          return true;
+        },
+      };
+      const b = new X11DeskBackend({
+        display: ":99",
+        start: async (opts) => {
+          onHelperEv = opts.onEvent;
+          // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+          return fake as unknown as X11Helper;
+        },
+      });
+      b.showIndicator(recInd);
+      await flushSync(b);
+      b.showIndicator(control2);
+      await flushSync(b);
+      b.showIndicator(null);
+      await flushSync(b);
+      ops.length = 0;
+      const stop = b.onRecordInput(() => undefined);
+      await flushSync(b);
+      expect(ops).toEqual(["record_start"]);
+      stop();
+      await b.close();
+    }
   });
 });
