@@ -1113,8 +1113,9 @@ export class X11DeskBackend implements DeskBackend {
       });
       if (!helper || this.closed || controller.signal.aborted) return null;
       activeHelper = helper;
-      if (performance.now() >= deadline) return null;
-      const remainingMs = Math.max(1, Math.ceil(deadline - performance.now()));
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) return null;
+      const remainingMs = Math.ceil(remaining);
       const reply = await helper.request(
         "pick_point",
         { timeoutMs: remainingMs, pickId },
@@ -1338,7 +1339,11 @@ export class X11DeskBackend implements DeskBackend {
                   try {
                     await this.boundedRequest(helper, "indicator", snapIndRec);
                   } catch (err: unknown) {
-                    if (!this.closed) {
+                    if (
+                      !this.closed &&
+                      this.helper === helper &&
+                      this.activeRecordGen === snapGen
+                    ) {
                       this.stopLocalRecording();
                       this.options.onEvent?.({
                         event: "notice",
@@ -1356,7 +1361,11 @@ export class X11DeskBackend implements DeskBackend {
                   try {
                     await this.boundedRequest(helper, "recording", snapRec);
                   } catch (err: unknown) {
-                    if (!this.closed) {
+                    if (
+                      !this.closed &&
+                      this.helper === helper &&
+                      this.activeRecordGen === snapGen
+                    ) {
                       this.stopLocalRecording();
                       this.options.onEvent?.({
                         event: "notice",

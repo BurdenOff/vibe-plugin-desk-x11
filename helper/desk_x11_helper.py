@@ -2477,6 +2477,8 @@ class Controls(threading.Thread):
         while self.d.pending_events() and len(batch) < 256:
             batch.append(self.d.next_event())
         if not batch:
+            if hasattr(self, "_retired_stop_ids"):
+                self._retired_stop_ids.clear()
             return
         stop_button = getattr(self, "stop_button", None)
         raw_press_buf = getattr(self, "_recent_raw_presses", None)
@@ -2569,18 +2571,7 @@ class Controls(threading.Thread):
                         and getattr(e2, "evtype", -1) == XI_RAW_MOTION
                         for e2, _ in remaining[idx_rem + 1 :]
                     )
-                    if moved_after:
-                        # Still invalidate focus_seq and refresh focus because the click may have moved fields (M7).
-                        new_seq = self.recorder_worker.bump_focus_seq()
-                        fxid, fpid = self._focused_xid_and_pid()
-                        self.recorder_worker.enqueue(
-                            self.record_gen,
-                            time.monotonic(),
-                            {"op": "probe_focus", "focus_xid": fxid, "expected_pid": fpid},
-                            seq=new_seq,
-                        )
-                    else:
-                        self._record_raw_event(evtype, data)
+                    self._record_raw_event(evtype, data, moved_after=moved_after)
         if not self.d.pending_events() and hasattr(self, "_retired_stop_ids"):
             self._retired_stop_ids.clear()
 
@@ -2928,7 +2919,7 @@ class Controls(threading.Thread):
         except Exception:  # noqa: BLE001
             pass
 
-    def _record_raw_event(self, evtype: int, data: Any) -> None:
+    def _record_raw_event(self, evtype: int, data: Any, moved_after: bool = False) -> None:
         # Reject irrelevant event types BEFORE any X lookup (M1).
         if evtype not in (XI_RAW_BUTTON_PRESS, XI_RAW_KEY_PRESS, XI_RAW_KEY_RELEASE):
             return
@@ -2945,6 +2936,18 @@ class Controls(threading.Thread):
         if evtype == XI_RAW_BUTTON_PRESS:
             button = x11_button_name(detail)
             if button is None:
+                return
+            if moved_after:
+                # Only after verifying non-XTEST source & valid button: invalidate focus_seq
+                # and refresh focus without emitting stale query_pointer coordinates (M7).
+                new_seq = self.recorder_worker.bump_focus_seq()
+                focus_xid, expected_pid = self._focused_xid_and_pid()
+                self.recorder_worker.enqueue(
+                    gen,
+                    ingress_at,
+                    {"op": "probe_focus", "focus_xid": focus_xid, "expected_pid": expected_pid},
+                    seq=new_seq,
+                )
                 return
             try:
                 ptr = self.root.query_pointer()
