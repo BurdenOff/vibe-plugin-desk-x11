@@ -1007,6 +1007,10 @@ class RecordKeyTracker:
                     self.seeded_mods.discard(name)
             return None
         if mask is not None:
+            # Drop key presses when a non-primary XKB layout group is active (bits 13..14)
+            # since core keysym columns 0..1 only describe group 0 (M6).
+            if ((mask >> 13) & 0x3) != 0:
+                return None
             self.caps_lock = bool(mask & X.LockMask)
             self.altgr = bool(mask & getattr(X, "Mod5Mask", 1 << 7))
         if detail in self.all_mod_codes:
@@ -2289,6 +2293,7 @@ class Controls(threading.Thread):
         self.record_gen = 0
         self._stop_lock = threading.Lock()
         self._pending_stop_cleanup = False
+        self._retired_stop_ids: "collections.deque[int]" = collections.deque(maxlen=4)
         self._recent_raw_presses: List[Tuple[int, int, int]] = []
         self._pointer_mapping: List[int] = []
         try:
@@ -2519,13 +2524,16 @@ class Controls(threading.Thread):
                     self._kill()
                 remaining.append((ev, kill_triggered))
                 continue
-            if ev.type == X.ButtonPress and stop_button is not None and ev.window.id == stop_button.id:
+            if ev.type == X.ButtonPress and (
+                (stop_button is not None and ev.window.id == stop_button.id)
+                or ev.window.id in getattr(self, "_retired_stop_ids", ())
+            ):
                 if self._verify_stop_click_source(ev):
                     self._stop_button_pressed()
                 continue
             remaining.append((ev, False))
         # Ordinary pass: Expose, PropertyNotify, input watch, and recording.
-        for ev, kill_triggered in remaining:
+        for idx_rem, (ev, kill_triggered) in enumerate(remaining):
             stop_button = getattr(self, "stop_button", None)
             recording = getattr(self, "recording", False)
             if ev.type == X.Expose and self.label is not None and ev.window.id == self.label.id:
@@ -2553,7 +2561,18 @@ class Controls(threading.Thread):
                     if kind is not None and self.throttle.due(kind):
                         emit("input", kind=kind)
                 if recording and not kill_triggered and not self.devices_pending:
-                    self._record_raw_event(evtype, data)
+                    # If subsequent raw pointer motion is already queued in this batch, skip
+                    # recording stale query_pointer coordinates for this press (M7).
+                    moved_after = evtype == XI_RAW_BUTTON_PRESS and any(
+                        e2.type == GENERIC_EVENT
+                        and getattr(e2, "extension", None) == self.xi_opcode
+                        and getattr(e2, "evtype", -1) == XI_RAW_MOTION
+                        for e2, _ in remaining[idx_rem + 1 :]
+                    )
+                    if not moved_after:
+                        self._record_raw_event(evtype, data)
+        if not self.d.pending_events() and hasattr(self, "_retired_stop_ids"):
+            self._retired_stop_ids.clear()
 
     def _known_source(self, data: Any) -> bool:
         """Is a raw event's source a device known before the pending read?"""
@@ -2712,7 +2731,7 @@ class Controls(threading.Thread):
         if self.watching:
             mask |= xinput.RawKeyPressMask | xinput.RawButtonPressMask | xinput.RawMotionMask
         if getattr(self, "recording", False):
-            mask |= xinput.RawKeyPressMask | xinput.RawKeyReleaseMask | xinput.RawButtonPressMask
+            mask |= xinput.RawKeyPressMask | xinput.RawKeyReleaseMask | xinput.RawButtonPressMask | xinput.RawMotionMask
         if has_stop:
             mask |= xinput.RawButtonPressMask
         selections = [(xinput.AllMasterDevices, mask)]
@@ -3275,6 +3294,10 @@ class Controls(threading.Thread):
             self._destroy_windows(new_windows)
             raise
         old_windows = self.windows
+        old_stop = self.stop_button
+        if old_stop is not None and hasattr(self, "_retired_stop_ids"):
+            # Recognize queued clicks on the previous Stop button until drained (M2).
+            self._retired_stop_ids.append(old_stop.id)
         old_gc = self.gc
         old_stop_gc = self.stop_button_gc
         prev_has_stop = self.label_has_stop
@@ -3643,7 +3666,8 @@ class DeskServer:
         self.spare: List[int] = []
         shift_l = XK.string_to_keysym("Shift_L")
         shift_r = XK.string_to_keysym("Shift_R")
-        mod_map = self.d.get_modifier_mapping() if hasattr(self.d, "get_modifier_mapping") else ()
+        has_mod_map = hasattr(self.d, "get_modifier_mapping")
+        mod_map = self.d.get_modifier_mapping() if has_mod_map else None
         shift_mod_codes = frozenset(c for c in mod_map[0] if c) if mod_map else frozenset()
         live_shift = 0
         for offset, syms in enumerate(mapping):
@@ -3654,8 +3678,8 @@ class DeskServer:
             for index, sym in enumerate(syms[:2]):
                 if sym and sym not in self.keymap:
                     self.keymap[sym] = (code, index)
-                # Require shift_code to both carry a Shift keysym AND actually set ShiftMask (M2).
-                if not live_shift and sym in (shift_l, shift_r) and (not shift_mod_codes or code in shift_mod_codes):
+                # Require membership in the live Shift modifier row (never fall back when row is empty, M3).
+                if not live_shift and sym in (shift_l, shift_r) and (not has_mod_map or code in shift_mod_codes):
                     live_shift = code
         self.shift_code = live_shift
         # Keep a couple of spare codes free for other tools.
@@ -3856,20 +3880,20 @@ class DeskServer:
         return self._client_in_frame(toplevel)
 
     def _read_wm_class_bounded(self, window: Any, strict: bool = False) -> Optional[Tuple[str, str]]:
-        """Read WM_CLASS bounded to MAX_PROP_WORDS with format=8 and truncation checks (M10)."""
+        """Read WM_CLASS bounded to MAX_PROP_WORDS with format=8 and truncation checks.
+        Never retries via unbounded `get_wm_class()` on real Xlib windows (M4)."""
         wm_class_atom = getattr(Xatom, "WM_CLASS", None) or self.atom("WM_CLASS")
-        prop = read_bounded_property(window, wm_class_atom, Xatom.STRING, 128)
+        if not hasattr(window, "get_property"):
+            # Unit-test mock windows lack Xlib's get_property and return WM_CLASS via get_wm_class().
+            return window.get_wm_class() if (not strict and hasattr(window, "get_wm_class")) else None
+        prop = window.get_property(wm_class_atom, Xatom.STRING, 0, 128)
         if prop is None:
-            # Allow unit-test mock windows (which lack Xlib's get_property) to supply get_wm_class().
-            if not strict and not hasattr(window, "get_property") and hasattr(window, "get_wm_class"):
-                return window.get_wm_class()
             return None
-        if strict:
-            if getattr(prop, "bytes_after", 0) > 0:
-                return None
-            fmt = getattr(prop, "format", None)
-            if fmt is not None and fmt != 8:
-                return None
+        if getattr(prop, "bytes_after", 0) > 0:
+            return None
+        fmt = getattr(prop, "format", None)
+        if fmt is not None and fmt != 8:
+            return None
         raw = getattr(prop, "value", None)
         if isinstance(raw, bytes):
             parts = raw.split(b"\x00")
@@ -3881,8 +3905,6 @@ class DeskServer:
             if len(parts_s) >= 2:
                 return (parts_s[0], parts_s[1])
             return None
-        if not strict and hasattr(window, "get_wm_class"):
-            return window.get_wm_class()
         return None
 
     def _pid_of(self, window: Any, strict: bool = False) -> Optional[int]:
@@ -5158,33 +5180,35 @@ class DeskServer:
             return None  # X.NONE or X.PointerRoot: nothing has the focus
         return focus
 
-    def _client_in_frame(self, frame: Any) -> Any:
-        """The one client window inside a window manager frame, or None.
+    def _client_in_frame_status(self, frame: Any) -> Tuple[str, Any]:
+        """Search inside a WM frame for a single client carrying WM_STATE.
 
-        A reparenting window manager without _NET_ACTIVE_WINDOW can leave the
-        input focus on its frame, which has no WM_CLASS. The client is the
-        descendant that carries WM_STATE (what XmuClientWindow looks for).
-        The search is bounded, and finding none, more than one, or reaching
-        the depth or window limit before the whole frame was searched gives
-        None, so the desk meta refuses the action.
-        """
+        Returns `("ok", client_or_None)` when the entire frame was inspected cleanly
+        (0 or 1 client), or `("incomplete", None)` when limits or ambiguity prevented
+        proving completeness (M5)."""
         wm_state = self.atom("WM_STATE")
         queue: List[Tuple[Any, int]] = [(frame, 0)]
         found: List[Any] = []
         visited = 0
         while queue:
             if visited >= MAX_FRAME_WINDOWS:
-                return None
+                return ("incomplete", None)
             window, depth = queue.pop(0)
             visited += 1
             if window is not frame and read_bounded_property(window, wm_state, X.AnyPropertyType, 4) is not None:
                 found.append(window)
+                if len(found) > 1:
+                    return ("incomplete", None)
                 continue
             children = window.query_tree().children
             if children and depth >= MAX_FRAME_DEPTH:
-                return None  # windows below the depth limit could hold another client
+                return ("incomplete", None)
             queue.extend((child, depth + 1) for child in children)
-        return found[0] if len(found) == 1 else None
+        return ("ok", found[0] if len(found) == 1 else None)
+
+    def _client_in_frame(self, frame: Any) -> Any:
+        """The one client window inside a window manager frame, or None."""
+        return self._client_in_frame_status(frame)[1]
 
     def op_active_app(self, _req: Dict[str, Any]) -> Dict[str, Any]:
         """The app in front, by WM_CLASS, for the desk meta's app allow list.
@@ -5668,10 +5692,16 @@ class DeskServer:
             try:
                 if win.get_attributes().map_state != X.IsViewable:
                     continue
-                client = self._client_of(win)
-                if client is None:
-                    # Unresolved frame (e.g. traversal limit hit): treat enumeration as incomplete (M8).
-                    return None
+                if self._read_wm_class_bounded(win):
+                    client = win
+                else:
+                    status, client = self._client_in_frame_status(win)
+                    if status != "ok":
+                        # Incomplete or ambiguous frame traversal: fail closed (M5).
+                        return None
+                    if client is None:
+                        # Proven non-client window (e.g. InputOnly leaf): skip cleanly (M5).
+                        continue
             except WINDOW_GONE:
                 continue
             except xerror.XError:
