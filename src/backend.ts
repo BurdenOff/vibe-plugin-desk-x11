@@ -521,6 +521,10 @@ export class X11DeskBackend implements DeskBackend {
     X11Helper,
     { indicator: string | null; recording: string | null }
   >();
+  /** Monotonic call sequence for `showIndicator` (supersession and scoped error cleanup). */
+  private indicatorSeq = 0;
+  /** Monotonic call sequence for `showRecording` (supersession and scoped error cleanup). */
+  private recordingSeq = 0;
   /** True while a native `pickPoint` pointer grab (or its cleanup) is in flight. */
   private picking = false;
   /** Monotonic pick request id for scoped cancellation (M7). */
@@ -704,6 +708,7 @@ export class X11DeskBackend implements DeskBackend {
     const wasRecordingMode = this.indicator?.mode === "recording";
     const isRecordingMode = state?.mode === "recording";
     this.indicator = state ? { ...state } : null;
+    const seq = ++this.indicatorSeq;
     // Snapshot args at enqueue time so an earlier queued job can never send a later
     // non-recording state ahead of a subsequent record_stop (H2).
     const snapshotArgs = this.indicatorArgs();
@@ -716,46 +721,52 @@ export class X11DeskBackend implements DeskBackend {
       this.enqueueRecordSync(async () => {
         const stopped = await this.stopHelperCapture(hadGen);
         if (this.closed || !stopped) return;
-        if (JSON.stringify(this.indicatorArgs()["state"]) !== wantKey) {
+        if (this.indicatorSeq !== seq) {
           return; // superseded by a newer indicator state after stop completed
         }
         const helper =
           state !== null
             ? await this.ensureHelper().catch(() => null)
             : this.helper;
-        if (
-          !helper?.alive ||
-          this.closed ||
-          JSON.stringify(this.indicatorArgs()["state"]) !== wantKey
-        ) {
+        if (!helper?.alive || this.closed || this.indicatorSeq !== seq) {
           return;
         }
         // Invalidate cached confirmation BEFORE sending hide/replace so a timed-out
         // clear ack can never leave a stale confirmation behind.
         this.recordConfirmedBanner(helper, "indicator", null);
-        await this.boundedRequest(helper, "indicator", snapshotArgs).catch(
-          () => undefined,
-        );
+        try {
+          await this.boundedRequest(helper, "indicator", snapshotArgs);
+        } catch {
+          if (
+            state !== null &&
+            !this.closed &&
+            this.indicatorSeq === seq &&
+            helper.alive
+          ) {
+            await this.boundedRequest(helper, "indicator", {
+              state: null,
+            }).catch(() => undefined);
+          }
+        }
       });
       return;
     }
     if (this.closed) return;
     this.enqueueRecordSync(async () => {
-      if (this.closed) return;
-      if (JSON.stringify(this.indicatorArgs()["state"]) !== wantKey) {
-        return; // superseded by a newer indicator state
-      }
+      if (this.closed || this.indicatorSeq !== seq) return;
+      let activeHelper: X11Helper | null = null;
       try {
         const helper = await this.ensureHelper();
-        if (this.closed) return;
-        if (JSON.stringify(this.indicatorArgs()["state"]) !== wantKey) {
+        activeHelper = helper;
+        if (this.closed || this.indicatorSeq !== seq) return;
+        if (
+          isRecordingMode &&
+          this.confirmedBanners.get(helper)?.indicator === wantKey
+        ) {
           return;
         }
-        if (!isRecordingMode) {
-          this.recordConfirmedBanner(helper, "indicator", null);
-        } else if (this.confirmedBanners.get(helper)?.indicator === wantKey) {
-          return;
-        }
+        // Invalidate BEFORE sending so a timed-out write cannot preserve an outdated confirmation.
+        this.recordConfirmedBanner(helper, "indicator", null);
         await this.boundedRequest(helper, "indicator", snapshotArgs);
         this.recordConfirmedBanner(
           helper,
@@ -763,7 +774,7 @@ export class X11DeskBackend implements DeskBackend {
           isRecordingMode ? wantKey : null,
         );
       } catch (err: unknown) {
-        if (isRecordingMode && !this.closed) {
+        if (isRecordingMode && !this.closed && this.indicatorSeq === seq) {
           this.stopLocalRecording();
           this.options.onEvent?.({
             event: "notice",
@@ -773,6 +784,17 @@ export class X11DeskBackend implements DeskBackend {
                 500,
               ),
           });
+        } else if (
+          !isRecordingMode &&
+          state !== null &&
+          !this.closed &&
+          this.indicatorSeq === seq &&
+          activeHelper?.alive
+        ) {
+          // Best-effort clear so a failed control redraw never leaves a stopped recording overlay up.
+          await this.boundedRequest(activeHelper, "indicator", {
+            state: null,
+          }).catch(() => undefined);
         }
       }
     });
@@ -805,13 +827,14 @@ export class X11DeskBackend implements DeskBackend {
       this.activeRecordGen = null;
       this.recordListeners.clear();
       this.recording = null;
+      const seq = ++this.recordingSeq;
       const snapshotArgs = this.recordingArgs();
       if (this.closed) return;
       this.enqueueRecordSync(async () => {
         const stopped = await this.stopHelperCapture(hadGen);
-        if (this.closed || !stopped) return;
+        if (this.closed || !stopped || this.recordingSeq !== seq) return;
         const helper = await this.ensureHelper().catch(() => null);
-        if (!helper?.alive || this.closed) return;
+        if (!helper?.alive || this.closed || this.recordingSeq !== seq) return;
         // Invalidate BEFORE sending clear so a timed-out ack cannot preserve stale confirmation.
         this.recordConfirmedBanner(helper, "recording", null);
         await this.boundedRequest(helper, "recording", snapshotArgs).catch(
@@ -823,30 +846,32 @@ export class X11DeskBackend implements DeskBackend {
     const parsed = parseDeskRecordingState(state);
     if (!parsed.ok) return;
     this.recording = parsed.value;
+    const seq = ++this.recordingSeq;
     const snapshotArgs = this.recordingArgs();
     if (this.closed) return;
     const wantKey = JSON.stringify(snapshotArgs["state"]);
     this.enqueueRecordSync(async () => {
-      if (this.closed || this.recording === null) return;
-      if (JSON.stringify(this.recordingArgs()["state"]) !== wantKey) {
-        return; // superseded by a newer recording state
+      if (this.closed || this.recording === null || this.recordingSeq !== seq) {
+        return;
       }
       try {
         const helper = await this.ensureHelper();
         if (
           this.closed ||
           this.recording === null ||
-          JSON.stringify(this.recordingArgs()["state"]) !== wantKey
+          this.recordingSeq !== seq
         ) {
           return;
         }
         if (this.confirmedBanners.get(helper)?.recording === wantKey) {
           return;
         }
+        // Invalidate BEFORE sending so a timed-out write cannot preserve an outdated confirmation.
+        this.recordConfirmedBanner(helper, "recording", null);
         await this.boundedRequest(helper, "recording", snapshotArgs);
         this.recordConfirmedBanner(helper, "recording", wantKey);
       } catch (err: unknown) {
-        if (!this.closed) {
+        if (!this.closed && this.recordingSeq === seq) {
           this.stopLocalRecording();
           this.options.onEvent?.({
             event: "notice",
@@ -915,8 +940,11 @@ export class X11DeskBackend implements DeskBackend {
     this.activeRecordGen = null;
     this.recordListeners.clear();
     this.recording = null;
+    const recSeq = ++this.recordingSeq;
+    let indSeq = this.indicatorSeq;
     if (hadRecIndicator) {
       this.indicator = null;
+      indSeq = ++this.indicatorSeq;
     }
     if (this.closed) return;
     this.enqueueRecordSync(async () => {
@@ -924,13 +952,13 @@ export class X11DeskBackend implements DeskBackend {
       if (this.closed || !stopped) return;
       const helper = this.helper;
       if (!helper?.alive) return;
-      if (hadRecording) {
+      if (hadRecording && this.recordingSeq === recSeq) {
         this.recordConfirmedBanner(helper, "recording", null);
         await this.boundedRequest(helper, "recording", { state: null }).catch(
           () => undefined,
         );
       }
-      if (hadRecIndicator) {
+      if (hadRecIndicator && this.indicatorSeq === indSeq) {
         this.recordConfirmedBanner(helper, "indicator", null);
         await this.boundedRequest(helper, "indicator", { state: null }).catch(
           () => undefined,
@@ -1118,6 +1146,7 @@ export class X11DeskBackend implements DeskBackend {
       if (needInd) {
         const indArgs = this.indicatorArgs();
         const sentKey = JSON.stringify(indArgs["state"]);
+        this.recordConfirmedBanner(helper, "indicator", null);
         try {
           await this.boundedRequest(helper, "indicator", indArgs);
           this.recordConfirmedBanner(helper, "indicator", sentKey);
@@ -1145,6 +1174,7 @@ export class X11DeskBackend implements DeskBackend {
       if (needRec) {
         const recArgs = this.recordingArgs();
         const sentKey = JSON.stringify(recArgs["state"]);
+        this.recordConfirmedBanner(helper, "recording", null);
         try {
           await this.boundedRequest(helper, "recording", recArgs);
           this.recordConfirmedBanner(helper, "recording", sentKey);

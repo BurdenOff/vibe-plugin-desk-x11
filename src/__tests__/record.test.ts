@@ -975,15 +975,16 @@ describe("recording banner convergence and stale-update guards", () => {
         ]);
         if (op === "recording" && st) {
           sendCount += 1;
-          if (sendCount < 4) {
+          // Send 1 is the standalone showRecording(A-0); sends 2..5 are A's 4 convergence sends.
+          if (sendCount < 5) {
             backendRef?.showRecording({
               recordingId: `rec-a-${sendCount}`,
               since: `2026-12-10T00:00:0${sendCount}Z`,
               label: `A-${sendCount}`,
               holderKind: "workflow",
             });
-          } else if (sendCount === 4) {
-            // While gen A awaits its 4th ACK, A unsubscribes and gen B starts with fresh banner B-1.
+          } else if (sendCount === 5) {
+            // On A's 4th convergence send (attempt=3->4), A unsubscribes and B starts with B-1.
             stopA?.();
             backendRef?.showRecording({
               recordingId: "rec-b-1",
@@ -1028,6 +1029,162 @@ describe("recording banner convergence and stale-update guards", () => {
     expect(starts).toEqual([["record_start", 2]]);
     expect(backend.recordingState?.label).toBe("B-1");
     for (const unsub of stopBList) unsub();
+    await backend.close();
+  });
+
+  test("superseded standalone showRecording rejection invalidates confirmation without canceling B", async () => {
+    const trace: Array<[string, unknown]> = [];
+    const notices: string[] = [];
+    let backendRef: X11DeskBackend | null = null;
+    const stopBList: Array<() => void> = [];
+    let failYOnce = true;
+    const fake = {
+      alive: true,
+      async request(
+        op: string,
+        args: Record<string, unknown> = {},
+      ): Promise<Record<string, unknown>> {
+        const st = args["state"] as { label?: string } | null | undefined;
+        trace.push([
+          op,
+          op === "record_start" ? args["generation"] : (st?.label ?? null),
+        ]);
+        if (op === "recording" && st?.label === "Y" && failYOnce) {
+          failYOnce = false;
+          // While Y is in flight, B requests X again and starts recording; then Y rejects.
+          backendRef?.showRecording({
+            recordingId: "rec-x",
+            since: "2026-12-10T00:00:00Z",
+            label: "X",
+            holderKind: "workflow",
+          });
+          const unsub = backendRef?.onRecordInput(() => undefined);
+          if (unsub) stopBList.push(unsub);
+          throw new Error("timed out writing Y");
+        }
+        return {};
+      },
+      kill(): void {
+        fake.alive = false;
+      },
+      async killAndWait(): Promise<boolean> {
+        fake.alive = false;
+        return true;
+      },
+    };
+    const backend = new X11DeskBackend({
+      display: ":99",
+      // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+      start: async () => fake as unknown as X11Helper,
+      onEvent: (ev) => {
+        if (ev.event === "notice") notices.push(ev.message);
+      },
+    });
+    backendRef = backend;
+    // Confirm X first, then attempt Y which rejects after B re-requests X.
+    backend.showRecording({
+      recordingId: "rec-x",
+      since: "2026-12-10T00:00:00Z",
+      label: "X",
+      holderKind: "workflow",
+    });
+    await flushSync(backend);
+    backend.showRecording({
+      recordingId: "rec-y",
+      since: "2026-12-10T00:00:01Z",
+      label: "Y",
+      holderKind: "workflow",
+    });
+    await flushSync(backend);
+
+    expect(notices).toEqual([]);
+    // X must be resent after Y failed (not skipped via stale cached confirmation), then record_start runs.
+    const recLabels = trace
+      .filter(([op]) => op === "recording")
+      .map(([, v]) => v);
+    expect(recLabels).toEqual(["X", "Y", "X"]);
+    expect(trace.filter(([op]) => op === "record_start")).toEqual([
+      ["record_start", 1],
+    ]);
+    for (const unsub of stopBList) unsub();
+    await backend.close();
+  });
+
+  test("stop-before-replace skips stale control send and clears overlay if replacement fails", async () => {
+    const trace: Array<[string, unknown]> = [];
+    let releaseStop!: () => void;
+    const stopGate = new Promise<void>((r) => {
+      releaseStop = r;
+    });
+    let failControl = false;
+    const fake = {
+      alive: true,
+      async request(
+        op: string,
+        args: Record<string, unknown> = {},
+      ): Promise<Record<string, unknown>> {
+        const st = args["state"] as
+          { stewardName?: string; mode?: string } | null | undefined;
+        trace.push([
+          op,
+          st ? `${st.stewardName}:${st.mode ?? "control"}` : null,
+        ]);
+        if (op === "record_stop") {
+          await stopGate;
+        }
+        if (
+          op === "indicator" &&
+          st?.stewardName === "Broken Control" &&
+          failControl
+        ) {
+          throw new Error("control redraw failed");
+        }
+        return {};
+      },
+      kill(): void {
+        fake.alive = false;
+      },
+      async killAndWait(): Promise<boolean> {
+        fake.alive = false;
+        return true;
+      },
+    };
+    const backend = new X11DeskBackend({
+      display: ":99",
+      // In-memory stub matching the subset of X11Helper used by X11DeskBackend.
+      start: async () => fake as unknown as X11Helper,
+    });
+
+    backend.showIndicator({
+      stewardId: "s-1",
+      stewardName: "RecA",
+      since: "2026-12-10T00:00:00Z",
+      mode: "recording",
+    });
+    const unsub = backend.onRecordInput(() => undefined);
+    await flushSync(backend);
+
+    // Trigger stop-before-replace with null, then supersede with a failing control redraw.
+    failControl = true;
+    backend.showIndicator(null);
+    backend.showIndicator({
+      stewardId: "s-1",
+      stewardName: "Broken Control",
+      since: "2026-12-10T00:00:02Z",
+    });
+    releaseStop();
+    await flushSync(backend);
+
+    const indTrace = trace
+      .filter(([op]) => op === "indicator")
+      .map(([, v]) => v);
+    // RecA confirmed -> Broken Control attempted (null was skipped) -> fallback null sent on failure.
+    expect(indTrace).toEqual([
+      "RecA:recording",
+      "Broken Control:control",
+      null,
+    ]);
+    unsub();
     await backend.close();
   });
 });
