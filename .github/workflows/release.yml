@@ -1,4 +1,4 @@
-# vendored from algoshred/ci-workflows@8c122aab48d563baea1e6be0e42c71ddfa26a614 # v2026.1202.1
+# vendored from BurdenOff/ci-workflows@8c122aab48d563baea1e6be0e42c71ddfa26a614 # v2026.1202.1
 # source: templates/plugin/release.yml, adapted for npm trusted publishing (BOFF-17508; see below).
 # Release caller for a public vibe plugin (plan sections 8.3 and 10.7).
 #
@@ -18,14 +18,14 @@
 # (auth-mode oidc, the reusable's default) and no npm write token, so this
 # workflow passes neither NPMJS_VIBECONTROLS_TOKEN nor NPM_TOKEN. npm trusts
 # the CALLING file, so @vibecontrols/vibe-plugin-desk-x11 must have a trusted publisher
-# for Algoshred/vibe-plugin-desk-x11 + release.yml, registered once with
-#   npm trust github @vibecontrols/vibe-plugin-desk-x11 --file release.yml --repo Algoshred/vibe-plugin-desk-x11 --allow-publish --yes
+# for BurdenOff/vibe-plugin-desk-x11 + release.yml, registered once with
+#   npm trust github @vibecontrols/vibe-plugin-desk-x11 --file release.yml --repo BurdenOff/vibe-plugin-desk-x11 --allow-publish --yes
 # Renaming this file, or publishing from another workflow file, breaks the
 # publish until the registration is changed on npmjs.com, and a registration
 # expires unless a publish from this file succeeds within two days. npm adds
 # provenance by itself for a public repository and skips it for a private one,
 # so no provenance input is passed. package.json "repository" must stay at
-# git+https://github.com/Algoshred/vibe-plugin-desk-x11.git.
+# git+https://github.com/BurdenOff/vibe-plugin-desk-x11.git.
 # templates/plugin/release.yml in ci-workflows still sets auth-mode token:
 # when re-vendoring, keep the oidc changes in this file.
 #
