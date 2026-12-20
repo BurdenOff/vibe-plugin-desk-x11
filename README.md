@@ -1,6 +1,6 @@
 # @vibecontrols/vibe-plugin-desk-x11
 
-The Linux desktop provider for BotManor Stewards desks. It drives an X11 display (Xvfb on a cloud desk) behind the common desk API of [`@vibecontrols/vibe-plugin-desk`](https://github.com/Algoshred/vibe-plugin-desk).
+The Linux desktop provider for BotManor Stewards desks. It drives an X11 display (Xvfb on a cloud desk) behind the common desk API of [`@vibecontrols/vibe-plugin-desk`](https://github.com/BurdenOff/vibe-plugin-desk).
 
 Install it next to the desk meta plugin. The meta routes actions here and enforces fencing, idempotency, workspace-folder confinement, timeouts, local consent and the kill switch. This plugin works the screen, the workspace files and the shell.
 
