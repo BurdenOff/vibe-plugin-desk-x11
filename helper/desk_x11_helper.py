@@ -109,7 +109,12 @@ try:
 except ImportError as exc:  # pragma: no cover - reported to the caller
     WINDOW_GONE = ()
     xres = None
-    XLIB_ERROR = f"python3-xlib is not installed ({exc})"
+    XLIB_ERROR = (
+        f"python3-xlib is not installed ({exc}). "
+        "Install it with `sudo apt install python3-xlib` (Debian/Ubuntu), "
+        "`sudo dnf install python3-xlib` (Fedora/RHEL), or "
+        "`sudo pacman -S python-xlib` (Arch)"
+    )
 
 
 # ---------------------------------------------------------------------------
