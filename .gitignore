@@ -22,3 +22,8 @@ junit.xml
 .eslintcache
 __pycache__/
 *.pyc
+
+# >>> boff managed (do not edit)
+# bun check -i results (Bun 1.5.0+)
+*.tsbuildinfo
+# <<< boff managed

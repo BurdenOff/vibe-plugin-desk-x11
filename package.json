@@ -1,7 +1,7 @@
 {
   "name": "@vibecontrols/vibe-plugin-desk-x11",
   "version": "2026.1126.0",
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.5.0",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -17,7 +17,7 @@
   "scripts": {
     "build": "bun build ./src/index.ts --outdir ./dist --target bun --minify-syntax --minify-whitespace --external elysia && tsc -p tsconfig.build.json",
     "dev": "tsc -p tsconfig.build.json --watch",
-    "lint": "eslint .",
+    "lint": "bun lint",
     "format": "bun fmt",
     "format:check": "bun fmt --check",
     "type:check": "boff gate -- bun check --no-pretty",
@@ -34,12 +34,12 @@
     "@vibecontrols/plugin-sdk": "2026.1209.1"
   },
   "devDependencies": {
-    "@burdenoff/toolchain": "2026.1203.2",
-    "@types/bun": "^1.4.4",
+    "@burdenoff/toolchain": "2026.1224.6",
+    "@types/bun": "^1.5.0",
     "@vibecontrols/vibe-plugin-desk": "2026.1204.1",
     "elysia": "1.4.32",
     "eslint": "^9.39.5",
-    "knip": "^6.44.1",
+    "knip": "^6.49.0",
     "rimraf": "^6.1.4",
     "typescript": "6.0.3"
   },
