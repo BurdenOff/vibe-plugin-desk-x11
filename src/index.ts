@@ -36,6 +36,13 @@ import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 import { type HelperStarter, X11DeskBackend } from "./backend.js";
 import type { HelperEvent } from "./helper.js";
 import { resolveDisplay } from "./display.js";
+import {
+  createPrereqsRoutes,
+  detectLinuxInstallCommand,
+  formatPythonXlibInstallMessage,
+  PYTHON3_XLIB_PREREQ,
+  type PythonXlibChecker,
+} from "./prereqs.js";
 
 const PLUGIN_NAME = "desk-x11";
 
@@ -97,6 +104,10 @@ export interface DeskX11PluginOptions {
   helperCommand?: readonly string[];
   /** Environment to read DISPLAY and the passed-through variables from. Tests only. */
   env?: NodeJS.ProcessEnv;
+  /** Replaces the python3-xlib prerequisite check. Tests only. */
+  checkXlib?: PythonXlibChecker;
+  /** Replaces Linux package-manager detection for install hints. Tests only. */
+  detectInstallCommand?: () => string;
 }
 
 export function createDeskX11Plugin(
@@ -105,6 +116,7 @@ export function createDeskX11Plugin(
   return (ctx: ProfileContext): VibePlugin => {
     const log = new BoundLogger(ctx.logger, PLUGIN_NAME);
     let backend: X11DeskBackend | null = null;
+    let configuredPython: string | undefined;
 
     const lifecycle = createLifecycleHooks({
       name: PLUGIN_NAME,
@@ -146,10 +158,12 @@ export function createDeskX11Plugin(
           log.warn(`kill switch pressed on this machine (${event.source})`);
           kill.kill(source);
         };
+        const python = (await read(DESK_X11_CONFIG.python)) ?? defaultPython();
+        configuredPython = python;
         const candidate = new X11DeskBackend({
           onEvent,
           display,
-          python: (await read(DESK_X11_CONFIG.python)) ?? defaultPython(),
+          python,
           env,
           ...(options.start ? { start: options.start } : {}),
           ...(options.helperCommand
@@ -161,7 +175,13 @@ export function createDeskX11Plugin(
           info = await candidate.connect();
         } catch (err) {
           await candidate.close();
-          const reason = err instanceof Error ? err.message : String(err);
+          const rawReason = err instanceof Error ? err.message : String(err);
+          const reason = rawReason.includes("python3-xlib")
+            ? formatPythonXlibInstallMessage(
+                (options.detectInstallCommand ?? detectLinuxInstallCommand)(),
+                rawReason,
+              )
+            : rawReason;
           log.error(`X11 desk not started: ${reason}`);
           throw new Error(
             `desk-x11 cannot use X display ${display}: ${reason}`,
@@ -199,9 +219,19 @@ export function createDeskX11Plugin(
       description:
         "Steward desk provider: a Linux X11 desktop driven through the desk API",
       tags: ["backend", "provider"],
+      apiPrefix: "/api/desk-x11",
+      prerequisites: [PYTHON3_XLIB_PREREQ],
       capabilities: {
         telemetry: true,
       },
+      createRoutes: () =>
+        createPrereqsRoutes({
+          getPython: () => configuredPython ?? defaultPython(),
+          ...(options.checkXlib ? { checkXlib: options.checkXlib } : {}),
+          ...(options.detectInstallCommand
+            ? { detectInstallCommand: options.detectInstallCommand }
+            : {}),
+        }),
       onServerStart: lifecycle.onServerStart,
       onServerStop: lifecycle.onServerStop,
     };
@@ -240,3 +270,18 @@ export {
   X11Helper,
   X11UnavailableError,
 } from "./helper.js";
+export {
+  checkPythonXlib,
+  createPrereqsRoutes,
+  detectLinuxInstallCommand,
+  formatPythonXlibInstallMessage,
+  PYTHON3_XLIB_PREREQ,
+  type DeskX11PrereqsOptions,
+  type DeskX11Prerequisite,
+  type PrereqInstallResponse,
+  type PrereqMissingItem,
+  type PrereqStatusResponse,
+  type PythonXlibChecker,
+  type PythonXlibCheckResult,
+  type SpawnSyncLike,
+} from "./prereqs.js";
