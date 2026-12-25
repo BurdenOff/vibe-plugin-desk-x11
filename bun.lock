@@ -19,9 +19,11 @@
       },
       "peerDependencies": {
         "@vibecontrols/agent": ">=2026.1125.1",
+        "elysia": ">=1.3.0",
       },
       "optionalPeers": [
         "@vibecontrols/agent",
+        "elysia",
       ],
     },
   },
