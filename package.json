@@ -34,11 +34,10 @@
     "@vibecontrols/plugin-sdk": "2026.1209.1"
   },
   "devDependencies": {
-    "@burdenoff/toolchain": "2026.1224.6",
+    "@burdenoff/toolchain": "2026.1226.2",
     "@types/bun": "^1.5.0",
     "@vibecontrols/vibe-plugin-desk": "2026.1204.1",
     "elysia": "1.4.32",
-    "eslint": "^9.39.5",
     "knip": "^6.49.0",
     "rimraf": "^6.1.4",
     "typescript": "6.0.3"
@@ -86,5 +85,20 @@
     "README.md",
     "LICENSE",
     "vibe-plugin.sig.json"
-  ]
+  ],
+  "boff": {
+    "lint": {
+      "profile": "node",
+      "rules": {
+        "no-unassigned-vars": "error",
+        "no-useless-assignment": "error",
+        "preserve-caught-error": [
+          "error",
+          {
+            "requireCatchParameter": false
+          }
+        ]
+      }
+    }
+  }
 }
