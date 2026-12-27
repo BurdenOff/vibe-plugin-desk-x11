@@ -90,6 +90,15 @@ function getPluginVersion(): string {
   return "0.0.0";
 }
 
+/**
+ * Drops the install hint that the Python helper appends to its python3-xlib
+ * error ("... Install it with ..."), keeping the cause.
+ */
+export function stripHelperInstallHint(reason: string): string {
+  const at = reason.search(/\.?\s*Install it with /);
+  return at > 0 ? reason.slice(0, at).trim() : reason;
+}
+
 /** The default interpreter: the system one, where python3-xlib and gi are installed. */
 export function defaultPython(
   exists: (path: string) => boolean = existsSync,
@@ -125,6 +134,10 @@ export function createDeskX11Plugin(
         const read = async (key: string) =>
           (await host.getConfig?.(key))?.trim() || undefined;
         const env = options.env ?? process.env;
+        // Read the interpreter first, so the prerequisite check uses the
+        // configured one even when the display check below refuses to start.
+        const python = (await read(DESK_X11_CONFIG.python)) ?? defaultPython();
+        configuredPython = python;
         // Throws NoDisplayError: the plugin refuses to start without a display.
         const display = resolveDisplay(
           await read(DESK_X11_CONFIG.display),
@@ -158,8 +171,6 @@ export function createDeskX11Plugin(
           log.warn(`kill switch pressed on this machine (${event.source})`);
           kill.kill(source);
         };
-        const python = (await read(DESK_X11_CONFIG.python)) ?? defaultPython();
-        configuredPython = python;
         const candidate = new X11DeskBackend({
           onEvent,
           display,
@@ -176,10 +187,12 @@ export function createDeskX11Plugin(
         } catch (err) {
           await candidate.close();
           const rawReason = err instanceof Error ? err.message : String(err);
+          // The helper's own message already carries a short install hint;
+          // keep only its cause so the full hint below is not given twice.
           const reason = rawReason.includes("python3-xlib")
             ? formatPythonXlibInstallMessage(
                 (options.detectInstallCommand ?? detectLinuxInstallCommand)(),
-                rawReason,
+                stripHelperInstallHint(rawReason),
               )
             : rawReason;
           log.error(`X11 desk not started: ${reason}`);

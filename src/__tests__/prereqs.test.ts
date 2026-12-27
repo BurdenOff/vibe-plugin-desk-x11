@@ -6,7 +6,9 @@ import createPlugin, {
   createDeskX11Plugin,
   detectLinuxInstallCommand,
   formatPythonXlibInstallMessage,
+  DESK_X11_CONFIG,
   PYTHON3_XLIB_PREREQ,
+  stripHelperInstallHint,
   type PrereqInstallResponse,
   type PrereqStatusResponse,
   type SpawnSyncLike,
@@ -157,6 +159,68 @@ describe("desk-x11 prerequisites (BOFF-33917)", () => {
       "sudo apt install -y python3-xlib",
     );
     expect((err as Error).message).toContain("sudo dnf install python3-xlib");
+  });
+
+  test("startup failure gives the install hint once, without the helper's shorter copy", async () => {
+    const plugin = createDeskX11Plugin({
+      start: () =>
+        Promise.reject(
+          new Error(
+            "python3-xlib is not installed (No module named 'Xlib'). Install it with `sudo apt install python3-xlib` (Debian/Ubuntu), `sudo dnf install python3-xlib` (Fedora/RHEL), or `sudo pacman -S python-xlib` (Arch)",
+          ),
+        ),
+      env: { PATH: process.env["PATH"], DISPLAY: ":99" },
+      detectInstallCommand: () => "sudo apt install -y python3-xlib",
+    })(profile());
+
+    const message = ((await startError(plugin, fakeHost().host)) as Error)
+      .message;
+    expect(message).toContain(
+      "python3-xlib is not installed (No module named 'Xlib'). Install python3-xlib with `sudo apt install -y python3-xlib`",
+    );
+    expect(message).not.toContain("Install it with");
+    expect(message.split("sudo dnf install python3-xlib")).toHaveLength(2);
+  });
+
+  test("stripHelperInstallHint keeps the cause and leaves other messages alone", () => {
+    expect(
+      stripHelperInstallHint(
+        "python3-xlib is not installed (x). Install it with `sudo apt install python3-xlib`",
+      ),
+    ).toBe("python3-xlib is not installed (x)");
+    expect(stripHelperInstallHint("XTEST is not available")).toBe(
+      "XTEST is not available",
+    );
+  });
+
+  test("prereqs status checks the configured interpreter even when no display is set", async () => {
+    const checked: string[] = [];
+    const plugin = createDeskX11Plugin({
+      env: { PATH: process.env["PATH"] },
+      checkXlib: (python) => {
+        checked.push(python);
+        return {
+          ok: false,
+          python,
+          reason: `python3-xlib is not available in ${python}`,
+        };
+      },
+      detectInstallCommand: () => "sudo apt install -y python3-xlib",
+    })(profile());
+
+    const err = await startError(
+      plugin,
+      fakeHost({ [DESK_X11_CONFIG.python]: "/opt/venv/bin/python3" }).host,
+    );
+    expect((err as Error).message).toContain("DISPLAY");
+
+    const res = await mountPrereqs(plugin).handle(
+      new Request("http://agent.local/api/desk-x11/prereqs/status"),
+    );
+    const body = (await res.json()) as PrereqStatusResponse;
+    expect(checked).toEqual(["/opt/venv/bin/python3"]);
+    expect(body.satisfied).toBe(false);
+    expect(body.missing[0]?.detected).toContain("/opt/venv/bin/python3");
   });
 
   test("detectLinuxInstallCommand chooses the available package manager or falls back to apt", () => {
