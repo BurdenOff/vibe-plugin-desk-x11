@@ -31,13 +31,13 @@
     "test:x11": "bash scripts/test-x11.sh"
   },
   "dependencies": {
-    "@vibecontrols/plugin-sdk": "2026.1209.1"
+    "@vibecontrols/plugin-sdk": "2026.1219.1"
   },
   "devDependencies": {
     "@burdenoff/toolchain": "2026.1226.2",
     "@types/bun": "^1.5.0",
-    "@vibecontrols/vibe-plugin-desk": "2026.1204.1",
-    "elysia": "1.4.32",
+    "@vibecontrols/vibe-plugin-desk": "2026.1224.1",
+    "elysia": "1.4.34",
     "knip": "^6.49.0",
     "rimraf": "^6.1.4",
     "typescript": "6.0.3"
