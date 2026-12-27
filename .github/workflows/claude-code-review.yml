@@ -28,7 +28,8 @@ concurrency:
 jobs:
   claude-review:
     name: Claude Code Review
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
+    # Self-hosted runners only while the repository is private: the runner groups refuse public repositories, so a public run goes to GitHub-hosted runners (BOFF-36147).
+    runs-on: ${{ !github.event.repository.private && 'ubuntu-latest' || vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 60
     # The action exchanges a GitHub OIDC token for its app token (id-token) and
     # posts review comments (pull-requests). It runs no pull request code.
