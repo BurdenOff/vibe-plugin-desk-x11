@@ -33,13 +33,13 @@ Desk plugins are never trusted by default, so each install asks for confirmation
 This plugin hands a person's own machine to a Steward, so every release is signed (BOFF-16561, BotManor spec 10 §8 T7).
 
 - Every push to `main` that changes more than documentation runs `.github/workflows/release.yml` (a manual dispatch or a pushed CalVer tag also releases). It stamps the next free CalVer version, runs `boff sanity --force`, builds, signs the package with the `VIBE_PLUGIN_SIGNING_KEY` secret under the key id in the `VIBE_PLUGIN_SIGNING_KEY_ID` variable (`vc-plugins-2026-11`), checks the packed tarball the way the agent does, and publishes it to npm under `latest` through npm trusted publishing (GitHub Actions OIDC, no npm token). The repository is private, so the release carries no npm provenance.
-- npm trusts the calling file: the trusted publisher of `@vibecontrols/vibe-plugin-desk-x11` is `Algoshred/vibe-plugin-desk-x11` with `release.yml`. Renaming the file, or publishing from another workflow, breaks the publish until the registration on npmjs.com is changed.
+- npm trusts the calling file: the trusted publisher of `@vibecontrols/vibe-plugin-desk-x11` is `BurdenOff/vibe-plugin-desk-x11` with `release.yml`. Renaming the file, or publishing from another workflow, breaks the publish until the registration on npmjs.com is changed.
 - Never clear the `VIBE_PLUGIN_SIGNING_KEY_ID` variable to get a release through: an unsigned desk plugin does not load.
 - Unpublish and deprecate are not trusted-publishing operations. A maintainer runs them from their own npm session with 2FA (`npm-unpublish.yml` documents the commands). To withdraw a bad release, deprecate it (`npm deprecate @vibecontrols/vibe-plugin-desk-x11@<version> "<reason>"`); a catalog or image pin keeps desks on the release it names.
 
 The one-time bootstrap is done: the signing key is a repository secret, `2026.1202.1` was published by hand with the npm token, and `2026.1202.2` was the first release published through OIDC (BOFF-16563).
 
-**Check a published release** the way the agent does, with the agent's verifier and trust root (a clone of `Algoshred/vibecontrols-agent` next to this one):
+**Check a published release.** The VibeControls agent checks the signature itself every time it installs the plugin and refuses a package that does not match. Maintainers can run the same check by hand with the agent's verifier and trust root. The agent's source is not public, so this needs a maintainer's checkout of it next to this repository:
 
 ```bash
 mkdir -p ../desk-x11-check && cd ../desk-x11-check

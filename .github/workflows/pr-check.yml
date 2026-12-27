@@ -38,14 +38,16 @@ jobs:
       contents: read
       checks: write
     with:
-      runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
+      # Self-hosted runners only while the repository is private: the runner groups refuse public repositories, so a public run goes to GitHub-hosted runners (BOFF-36147).
+      runs-on: ${{ !github.event.repository.private && 'ubuntu-latest' || vars.LINUX_RUNNER || 'ubuntu-latest' }}
 
   security:
     uses: ./.github/workflows/ci-workflows--common-security-scan.yml
     permissions:
       contents: read
     with:
-      runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
+      # Self-hosted runners only while the repository is private: the runner groups refuse public repositories, so a public run goes to GitHub-hosted runners (BOFF-36147).
+      runs-on: ${{ !github.event.repository.private && 'ubuntu-latest' || vars.LINUX_RUNNER || 'ubuntu-latest' }}
 
   # Repository specific: the common desk API against a real X server (Xvfb,
   # AT-SPI and a GTK test window). `boff sanity` skips these tests because it
@@ -53,7 +55,8 @@ jobs:
   # scripts/x11-test.Dockerfile.
   x11:
     name: X11 desk tests (Xvfb)
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
+    # Self-hosted runners only while the repository is private: the runner groups refuse public repositories, so a public run goes to GitHub-hosted runners (BOFF-36147).
+    runs-on: ${{ !github.event.repository.private && 'ubuntu-latest' || vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -84,7 +87,8 @@ jobs:
     name: PR Gate
     if: always()
     needs: [checks, security, x11]
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
+    # Self-hosted runners only while the repository is private: the runner groups refuse public repositories, so a public run goes to GitHub-hosted runners (BOFF-36147).
+    runs-on: ${{ !github.event.repository.private && 'ubuntu-latest' || vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions: {}
     steps:
